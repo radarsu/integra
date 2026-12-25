@@ -192,16 +192,14 @@ fn bind_vertex_array(gl: &glow::Context, rt: &mut Runtime, pipeline: &Pipeline, 
         rt.state.scratch_vertex_array(gl);
         return;
     }
-    if let Some(vao) = rt.vaos.get(key) {
+    let now = rt.submissions;
+    if let Some(vao) = rt.vaos.get(key, now) {
         rt.state.vertex_array(gl, Some(vao));
-        return;
-    }
-    let vao = vertex::create(gl, &pipeline.vertex, key);
-    rt.state.created_vertex_array(vao);
-    if let Some(evicted) = rt.vaos.insert(*key, vao) {
-        rt.state.forget_vertex_array(evicted);
-        // SAFETY: not bound (the new array is), and no longer referenced by the cache.
-        unsafe { gl.delete_vertex_array(evicted) };
+    } else if let Some((vao, old)) = rt.vaos.take_idle(key, now) {
+        vertex::move_to(gl, &mut rt.state, &pipeline.vertex, vao, &old, key);
+    } else {
+        let vao = vertex::create(gl, &mut rt.state, &pipeline.vertex, key);
+        rt.vaos.insert(*key, vao, now);
     }
 }
 

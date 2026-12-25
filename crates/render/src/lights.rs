@@ -33,7 +33,7 @@
 //!   downward over [`HERO_FOV`] (a hanging lantern's shadows fall below it). A lamp keeps its
 //!   tile from frame to frame unless another outranks it by [`HOLD`]; a far lamp is drawn into
 //!   only part of it ([`hero_scale`]). Boxes and meshes cast, those within the lamp's reach and
-//!   not too small seen from it ([`too_small`]: by their own size, without the sway margin), on
+//!   not too small seen from it ([`HERO_LEAST`]: by their own size, without the sway margin), on
 //!   the CPU and culled on the GPU alike; the ground and impostors do not. A point outside the
 //!   tile's view is unshadowed.
 //!
@@ -45,6 +45,7 @@
 use bytemuck::{Pod, Zeroable};
 use integra_math::vec::{cross, dot, normalize_or_zero};
 
+use crate::frustum::Four;
 use crate::math::{Mat4, Vec3};
 use crate::uploads;
 
@@ -80,7 +81,9 @@ pub const HERO_SHARP: f32 = 2.0;
 pub const HERO_COARSEST: f32 = 0.25;
 /// The least a caster may look across from its lamp to be drawn into a hero shadow: its radius
 /// over its distance from the lamp, radians (a small fraction of a tile's texels; smaller ones
-/// would darken next to nothing). See [`too_small`].
+/// would darken next to nothing): by its own radius, without the sway margin its culling sphere
+/// carries ([`crate::SWAY_MARGIN`]). The one caster test: the CPU's views
+/// (`visibility::MeshView`) and cull.wgsl's `in_view` both make it, term for term.
 pub const HERO_LEAST: f32 = 0.01;
 /// How far one light must outrank another to take its place (a `Fallback` slot, a hero
 /// shadow's tile), as a factor.
@@ -172,16 +175,6 @@ pub fn importance(brightness: f32, radius: f32, d2: f32) -> f32 {
     brightness * (radius * radius) / (d2 + radius * radius)
 }
 
-/// Whether a caster is too small, seen from its lamp `distance` metres away, to be drawn into the
-/// lamp's hero shadow: its own `radius` (its mesh's, scaled; without the sway margin its culling
-/// sphere carries, [`crate::SWAY_MARGIN`], or a twig would cast for the wind it might move in)
-/// under [`HERO_LEAST`] of its distance. The one caster test: the CPU's views
-/// (`visibility::MeshView`) and cull.wgsl's `in_view` (`s.w - views.params.z < views.local.x *
-/// d`, the margin and [`HERO_LEAST`] its uniforms) both make it, term for term.
-pub(crate) fn too_small(radius: f32, distance: f32) -> bool {
-    radius < HERO_LEAST * distance
-}
-
 /// A lamp's flicker at `time` seconds: a factor about 1 (at most `flicker` × a fifth either
 /// way), from its seed, as a flame behind paper wavers ([`waver`]).
 pub fn flicker(flicker: f32, seed: u32, time: f32) -> f32 {
@@ -220,12 +213,12 @@ pub(crate) struct Gathered {
     pub(crate) lights: Vec<GpuLight>,
     pub(crate) importance: Vec<f32>,
     pub(crate) shadow: Vec<bool>,
-    /// The lights in the order they came, and whether each asks for a hero shadow, while they
-    /// are ranked.
-    came: Vec<(GpuLight, bool)>,
-    /// Each light's importance and where it came, ranked; and the ranking's scratch.
+    /// Each light's importance and where it came (the plain lights, then the lamps), ranked; and
+    /// the ranking's scratch.
     ranks: Vec<(f32, u32)>,
     scratch: Vec<(f32, u32)>,
+    /// How strong each that is ranked shines this frame, by where it came.
+    strengths: Vec<f32>,
 }
 
 /// Every light of a frame flickered and faded as the camera at `eye` sees it at `time`, those
@@ -239,10 +232,10 @@ pub(crate) fn gather(
     visible: impl Fn([f32; 3], f32) -> bool,
     out: &mut Gathered,
 ) {
-    out.came.clear();
     out.ranks.clear();
-    // A plain light, or a lamp's (`lamp`: how it flickers, its cone and shape, its shadow).
-    let mut add = |light: &PointLight, lamp: Option<&Lamp>| {
+    out.strengths.resize(points.len() + lamps.len(), 0.0);
+    // The light that came `at` its place: a plain one, or a lamp's.
+    let mut rank = |at: usize, light: &PointLight, lamp: Option<&Lamp>| {
         if !(light.radius > 0.0 && light.intensity > 0.0 && light.position.iter().all(|v| v.is_finite())) {
             return;
         }
@@ -257,11 +250,44 @@ pub(crate) fn gather(
         if strength <= 0.0 || !visible(light.position, light.radius) {
             return;
         }
-        let c = light.color.map(|c| c.max(0.0) * strength);
-        let brightness = c.iter().copied().fold(0.0, f32::max);
-        if brightness <= 0.0 {
-            return;
+        let brightness = shone(light, strength).into_iter().fold(0.0, f32::max);
+        if brightness > 0.0 {
+            out.ranks.push((importance(brightness, light.radius, d2), at as u32));
+            out.strengths[at] = strength;
         }
+    };
+    for (at, light) in points.iter().enumerate() {
+        rank(at, light, None);
+    }
+    for (at, lamp) in lamps.iter().enumerate() {
+        rank(points.len() + at, &lamp.light, Some(lamp));
+    }
+    // Most important first; equal ones keep the order they came in.
+    crate::sort::stable_descending(&mut out.ranks, &mut out.scratch);
+    out.lights.clear();
+    out.importance.clear();
+    out.shadow.clear();
+    let (ranks, strengths) = (&out.ranks, &out.strengths);
+    out.lights.extend(ranks.iter().map(|&(_, at)| {
+        let at = at as usize;
+        match at.checked_sub(points.len()) {
+            None => GpuLight::of(&points[at], strengths[at], None),
+            Some(lamp) => GpuLight::of(&lamps[lamp].light, strengths[at], Some(&lamps[lamp])),
+        }
+    }));
+    out.importance.extend(ranks.iter().map(|&(importance, _)| importance));
+    let casts = |at: usize| at >= points.len() && lamps[at - points.len()].shadow;
+    out.shadow.extend(ranks.iter().map(|&(_, at)| casts(at as usize)));
+}
+
+/// What `light` gives off `strength` strong: its colour, none of it under nothing.
+fn shone(light: &PointLight, strength: f32) -> [f32; 3] {
+    light.color.map(|c| c.max(0.0) * strength)
+}
+
+impl GpuLight {
+    /// `light`, `strength` strong: a plain one, or `lamp`'s, with its cone and shape.
+    fn of(light: &PointLight, strength: f32, lamp: Option<&Lamp>) -> GpuLight {
         let (axis, extra) = match lamp.and_then(|lamp| lamp.cone.as_ref()) {
             Some(cone) => {
                 let d = normalize_or_zero(cone.direction);
@@ -274,28 +300,9 @@ pub(crate) fn gather(
             LampShape::Bare => 0.0,
             LampShape::Paper => 1.0,
         };
-        let p = light.position;
-        out.ranks.push((importance(brightness, light.radius, d2), out.came.len() as u32));
-        out.came.push((
-            GpuLight { position: [p[0], p[1], p[2], light.radius], color: [c[0], c[1], c[2], shape], axis, extra },
-            lamp.is_some_and(|lamp| lamp.shadow),
-        ));
-    };
-    for light in points {
-        add(light, None);
+        let ([x, y, z], [r, g, b]) = (light.position, shone(light, strength));
+        GpuLight { position: [x, y, z, light.radius], color: [r, g, b, shape], axis, extra }
     }
-    for lamp in lamps {
-        add(&lamp.light, Some(lamp));
-    }
-    // Most important first; equal ones keep the order they came in.
-    crate::sort::stable_descending(&mut out.ranks, &mut out.scratch);
-    let (ranks, came) = (&out.ranks, &out.came);
-    out.lights.clear();
-    out.lights.extend(ranks.iter().map(|&(_, at)| came[at as usize].0));
-    out.importance.clear();
-    out.importance.extend(ranks.iter().map(|&(importance, _)| importance));
-    out.shadow.clear();
-    out.shadow.extend(ranks.iter().map(|&(_, at)| came[at as usize].1));
 }
 
 /// The camera the clusters are laid over.
@@ -337,7 +344,7 @@ impl ClusterCamera {
                 SLICE_NEAR * (self.far / SLICE_NEAR).powf((k - 1) as f32 / (CLUSTERS[2] - 1) as f32)
             };
         }
-        Slices { starts, ln_far: (self.far / SLICE_NEAR).ln() }
+        Slices(starts)
     }
 
     /// The uniform's `depth`: x: SLICE_NEAR; y: (slices − 1) / ln(far / SLICE_NEAR); zw: unused.
@@ -346,24 +353,15 @@ impl ClusterCamera {
     }
 }
 
-/// A camera's depth slices.
-struct Slices {
-    /// The view depth each slice starts at, and after the last, where it ends (it reaches on
-    /// without end): slice `s` spans `starts[s]..starts[s + 1]`.
-    starts: [f32; CLUSTERS[2] as usize + 1],
-    /// ln(far / SLICE_NEAR).
-    ln_far: f32,
-}
+/// A camera's depth slices: the view depth each starts at, and after the last, where it ends (it
+/// reaches on without end): slice `s` spans `0[s]..0[s + 1]`.
+struct Slices([f32; CLUSTERS[2] as usize + 1]);
 
 impl Slices {
-    /// The slice of view depth `z`.
-    fn slice(&self, z: f32) -> u32 {
-        if z <= SLICE_NEAR {
-            return 0;
-        }
-        // Past the first slice `k` is positive: truncating it is flooring it.
-        let k = (z / SLICE_NEAR).ln() / self.ln_far * (CLUSTERS[2] - 1) as f32;
-        (k as u32 + 1).min(CLUSTERS[2] - 1)
+    /// The slice of view depth `z`, all of them asked at once: less than the logarithm it takes to
+    /// work it out.
+    fn slice(&self, z: f32) -> usize {
+        self.0[1..].iter().map(|&start| u32::from(start < z)).sum::<u32>() as usize
     }
 }
 
@@ -412,7 +410,7 @@ struct Reach {
     rows: u8,
 }
 
-const _: () = assert!(MAX_CLUSTERED <= 1 << 16 && CLUSTERS[0] < 256 && CLUSTERS[1] < 256 && CLUSTERS[2] <= 256);
+const _: () = assert!(MAX_CLUSTERED <= 1 << 16 && CLUSTERS[0] < 256 && CLUSTERS[1] < 256 && CLUSTERS[2] <= 32);
 
 /// The largest cap every cluster can be held to with all of them within `budget` listings
 /// together, and how many listings that leaves over (each of as many clusters above the cap may
@@ -458,8 +456,15 @@ impl Binned {
         let lights = &lights[..lights.len().min(MAX_CLUSTERED)];
         let [tx, ty, _] = CLUSTERS;
         let slices = camera.slices();
-        let starts = &slices.starts;
+        let starts = &slices.0;
         self.reaches.clear();
+        // Of a light's four edges on the picture: which way each lies from its middle (left, right,
+        // down, up), what the picture's own are a metre away, and the tiles between those.
+        let ways = [-1.0, 1.0, -1.0, 1.0];
+        let (wide, tall) = (camera.tan_half_fov * camera.aspect, camera.tan_half_fov);
+        let (extents, tiles) = (Four::of([wide, wide, tall, tall]), [tx, tx, ty, ty].map(|n| n as f32));
+        let last = Four::of(tiles.map(|n| n - 1.0));
+        let (ways, tiles) = (Four::of(ways), Four::of(tiles));
         for (i, light) in lights.iter().enumerate() {
             let p = [light.position[0], light.position[1], light.position[2]];
             let r = light.position[3];
@@ -469,39 +474,34 @@ impl Binned {
                 continue;
             }
             let (z0, z1) = ((cz - r).max(0.0), cz + r);
-            let (s0, s1) = (slices.slice(z0), slices.slice(z1));
-            for s in s0..=s1 {
-                let (a, b) = (starts[s as usize], starts[s as usize + 1]);
-                let (za, zb) = (a.max(z0).max(0.05), b.min(z1).max(0.05));
-                if za > zb {
-                    continue;
+            let middle = Four::of([cx, cx, cy, cy]);
+            for (s, slab) in starts.windows(2).enumerate().skip(slices.slice(z0)) {
+                if slab[0] >= z1 {
+                    break;
                 }
+                let (za, zb) = (slab[0].max(z0).max(0.05), slab[1].min(z1).max(0.05));
                 // The sphere's widest cross-section within the slab, as seen at its depths.
                 let near = if cz >= za && cz <= zb { 0.0 } else { (za - cz).abs().min((zb - cz).abs()) };
                 let w = (r * r - near * near).max(0.0).sqrt();
-                let span = |c: f32, extent: f32| {
-                    let lo = c - w;
-                    let hi = c + w;
-                    let lo = if lo >= 0.0 { lo / zb } else { lo / za } / extent;
-                    let hi = if hi >= 0.0 { hi / za } else { hi / zb } / extent;
-                    (lo, hi)
-                };
-                let (x0, x1) = span(cx, camera.tan_half_fov * camera.aspect);
-                let (y0, y1) = span(cy, camera.tan_half_fov);
-                if x1 < -1.0 || x0 > 1.0 || y1 < -1.0 || y0 > 1.0 {
+                // Each edge is seen farthest out where it is nearest, if it is on its own side of the
+                // middle, and else where it is farthest.
+                let edges = middle.plus(ways.times(Four::splat(w)));
+                let depths =
+                    Four::splat(0.0).at_most(edges).choose(Four::of([zb, za, zb, za]), Four::of([za, zb, za, zb]));
+                let seen = edges.over(depths).over(extents);
+                if seen.times(ways).under(Four::splat(-1.0)).bits() != 0 {
                     continue;
                 }
-                // Off the picture's edge is its first or last tile (a cast floors what is not
-                // negative and makes 0 of what is).
-                let tile = |v: f32, n: u32| (((v + 1.0) * 0.5 * n as f32) as u32).min(n - 1);
-                let (ax, bx, ay, by) = (tile(x0, tx), tile(x1, tx), tile(y0, ty), tile(y1, ty));
+                // Off the picture's edge is its first or last tile.
+                let at = seen.plus(Four::splat(1.0)).times(Four::splat(0.5)).times(tiles);
+                let [ax, bx, ay, by] = at.most(Four::splat(0.0)).least(last).lanes().map(|tile| tile as u8);
                 self.reaches.push(Reach {
                     light: i as u16,
                     slice: s as u8,
-                    x: ax as u8,
-                    y: ay as u8,
-                    width: (bx - ax + 1) as u8,
-                    rows: (by - ay + 1) as u8,
+                    x: ax,
+                    y: ay,
+                    width: bx - ax + 1,
+                    rows: by - ay + 1,
                 });
             }
         }
@@ -520,14 +520,17 @@ impl Binned {
             self.edges[at + h * ex] -= 1;
             self.edges[at + h * ex + w] += 1;
         }
-        // Each cluster lists at most its cap, its most important; where its listings go.
-        let mut full = false;
+        // Each cluster lists at most its cap, its most important; where its listings go; and which
+        // slices have a cluster that more reach than that, a bit each.
+        let mut full = 0u32;
         let mut at = CLUSTER_COUNT as u32;
         self.cursor.resize(CLUSTER_COUNT, 0);
         let (per_slice, row) = ((tx * ty) as usize, tx as usize);
         let by_slice = self.counts.chunks_exact_mut(per_slice).zip(self.cursor.chunks_exact_mut(per_slice));
-        for (((counts, cursors), edges), &start) in by_slice.zip(self.edges.chunks_exact(ex * ey)).zip(starts) {
+        let by_slice = by_slice.zip(self.edges.chunks_exact(ex * ey)).zip(starts).enumerate();
+        for (slice, (((counts, cursors), edges), &start)) in by_slice {
             let cap = if start >= CROWD_DEPTH { FAR_CLUSTER_LIGHTS } else { CLUSTER_LIGHTS } as u32;
+            let mut over = false;
             let mut columns = [0i32; CLUSTERS[0] as usize];
             let rows = counts.chunks_exact_mut(row).zip(cursors.chunks_exact_mut(row)).zip(edges.chunks_exact(ex));
             for ((counts, cursors), edges) in rows {
@@ -536,18 +539,19 @@ impl Binned {
                     across += edge;
                     *column += across;
                     let reaching = *column as u32;
-                    full |= reaching > cap;
+                    over |= reaching > cap;
                     *count = reaching.min(cap);
                     *cursor = at;
                     at += *count;
                 }
             }
+            full |= u32::from(over) << slice;
         }
         // Over the budget, every cluster is held to the same cap, the largest that fits
         // (water-filling), so a few lamps filling the screen cannot take every listing and leave
         // the rest of the view unlit; the nearest clusters take what the cap leaves over.
         if at as usize - CLUSTER_COUNT > CLUSTER_INDICES {
-            full = true;
+            full = u32::MAX;
             let (cap, extra) = fill_cap(&self.counts, CLUSTER_INDICES);
             let mut extra = extra;
             at = CLUSTER_COUNT as u32;
@@ -577,7 +581,7 @@ impl Binned {
             for row in 0..reach.rows as usize {
                 let at = first + row * tx as usize;
                 let cursors = &mut self.cursor[at..at + width];
-                if full {
+                if full >> reach.slice & 1 != 0 {
                     for (cluster, cursor) in (at..).zip(cursors) {
                         let word = self.words[cluster];
                         if *cursor < (word >> 8) + (word & 0xff) {

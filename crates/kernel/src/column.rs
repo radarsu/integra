@@ -1,10 +1,11 @@
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::component::Component;
 use crate::id::EntityId;
+use crate::ranks::{Ranks, Word, count, rows_marked};
 
 /// Which contents a column (or a world's list of entities) holds, as a number: equal stamps mean
 /// equal contents, wherever they were read (any world of this process, any thread).
@@ -138,121 +139,72 @@ impl Clone for Stamped {
     }
 }
 
-/// Physical entity rows. New components append; ordered views are produced at read boundaries.
-/// A sparse direct index avoids searching irregular membership. Its small contiguous window
-/// handles locally allocated IDs; distant partitions use bounded pages instead of a huge array.
-#[derive(Default)]
-pub(crate) struct RowIndex {
-    first: u64,
-    slots: Vec<u32>,
-    pages: BTreeMap<u64, Box<[u32; 256]>>,
-}
-
-impl Clone for RowIndex {
-    fn clone(&self) -> Self {
-        RowIndex { first: self.first, slots: self.slots.clone(), pages: self.pages.clone() }
-    }
-
-    /// A copy into the storage already here.
-    fn clone_from(&mut self, source: &Self) {
-        self.first = source.first;
-        self.slots.clone_from(&source.slots);
-        self.pages.clone_from(&source.pages);
-    }
-}
-
-impl RowIndex {
-    fn new(ids: &[EntityId]) -> Self {
-        let first = ids.iter().map(|id| id.0).min().unwrap_or(0);
-        let mut index = Self { first, ..Default::default() };
-        for (row, &id) in ids.iter().enumerate() {
-            index.set(id, row + 1);
-        }
-        index
-    }
-
-    #[inline]
-    pub(crate) fn get(&self, id: EntityId) -> Option<usize> {
-        let offset = id.0.wrapping_sub(self.first);
-        let value = if offset < self.slots.len() as u64 {
-            self.slots[offset as usize]
-        } else {
-            self.pages.get(&(id.0 >> 8)).map_or(0, |page| page[(id.0 & 255) as usize])
-        };
-        value.checked_sub(1).map(|row| row as usize)
-    }
-
-    fn set(&mut self, id: EntityId, value: usize) {
-        let value = u32::try_from(value).expect("component row fits u32");
-        let offset = id.0.wrapping_sub(self.first);
-        // Keep the direct window bounded even after restoring IDs near the 48-bit limit.
-        if offset < 1_048_576 {
-            let row = offset as usize;
-            if self.slots.len() <= row {
-                self.slots.resize((row + 1).next_power_of_two(), 0);
-            }
-            self.slots[row] = value;
-        } else if value != 0 {
-            self.pages.entry(id.0 >> 8).or_insert_with(|| Box::new([0; 256]))[(id.0 & 255) as usize] = value;
-        } else if let Some(page) = self.pages.get_mut(&(id.0 >> 8)) {
-            page[(id.0 & 255) as usize] = 0;
-        }
-    }
-}
-
-/// Rows are identified by their `layout`, a [`Stamp`] of the ids, the rows gone and their order
-/// (so of everything else here, which follows from them): every change to them replaces it, a
-/// copy keeps it. Equal layouts are the same rows, wherever they are read: what a cached plan of
-/// rows (`crate::query::JoinCache`) is checked by.
+/// Which entities a column holds, row by row.
+///
+/// Rows are appended and marked gone in place, and put in order (by id, nothing gone) by [`Rows::settle`]: when someone
+/// is about to write them all, and at the end of every step. In between, rows appended out of order lie behind those in
+/// order, so what a step attaches to a few entities costs those few, not the column.
+///
+/// Rows are identified by their `layout`, a [`Stamp`] of the ids, the rows gone and their order (so of everything else
+/// here, which follows from them): every change to them replaces it, a copy keeps it. Equal layouts are the same rows,
+/// wherever they are read: what a cached plan of rows (`crate::query::JoinCache`) is checked by.
 #[derive(Default)]
 pub(crate) struct Rows {
     pub(crate) ids: Vec<EntityId>,
-    /// One bit per row: removed, not yet compacted. Empty when nothing is gone.
+    /// One bit per row: removed, not yet dropped. Empty when nothing is gone.
     gone: Vec<u64>,
     /// How many rows are gone.
     dead: usize,
-    /// `(rows - 1) / (last - first)`: turns an id into a guess at its row.
-    scale: f64,
-    sorted: bool,
-    index: OnceLock<Box<RowIndex>>,
+    /// How many rows, from the first on, are in id order: the rest are late.
+    ordered: usize,
+    /// Where the rows in order are, those gone too.
+    ranks: Ranks,
+    /// Where the late rows are, once they are more than [`SCANNED`]: a row's number and one more, at the first place
+    /// free from the hash of its id on (0: free).
+    late: Vec<u32>,
     layout: Stamp,
 }
 
+/// As many late rows as are found by looking at each.
+const SCANNED: usize = 8;
+
 impl Clone for Rows {
     fn clone(&self) -> Self {
-        Rows {
-            ids: self.ids.clone(),
-            gone: self.gone.clone(),
-            dead: self.dead,
-            scale: self.scale,
-            sorted: self.sorted,
-            index: self.index.clone(),
-            layout: self.layout.clone(),
-        }
+        let mut rows = Rows::default();
+        rows.clone_from(self);
+        rows
     }
 
-    /// The same rows, the index too if `source` has one, with `source`'s layout, copied into the
-    /// storage already here.
+    /// The same rows, with `source`'s layout, copied into the storage already here.
     fn clone_from(&mut self, source: &Self) {
         self.ids.clone_from(&source.ids);
         self.gone.clone_from(&source.gone);
         self.dead = source.dead;
-        self.scale = source.scale;
-        self.sorted = source.sorted;
-        match (self.index.get_mut(), source.index.get()) {
-            (Some(mine), Some(theirs)) => (**mine).clone_from(theirs),
-            (None, Some(theirs)) => self.index = OnceLock::from(theirs.clone()),
-            (_, None) => drop(self.index.take()),
-        }
+        self.ordered = source.ordered;
+        self.ranks.copy_from(&source.ranks);
+        self.late.clone_from(&source.late);
         self.layout = source.layout.clone();
     }
 }
 
 impl Rows {
     pub(crate) fn from_sorted(ids: Vec<EntityId>) -> Rows {
-        let mut rows = Rows { ids, sorted: true, ..Default::default() };
-        rows.rescale();
+        let mut rows = Rows { ids, ..Default::default() };
+        rows.ordered = rows.ids.len();
+        rows.ranks.rank(&rows.ids);
         rows
+    }
+
+    /// Hold `ids` (ascending, each once) instead, in the storage already here.
+    fn reset(&mut self, ids: impl Iterator<Item = EntityId>) {
+        self.layout.changed();
+        self.ids.clear();
+        self.ids.extend(ids);
+        self.gone.clear();
+        self.dead = 0;
+        self.ordered = self.ids.len();
+        self.ranks.rank(&self.ids);
+        self.late.clear();
     }
 
     /// Rows that are not gone.
@@ -265,107 +217,58 @@ impl Rows {
         self.dead > 0
     }
 
+    #[inline(always)]
     pub(crate) fn is_gone(&self, row: usize) -> bool {
         self.dead > 0 && self.gone.get(row / 64).is_some_and(|w| w & (1 << (row % 64)) != 0)
     }
 
-    fn rescale(&mut self) {
-        let n = self.ids.len();
-        self.scale = match (self.ids.first(), self.ids.last()) {
-            (Some(first), Some(last)) if n > 1 && last.0 > first.0 => (n - 1) as f64 / (last.0 - first.0) as f64,
-            _ => 0.0,
-        };
-    }
-
-    pub(crate) fn index(&self) -> &RowIndex {
-        self.index.get_or_init(|| Box::new(RowIndex::new(&self.ids)))
-    }
-
+    /// Whether the rows are in id order, those gone among them.
+    #[inline(always)]
     pub(crate) fn sorted(&self) -> bool {
-        self.sorted
+        self.ordered == self.ids.len()
     }
 
     pub(crate) fn layout(&self) -> u64 {
         self.layout.get()
     }
 
-    #[inline]
-    fn locate(&self, id: EntityId) -> Option<usize> {
-        let &last = self.ids.last()?;
-        // Newly spawned entities are checked for liveness before each component insertion.
-        if id == last {
-            return Some(self.ids.len() - 1);
-        }
-        if self.sorted {
-            let first = self.ids[0];
-            if id < first || id > last {
-                return None;
-            }
-            if last.0 - first.0 == (self.ids.len() - 1) as u64 {
-                return Some((id.0 - first.0) as usize);
-            }
-        }
-        self.index.get_or_init(|| Box::new(RowIndex::new(&self.ids))).get(id)
+    /// Where the rows in order are.
+    pub(crate) fn ranks(&self) -> &Ranks {
+        &self.ranks
     }
 
-    /// Where `id` is (`Ok`, gone or not) or would go (`Err`), like `binary_search`.
-    #[inline]
-    pub(crate) fn find(&self, id: EntityId) -> Result<usize, usize> {
-        let ids = &self.ids;
-        let n = ids.len();
-        let (Some(first), Some(last)) = (ids.first(), ids.last()) else { return Err(0) };
-        if id.0 >= last.0 {
-            return if id.0 == last.0 { Ok(n - 1) } else { Err(n) };
+    /// Where `id` is stored, gone or not.
+    #[inline(always)]
+    pub(crate) fn locate(&self, id: EntityId) -> Option<usize> {
+        match self.ranks.row(id) {
+            None if !self.sorted() => self.locate_late(id),
+            row => row,
         }
-        if id.0 <= first.0 {
-            return if id.0 == first.0 { Ok(0) } else { Err(0) };
+    }
+
+    #[inline(never)]
+    fn locate_late(&self, id: EntityId) -> Option<usize> {
+        if self.late.is_empty() {
+            return self.ids[self.ordered..].iter().position(|&held| held == id).map(|at| self.ordered + at);
         }
-        // first < id < last, so n ≥ 2. With no gap between first and last the row is exact.
-        if last.0 - first.0 == (n - 1) as u64 {
-            return Ok((id.0 - first.0) as usize);
-        }
-        let guess = (((id.0 - first.0) as f64 * self.scale) as usize).min(n - 1);
-        let at = ids[guess].0;
-        if at == id.0 {
-            return Ok(guess);
-        }
-        if at < id.0 {
-            // Gallop right: the answer is in (guess, n - 1].
-            let (mut lo, mut step) = (guess + 1, 1);
-            let mut hi = lo;
-            while hi < n - 1 && ids[hi].0 < id.0 {
-                lo = hi + 1;
-                hi = (hi + step).min(n - 1);
-                step *= 2;
-            }
-            search(ids, lo, hi + 1, id)
-        } else {
-            // Gallop left: the answer is in [1, guess).
-            let (mut hi, mut step) = (guess, 1);
-            let mut lo = hi.saturating_sub(1);
-            while lo > 0 && ids[lo].0 > id.0 {
-                hi = lo;
-                lo = lo.saturating_sub(step);
-                step *= 2;
-            }
-            search(ids, lo, hi, id)
-        }
+        self.places(id).map(|at| self.late[at]).take_while(|&held| held != 0).map(|held| held as usize - 1).find(|&row| self.ids[row] == id)
+    }
+
+    /// The places of `late` a row of `id` may be at, one after another.
+    fn places(&self, id: EntityId) -> impl Iterator<Item = usize> + use<> {
+        // Fibonacci hashing (Knuth, TAOCP 6.4): ids one after another land far apart.
+        let n = self.late.len();
+        let first = (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - n.trailing_zeros())) as usize;
+        (0..n).map(move |step| (first + step) & (n - 1))
     }
 
     /// The row of `id` if it is there and not gone.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn position(&self, id: EntityId) -> Option<usize> {
-        if self.ids.last() == Some(&id) {
-            let row = self.ids.len() - 1;
-            return (!self.is_gone(row)).then_some(row);
-        }
-        // A single point access should not construct a sparse index over a changing column.
-        // Prepared lookups build it explicitly; unordered insertion already needs one.
-        let row = if self.sorted && self.index.get().is_none() { self.find(id).ok() } else { self.locate(id) };
-        row.filter(|&row| !self.is_gone(row))
+        self.locate(id).filter(|&row| !self.is_gone(row))
     }
 
-    /// Mark `row` gone. Returns true when it is time to compact.
+    /// Mark `row` gone. Returns true when so many are that they are worth dropping.
     fn kill(&mut self, row: usize) -> bool {
         self.layout.changed();
         if self.gone.is_empty() {
@@ -374,26 +277,6 @@ impl Rows {
         self.gone[row / 64] |= 1 << (row % 64);
         self.dead += 1;
         self.dead * 2 > self.ids.len()
-    }
-
-    /// Merge two sorted lists. Keep row numbers stable until the end so we only have to
-    /// compact the payload and index once. As with `kill`, return whether to compact.
-    fn kill_sorted(&mut self, ids: &[EntityId]) -> bool {
-        let mut compact = false;
-        let mut next = 0;
-        for row in 0..self.ids.len() {
-            let id = self.ids[row];
-            while next < ids.len() && ids[next] < id {
-                next += 1;
-            }
-            if next == ids.len() {
-                break;
-            }
-            if ids[next] == id && !self.is_gone(row) {
-                compact = self.kill(row);
-            }
-        }
-        compact
     }
 
     fn revive(&mut self, row: usize) {
@@ -405,97 +288,97 @@ impl Rows {
         }
     }
 
+    /// Append a row: a late one if `id` is not after the last or one before it was late.
     #[inline]
     fn push(&mut self, id: EntityId) {
         self.layout.changed();
-        self.sorted = self.ids.last().is_none_or(|last| *last < id) && (self.ids.is_empty() || self.sorted);
-        if let Some(index) = self.index.get_mut() {
-            index.set(id, self.ids.len() + 1);
-        }
+        let row = self.ids.len();
+        let in_order = self.sorted() && self.ids.last().is_none_or(|last| *last < id);
         self.ids.push(id);
-        if self.dead > 0 && self.gone.len() * 64 < self.ids.len() {
+        if in_order {
+            self.ordered += 1;
+            self.ranks.push(id, row);
+        } else {
+            self.place_late(row);
+        }
+        if self.dead > 0 && self.gone.len() * 64 <= row {
             self.gone.push(0);
         }
-        self.rescale();
     }
 
-    /// Insert `id` at `row`; nothing may be gone.
-    fn insert(&mut self, row: usize, id: EntityId) {
-        debug_assert_eq!(self.dead, 0);
+    /// Have the last row, a late one, be found.
+    fn place_late(&mut self, row: usize) {
+        let late = self.ids.len() - self.ordered;
+        if late <= SCANNED {
+            return;
+        }
+        let mut from = row;
+        if late * 2 > self.late.len() {
+            self.late.clear();
+            self.late.resize((late * 4).next_power_of_two(), 0);
+            from = self.ordered;
+        }
+        for row in from..self.ids.len() {
+            let at = self.places(self.ids[row]).find(|&at| self.late[at] == 0).expect("a place is free");
+            self.late[at] = u32::try_from(row + 1).expect("component row fits u32");
+        }
+    }
+
+    /// Insert `id`, which is not there, where it belongs.
+    fn insert(&mut self, id: EntityId) {
+        self.settle(&mut vec![(); self.ids.len()]);
         self.layout.changed();
-        self.index.take();
-        self.ids.insert(row, id);
-        self.rescale();
+        self.ids.insert(self.ranks.before(id), id);
+        self.ordered += 1;
+        if !self.ranks.adopt(&[id]) {
+            self.ranks.rank(&self.ids);
+        }
     }
 
-    /// Remove the last row (never gone).
+    /// Remove the last row, which is in order and not gone.
     #[inline]
     fn pop(&mut self) {
         self.layout.changed();
         if let Some(id) = self.ids.pop() {
-            if let Some(index) = self.index.get_mut() {
-                index.set(id, 0);
-            }
+            self.ordered -= 1;
+            self.ranks.pop(id);
         }
         if self.dead > 0 {
             self.gone.truncate(self.ids.len().div_ceil(64));
         }
-        self.rescale();
     }
 
-    /// Drop the gone rows, keeping order; `keep(from, to)` moves the row's payload alongside.
-    /// Rows before the first gone one stay where they are, untouched; after it, whole blocks of
-    /// 64 rows with nothing gone move without testing each.
-    fn compact(&mut self, mut keep: impl FnMut(usize, usize)) {
-        if self.dead == 0 {
+    /// Put the rows in id order and drop those gone, and their values in `data` with them.
+    fn settle<T: Copy>(&mut self, data: &mut Vec<T>) {
+        if self.dead == 0 && self.sorted() {
             return;
         }
         self.layout.changed();
-        if let Some(index) = self.index.get_mut() {
-            for (word, &gone) in self.gone.iter().enumerate() {
-                let mut bits = gone;
-                while bits != 0 {
-                    let row = word * 64 + bits.trailing_zeros() as usize;
-                    index.set(self.ids[row], 0);
-                    bits &= bits - 1;
-                }
+        if self.dead > 0 {
+            let left = self.ordered - rows_marked(&self.gone).take_while(|&row| row < self.ordered).count();
+            let good = self.ranks.drop_gone(&self.ids, &self.gone, left);
+            close_up(&mut self.ids, &self.gone);
+            close_up(data, &self.gone);
+            self.gone.clear();
+            self.dead = 0;
+            self.ordered = left;
+            if !good {
+                self.ranks.rank(&self.ids[..left]);
             }
         }
-        let n = self.ids.len();
-        let first_word = self.gone.iter().position(|&w| w != 0).unwrap_or(self.gone.len());
-        let mut from = (first_word * 64 + self.gone.get(first_word).map_or(64, |w| w.trailing_zeros() as usize)).min(n);
-        let mut to = from;
-        while from < n {
-            let word = self.gone[from / 64] >> (from % 64);
-            if word == 0 {
-                // The rest of this block is alive.
-                let end = ((from / 64 + 1) * 64).min(n);
-                for f in from..end {
-                    self.ids[to] = self.ids[f];
-                    if let Some(index) = self.index.get_mut() {
-                        index.set(self.ids[to], to + 1);
-                    }
-                    keep(f, to);
-                    to += 1;
-                }
-                from = end;
-            } else {
-                let alive = word.trailing_zeros() as usize;
-                for f in from..from + alive {
-                    self.ids[to] = self.ids[f];
-                    if let Some(index) = self.index.get_mut() {
-                        index.set(self.ids[to], to + 1);
-                    }
-                    keep(f, to);
-                    to += 1;
-                }
-                from += alive + 1;
+        if !self.sorted() {
+            let first = self.ordered;
+            let order = order_of(&self.ids[first..]);
+            let late: Vec<EntityId> = order.iter().map(|&at| self.ids[first + at as usize]).collect();
+            let before: Vec<usize> = late.iter().map(|&id| self.ranks.before(id)).collect();
+            lay_in(&mut self.ids, first, &order, &before);
+            lay_in(data, first, &order, &before);
+            self.ordered = self.ids.len();
+            if !self.ranks.adopt(&late) {
+                self.ranks.rank(&self.ids);
             }
         }
-        self.ids.truncate(to);
-        self.gone.clear();
-        self.dead = 0;
-        self.rescale();
+        self.late.clear();
     }
 
     /// Ids of the rows that are not gone, in order.
@@ -504,16 +387,72 @@ impl Rows {
     }
 }
 
-/// Binary search of `ids[lo..hi]` for `id`, answering in rows of all of `ids`.
-#[inline]
-fn search(ids: &[EntityId], lo: usize, hi: usize, id: EntityId) -> Result<usize, usize> {
-    match ids[lo..hi].binary_search(&id) {
-        Ok(i) => Ok(lo + i),
-        Err(i) => Err(lo + i),
+/// Move the values of rows not `gone` (a bit each) over those that are: all between two gone at once.
+fn close_up<T: Copy>(data: &mut Vec<T>, gone: &[u64]) {
+    let (mut to, mut from) = (0, 0);
+    for row in rows_marked(gone) {
+        move_rows(data, from..row, to);
+        to += row - from;
+        from = row + 1;
+    }
+    let rest = data.len() - from;
+    move_rows(data, from..from + rest, to);
+    data.truncate(to + rest);
+}
+
+/// Put the values from row `first` on among those before it, in the `order` given: the `k`th after `before[k]` of
+/// them. From the last on, so that all those between two move up at once.
+fn lay_in<T: Copy>(data: &mut [T], first: usize, order: &[u32], before: &[usize]) {
+    let late: Vec<T> = order.iter().map(|&at| data[first + at as usize]).collect();
+    let mut end = first;
+    for (k, (&row, &value)) in before.iter().zip(&late).enumerate().rev() {
+        move_rows(data, row..end, row + k + 1);
+        data[row + k] = value;
+        end = row;
     }
 }
 
-/// The world's live entities: [`Rows`] without a payload, and the [`Stamp`] of the list (with
+/// Move the values of `rows` to row `to` on. A few are moved one by one, which costs less than the call that moves many.
+#[inline(always)]
+fn move_rows<T: Copy>(data: &mut [T], rows: Range<usize>, to: usize) {
+    if rows.start == to {
+        return;
+    }
+    if rows.len() > 8 {
+        data.copy_within(rows, to);
+    } else if to < rows.start {
+        for at in 0..rows.len() {
+            data[to + at] = data[rows.start + at];
+        }
+    } else {
+        for at in (0..rows.len()).rev() {
+            data[to + at] = data[rows.start + at];
+        }
+    }
+}
+
+/// The places of `ids` (each there once) in id order. Ids near each other are counted into place: with a bit set for
+/// each, an id's place is how many bits are before its own.
+fn order_of(ids: &[EntityId]) -> Vec<u32> {
+    let n = u32::try_from(ids.len()).expect("component row fits u32");
+    let mut order: Vec<u32> = (0..n).collect();
+    let (first, last) = ids.iter().fold((u64::MAX, 0), |(lo, hi), id| (lo.min(id.0 / 64), hi.max(id.0 / 64)));
+    if ids.len() < 32 || last - first > 2 * ids.len() as u64 {
+        order.sort_unstable_by_key(|&at| ids[at as usize]);
+        return order;
+    }
+    let mut words = vec![Word { held: 0, before: 0 }; (last - first) as usize + 1];
+    for id in ids {
+        words[(id.0 / 64 - first) as usize].held |= 1 << (id.0 % 64);
+    }
+    count(&mut words);
+    for (at, id) in (0..n).zip(ids) {
+        order[words[(id.0 / 64 - first) as usize].row(1 << (id.0 % 64))] = at;
+    }
+    order
+}
+
+/// The world's live entities: [`Rows`] without a payload, always in order, and the [`Stamp`] of the list (with
 /// its digest: [`Stamped`]).
 #[derive(Default)]
 pub(crate) struct Entities {
@@ -554,6 +493,7 @@ impl Entities {
         &self.stamp
     }
 
+    #[inline]
     pub(crate) fn contains(&self, id: EntityId) -> bool {
         self.rows.position(id).is_some()
     }
@@ -561,15 +501,14 @@ impl Entities {
     /// Add a new id, larger than any before it in this partition (or anywhere, when restoring).
     pub(crate) fn add(&mut self, id: EntityId) {
         self.stamp.changed();
-        match self.rows.find(id) {
-            Ok(row) if self.rows.is_gone(row) => self.rows.revive(row),
-            Ok(_) => unreachable!("entity ids are never reused"),
-            Err(row) if row == self.rows.ids.len() => self.rows.push(id),
-            Err(_) => {
-                self.rows.compact(|_, _| {});
-                let row = self.rows.find(id).expect_err("not there");
-                self.rows.insert(row, id);
-            }
+        if self.rows.ids.last().is_none_or(|last| *last < id) {
+            self.rows.push(id);
+            return;
+        }
+        match self.rows.locate(id) {
+            Some(row) if self.rows.is_gone(row) => self.rows.revive(row),
+            Some(_) => unreachable!("entity ids are never reused"),
+            None => self.rows.insert(id),
         }
     }
 
@@ -580,18 +519,20 @@ impl Entities {
         if row + 1 == self.rows.ids.len() {
             self.rows.pop();
         } else if self.rows.kill(row) {
-            self.rows.compact(|_, _| {});
+            self.settle();
         }
         true
+    }
+
+    /// Drop the rows of ids removed: the list is the same.
+    pub(crate) fn settle(&mut self) {
+        self.rows.settle(&mut vec![(); self.rows.ids.len()]);
     }
 
     /// Replace the list with `ids` (sorted, unique), reusing its storage.
     pub(crate) fn load(&mut self, ids: impl Iterator<Item = EntityId>) {
         self.stamp.changed();
-        let mut sorted = std::mem::take(&mut self.rows.ids);
-        sorted.clear();
-        sorted.extend(ids);
-        self.rows = Rows::from_sorted(sorted);
+        self.rows.reset(ids);
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = EntityId> + '_ {
@@ -603,44 +544,34 @@ impl Entities {
     }
 }
 
-/// Appendable storage for one component type. Lookups use physical rows; iteration and encoding
-/// use a lazy canonical view. Ordered appends need no copy. Out-of-order insertion never shifts
-/// payloads; its ordered view is invalidated on writes and adopted by mutable iteration.
+/// Storage for one component type. Entities are looked up in the rows as they lie; iteration and encoding read them in
+/// id order, which they are in but for what the running step attached out of order: whoever reads them all then has an
+/// ordered copy made ([`Column::canonical`]), kept until the column changes.
 ///
 /// Rows and values are private to this module so that every change goes through a method here,
 /// and each of those that can change what is stored clears the column's [`Stamp`] first.
 pub(crate) struct Column<T> {
     rows: Rows,
-    /// One value per row (gone rows keep a stale value until compacted).
+    /// One value per row (gone rows keep a stale value until dropped).
     data: Vec<T>,
     stamp: Stamped,
-    ordered: OnceLock<Box<(Rows, Vec<T>)>>,
+    copy: OnceLock<Box<(Rows, Vec<T>)>>,
 }
 
 impl<T> Default for Column<T> {
     fn default() -> Self {
-        Column {
-            rows: Rows::from_sorted(Vec::new()),
-            data: Vec::new(),
-            stamp: Stamped::default(),
-            ordered: OnceLock::new(),
-        }
+        Column { rows: Rows::default(), data: Vec::new(), stamp: Stamped::default(), copy: OnceLock::new() }
     }
 }
 
 impl<T: Component> Column<T> {
     fn canonical(&self) -> Option<&(Rows, Vec<T>)> {
-        (!self.rows.sorted).then(|| {
-            self.ordered
-                .get_or_init(|| {
-                    let mut order: Vec<_> = (0..self.data.len()).filter(|&row| !self.rows.is_gone(row)).collect();
-                    order.sort_unstable_by_key(|&row| self.rows.ids[row]);
-                    Box::new((
-                        Rows::from_sorted(order.iter().map(|&row| self.rows.ids[row]).collect()),
-                        order.iter().map(|&row| self.data[row]).collect(),
-                    ))
-                })
-                .as_ref()
+        (!self.rows.sorted()).then(|| {
+            &**self.copy.get_or_init(|| {
+                let (mut rows, mut data) = (self.rows.clone(), self.data.clone());
+                rows.settle(&mut data);
+                Box::new((rows, data))
+            })
         })
     }
 
@@ -657,6 +588,15 @@ impl<T: Component> Column<T> {
         self.rows.len()
     }
 
+    /// What is stored is about to change.
+    #[inline(always)]
+    fn change(&mut self) {
+        self.stamp.changed();
+        if !self.rows.sorted() {
+            self.copy.take();
+        }
+    }
+
     #[inline]
     pub(crate) fn get(&self, id: EntityId) -> Option<&T> {
         self.rows.position(id).map(|row| &self.data[row])
@@ -665,31 +605,25 @@ impl<T: Component> Column<T> {
     #[inline]
     pub(crate) fn get_mut(&mut self, id: EntityId) -> Option<&mut T> {
         let row = self.rows.position(id)?;
-        self.stamp.changed();
-        if !self.rows.sorted {
-            self.ordered.take();
-        }
+        self.change();
         Some(&mut self.data[row])
     }
 
     #[inline(always)]
     pub(crate) fn insert(&mut self, id: EntityId, value: T) -> Option<T> {
-        if self.rows.sorted && self.rows.ids.last().is_none_or(|last| *last < id) {
+        if self.rows.sorted() && self.rows.ids.last().is_none_or(|last| *last < id) {
             self.stamp.changed();
             self.rows.push(id);
             self.data.push(value);
             return None;
         }
-        self.insert_indexed(id, value)
+        self.insert_late(id, value)
     }
 
-    // Keep index construction and replacement out of the ordered append's inlined body.
+    // Keep replacement and rows out of order out of the ordered append's inlined body.
     #[inline(never)]
-    fn insert_indexed(&mut self, id: EntityId, value: T) -> Option<T> {
-        self.stamp.changed();
-        if !self.rows.sorted {
-            self.ordered.take();
-        }
+    fn insert_late(&mut self, id: EntityId, value: T) -> Option<T> {
+        self.change();
         if let Some(row) = self.rows.locate(id) {
             let previous = std::mem::replace(&mut self.data[row], value);
             if self.rows.is_gone(row) {
@@ -707,59 +641,37 @@ impl<T: Component> Column<T> {
 
     #[inline(always)]
     pub(crate) fn remove(&mut self, id: EntityId) -> Option<T> {
-        let &last = self.rows.ids.last()?;
-        if id == last {
-            // A previous pop may have exposed a tombstone; only live tails can pop again.
-            if self.rows.is_gone(self.rows.ids.len() - 1) {
-                return None;
-            }
-            self.stamp.changed();
-            if !self.rows.sorted {
-                self.ordered.take();
-            }
-            self.rows.pop();
-            return self.data.pop();
-        }
-        if self.rows.sorted && (id < self.rows.ids[0] || id > last) {
-            return None;
-        }
-        self.remove_indexed(id)
-    }
-
-    fn remove_indexed(&mut self, id: EntityId) -> Option<T> {
         let row = self.rows.position(id)?;
-        self.stamp.changed();
-        if !self.rows.sorted {
-            self.ordered.take();
-        }
-        let value = self.data[row];
-        if self.rows.kill(row) {
-            self.compact();
-        }
-        Some(value)
+        Some(self.remove_row(row))
     }
 
-    pub(crate) fn compact(&mut self) {
-        if !self.rows.sorted {
-            self.ordered.take();
+    /// Remove `row`, which is not gone.
+    #[inline(never)]
+    fn remove_row(&mut self, row: usize) -> T {
+        self.change();
+        let value = self.data[row];
+        if row + 1 == self.rows.ids.len() && self.rows.sorted() {
+            self.rows.pop();
+            self.data.pop();
+        } else if self.rows.kill(row) {
+            self.settle();
         }
-        let data = &mut self.data;
-        self.rows.compact(|from, to| data[to] = data[from]);
-        data.truncate(self.rows.ids.len());
+        value
+    }
+
+    /// Put the rows in id order and drop those gone, so that whole slices can be read and written. The contents are
+    /// the same, and so is the stamp.
+    pub(crate) fn settle(&mut self) {
+        if !self.rows.sorted() {
+            self.copy.take();
+        }
+        self.rows.settle(&mut self.data);
     }
 
     /// The rows and their values to write, and the stamp whoever writes one of them must say
     /// [`Stamped::changed`] of: for a visit that may turn out to write nothing.
     pub(crate) fn slices_unstamped(&mut self) -> (&Rows, &mut [T], &mut Stamped) {
-        if !self.rows.sorted {
-            // Adopt an existing ordered read view when available; otherwise create it once.
-            self.canonical();
-            let (rows, data) = *self.ordered.take().unwrap();
-            self.rows = rows;
-            self.data = data;
-        } else {
-            self.compact();
-        }
+        self.settle();
         (&self.rows, &mut self.data, &mut self.stamp)
     }
 
@@ -773,10 +685,7 @@ impl<T: Component> Column<T> {
         if bytemuck::bytes_of(&value) == bytemuck::bytes_of(&self.data[row]) {
             return false;
         }
-        self.stamp.changed();
-        if !self.rows.sorted {
-            self.ordered.take();
-        }
+        self.change();
         self.data[row] = value;
         true
     }
@@ -784,18 +693,20 @@ impl<T: Component> Column<T> {
 
 /// A column with its type erased, so a world can hold one of every schema component.
 pub(crate) trait AnyColumn: Any + Send + Sync {
-    /// A copy holding only the rows that are not gone.
+    /// A copy, in order and holding only the rows that are not gone.
     fn clone_box(&self) -> Box<dyn AnyColumn>;
     /// Make this column hold what `from` (a column of the same component, whose stamp is not
     /// this one's) does, as [`AnyColumn::clone_box`] would, in the storage already here: its
-    /// stamp, and its rows with their layout and index (the values alone when the rows are
-    /// already `from`'s: the same layout).
+    /// stamp, and its rows with their layout (the values alone when the rows are already
+    /// `from`'s: the same layout).
     fn copy_from(&mut self, from: &dyn AnyColumn);
     fn rows(&self) -> &Rows;
     /// The [`Stamp`] of what the column holds.
     fn stamp(&self) -> u64;
     /// That stamp with the digest kept of what the column holds.
     fn stamped(&self) -> &Stamped;
+    /// [`Column::settle`].
+    fn settle(&mut self);
     fn remove_entity(&mut self, id: EntityId) -> bool;
     /// Remove the given IDs (ascending and unique).
     fn remove_entities(&mut self, ids: &[EntityId]);
@@ -821,51 +732,26 @@ pub(crate) trait AnyColumn: Any + Send + Sync {
     fn read_json(&mut self, values: &str, alive: &Entities) -> Result<(), String>;
 }
 
+
 impl<T: Component> AnyColumn for Column<T> {
     fn clone_box(&self) -> Box<dyn AnyColumn> {
-        let rows = self.rows();
-        let data = self.data();
-        if !rows.dirty() {
-            return Box::new(Column {
-                rows: Rows::from_sorted(rows.ids.clone()),
-                data: data.to_vec(),
-                stamp: self.stamp.clone(),
-                ordered: OnceLock::new(),
-            });
-        }
-        let alive: Vec<_> = (0..data.len()).filter(|&row| !rows.is_gone(row)).collect();
-        Box::new(Column {
-            rows: Rows::from_sorted(alive.iter().map(|&row| rows.ids[row]).collect()),
-            data: alive.iter().map(|&row| data[row]).collect(),
-            stamp: self.stamp.clone(),
-            ordered: OnceLock::new(),
-        })
+        let mut copy =
+            Column { rows: self.rows().clone(), data: self.data().to_vec(), stamp: self.stamp.clone(), copy: OnceLock::new() };
+        copy.settle();
+        Box::new(copy)
     }
 
     fn copy_from(&mut self, from: &dyn AnyColumn) {
         let from: &dyn Any = from;
         let from = from.downcast_ref::<Column<T>>().expect("a column of the same component");
         let (rows, data) = (from.rows(), from.data());
-        self.ordered.take();
-        if rows.dirty() {
-            // Rows removed and not compacted yet: copied without them, as `clone_box` does.
-            let mut ids = std::mem::take(&mut self.rows.ids);
-            ids.clear();
-            self.data.clear();
-            for (row, (&id, &value)) in rows.ids.iter().zip(data).enumerate() {
-                if !rows.is_gone(row) {
-                    ids.push(id);
-                    self.data.push(value);
-                }
-            }
-            self.rows = Rows::from_sorted(ids);
-        } else {
-            if self.rows.layout() != rows.layout() {
-                self.rows.clone_from(rows);
-            }
-            self.data.clear();
-            self.data.extend_from_slice(data);
+        self.copy.take();
+        if self.rows.layout() != rows.layout() {
+            self.rows.clone_from(rows);
         }
+        self.data.clear();
+        self.data.extend_from_slice(data);
+        self.rows.settle(&mut self.data);
         self.stamp = from.stamp.clone();
     }
 
@@ -881,30 +767,26 @@ impl<T: Component> AnyColumn for Column<T> {
         &self.stamp
     }
 
+    fn settle(&mut self) {
+        Column::settle(self);
+    }
+
     fn remove_entity(&mut self, id: EntityId) -> bool {
         self.remove(id).is_some()
     }
 
     fn remove_entities(&mut self, ids: &[EntityId]) {
-        let Some(&last) = self.rows.ids.last() else { return };
-        let Some(&first) = ids.first() else { return };
-        if self.rows.sorted && (last < first || self.rows.ids[0] > ids[ids.len() - 1]) {
-            return;
-        }
-        // Prefer point lookups to scanning more than four rows per ID. Unordered columns
-        // already have an index and cannot be merged.
-        if !self.rows.sorted || self.rows.ids.len() > ids.len().saturating_mul(4) {
-            for &id in ids {
-                self.remove(id);
+        let before = self.rows.len();
+        let mut settle = false;
+        for &id in ids {
+            if let Some(row) = self.rows.position(id) {
+                settle = self.rows.kill(row);
             }
-            return;
         }
-        let before = self.rows.dead;
-        let compact = self.rows.kill_sorted(ids);
-        if self.rows.dead != before && !crate::fault!("kernel.batch_remove_keeps_stamp") {
-            self.stamp.changed();
-            if compact {
-                self.compact();
+        if self.rows.len() != before && !crate::fault!("kernel.batch_remove_keeps_stamp") {
+            self.change();
+            if settle {
+                self.settle();
             }
         }
     }
@@ -931,14 +813,10 @@ impl<T: Component> AnyColumn for Column<T> {
     }
 
     fn load(&mut self, ids: &[u8], bytes: &[u8]) {
-        self.stamp.changed();
-        self.ordered.take();
+        self.change();
         // The snapshot reader validated every column before committing any changes. Reuse
         // capacities, and read unaligned data without assuming alignment of network buffers.
-        let mut sorted = std::mem::take(&mut self.rows.ids);
-        sorted.clear();
-        sorted.extend(ids.as_chunks::<8>().0.iter().map(|id| EntityId(u64::from_le_bytes(*id))));
-        self.rows = Rows::from_sorted(sorted);
+        self.rows.reset(ids.as_chunks::<8>().0.iter().map(|id| EntityId(u64::from_le_bytes(*id))));
         self.data.clear();
         if size_of::<T>() == 0 {
             self.data.resize(self.rows.ids.len(), T::zeroed());
@@ -948,11 +826,10 @@ impl<T: Component> AnyColumn for Column<T> {
     }
 
     fn update(&mut self, ids: &[u8], bytes: &[u8]) {
-        if !self.rows.sorted || self.rows.dirty() || bytemuck::cast_slice::<EntityId, u8>(&self.rows.ids) != ids {
+        if !self.rows.sorted() || self.rows.dirty() || bytemuck::cast_slice::<EntityId, u8>(&self.rows.ids) != ids {
             self.load(ids, bytes);
         } else if AnyColumn::bytes(self) != bytes {
             self.stamp.changed();
-            self.ordered.take();
             if size_of::<T>() != 0 {
                 for (value, raw) in self.data.iter_mut().zip(bytes.chunks_exact(size_of::<T>())) {
                     *value = bytemuck::pod_read_unaligned(raw);
@@ -997,8 +874,7 @@ impl<T: Component> AnyColumn for Column<T> {
             return Err(format!("{}: values out of order or of entities not alive", T::NAME));
         }
         let (ids, data): (Vec<EntityId>, Vec<T>) = pairs.into_iter().map(|(id, v)| (EntityId(id), v)).unzip();
-        self.stamp.changed();
-        self.ordered.take();
+        self.change();
         self.rows = Rows::from_sorted(ids);
         self.data = data;
         Ok(())

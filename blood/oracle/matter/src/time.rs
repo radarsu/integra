@@ -6,6 +6,7 @@ use std::time::Instant;
 use integra_kernel::math::{Aabb, Vec3};
 use integra_kernel::World;
 use integra_math::random::Rng;
+use integra_matter::water::{self, Bed};
 use integra_matter::{BRICK, Budget, Lump, Matter, Op, Shape, mesh, pieces, settle, unsettle, voxel};
 use integra_terrain::mesh::GroundLook;
 
@@ -93,6 +94,7 @@ pub fn all() {
             black_box(mesh::column(&matter, c[0], c[1], Some(&look)));
         }
     });
+    waters(&c, &matter);
     falls(&c);
     let block = Lump { min: [100, 20, 100], size: [20, 60, 20], voxels: vec![voxel(3, 15); 24_000], step: 1 };
     fastest("24,000 voxels in 32 pieces", 1, |n| {
@@ -103,6 +105,23 @@ pub fn all() {
     fastest("base", 1, |_| base(&c));
     let l = level("walled-pass", 11, 0);
     fastest("base of the walled pass", 1, |_| base(&l));
+}
+
+/// Water in the dug valley: poured into the pits, and half of what the lowest of it holds standing level there.
+fn waters(c: &Case, matter: &Matter) {
+    let bed = |cell: [i32; 2]| {
+        let (x, z) = water::middle(cell);
+        let land = c.land.ground.height_at(x, z);
+        if x.abs() > 30.0 || z.abs() > 30.0 { Bed::Drain(land - 1.0) } else { Bed::Ground(matter.top(x, z).unwrap_or(land)) }
+    };
+    let cells = || (-40..40).flat_map(|k| (-40..40).map(move |i| [i, k]));
+    let low = cells().fold([0, 0], |a, b| if bed(b).height() < bed(a).height() { b } else { a });
+    let poured = (0..64).map(|n| [n % 8 * 10 - 35, n / 8 * 10 - 35]);
+    fastest("pour of 5 m3", 64, |_| poured.clone().for_each(|at| drop(black_box(water::pour(bed, at, 5.0)))));
+    let (mut wet, top) = (0, bed(low).height() + 2.5);
+    let volume = water::stand(bed, low, top).map_or(0.0, |p| p.held * 0.5);
+    fastest("water settling level", 1, |_| wet = water::settle(bed, low, top, volume).map_or(0, |p| p.wet.count()));
+    println!("{wet} cells wet");
 }
 
 /// Sixteen pillars cut through at their feet: what looking for what falls costs a pillar.

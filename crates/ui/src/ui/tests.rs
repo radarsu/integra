@@ -1,8 +1,12 @@
 //! Tests of a loaded document: sliced and inked pictures, nodes sized and placed by values, hits,
 //! entrances and leaves, and the atlas.
 
+use std::collections::BTreeMap;
+
+use integra_math::random::Rng;
+
 use super::*;
-use crate::raster;
+use crate::{Quad, Sound, raster};
 use crate::quads::{FULL, bounds, grown, grown_about, rect_quad};
 
 /// A 12-unit picture in nine parts of 4: red corners, green edges, and a middle of a white and
@@ -107,7 +111,7 @@ fn a_sliced_picture_costs_the_atlas_one_picture_whatever_its_nodes_size() {
     let (large, _) = sliced(80, 70);
     for ui in [small, large] {
         assert_eq!(
-            ui.images.keys().copied().collect::<Vec<_>>(),
+            ui.icons.iter().flat_map(Icon::sizes).collect::<Vec<_>>(),
             vec![(12, 12, false)],
             "drawn once, at its own size"
         );
@@ -167,8 +171,13 @@ const SEAL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height
 /// A document of `children` on a 500 × 500 screen at one pixel a reference pixel, with
 /// `s.svg` the [`SEAL`] and `p.svg` the sliced [`PICTURE`].
 fn ui_of(children: &str) -> Ui {
+    ui_on([500, 500], children)
+}
+
+/// As [`ui_of`], on a screen of another size.
+fn ui_on([width, height]: [u32; 2], children: &str) -> Ui {
     let doc = format!(
-        r#"{{"reference_height": 500, "root": {{"style": {{"width": 500, "height": 500}}, "children": [{children}]}}}}"#
+        r#"{{"reference_height": {height}, "root": {{"style": {{"width": {width}, "height": {height}}}, "children": [{children}]}}}}"#
     );
     let files = move |path: &str| match path {
         "doc.json" => Some(doc.clone().into_bytes()),
@@ -198,7 +207,7 @@ fn an_icon_growing_in_is_rasterised_once_at_its_size_and_its_quad_grown() {
         }
     }
     assert_eq!(rasterized, 1, "drawn once");
-    assert_eq!(ui.images.keys().copied().collect::<Vec<_>>(), vec![(96, 96, false)], "at its size");
+    assert_eq!(ui.icons.iter().flat_map(Icon::sizes).collect::<Vec<_>>(), vec![(96, 96, false)], "at its size");
     let largest = widths.iter().copied().fold(0.0, f32::max);
     assert!(largest > 96.0 * 1.4, "grown in from 1.65 times its size: {largest}");
     assert_eq!(widths.last(), Some(&96.0), "and settled at it");
@@ -299,13 +308,47 @@ fn a_full_atlas_lets_go_of_what_was_drawn_least_lately_and_keeps_what_is_on_scre
             // Drawn as a document that never filled its atlas draws it.
             let mut fresh = ui_of(children);
             let want = raster::draw(&fresh.frame(500.0, 500.0, &values, 1.0 / 60.0), 500, 500, [0.0; 3]);
-            let got = raster::draw(&Paint { quads: &ui.quads, atlas: &ui.atlas, sounds: &[] }, 500, 500, [0.0; 3]);
+            let got = raster::draw(&Paint { quads: ui.quads.all(), atlas: &ui.atlas, sounds: &[] }, 500, 500, [0.0; 3]);
             assert!(got == want, "frame {frame}: drawn as afresh");
         }
     }
     assert!(evicted > 0, "the atlas filled and made room");
     assert_eq!(rasterized[0], 3, "all three at first");
     assert_eq!(rasterized[1..], [1; 79], "then only the seal at its new size: what stays on screen stays");
+}
+
+#[test]
+fn more_than_the_atlas_held_at_first_is_drawn_whole_and_once() {
+    // Twelve seals of 300 pixels and more, all on screen, and a banner wider than the atlas was:
+    // more than a million texels each way of looking at it.
+    let seals: Vec<String> = (0..12)
+        .map(|i| {
+            let (x, y, size) = (i % 4 * 350, i / 4 * 350, 300 + i);
+            format!(r#"{{"kind": "icon", "src": "s.svg", "style": {{"position": "absolute", "left": {x}, "top": {y}, "width": {size}, "height": {size}}}}}"#)
+        })
+        .collect();
+    let banner = r#"{"kind": "icon", "src": "s.svg", "style": {"position": "absolute", "left": 0, "top": 1060, "width": 1300, "height": 40}}"#;
+    let children = format!("{}, {banner}", seals.join(", "));
+    let screen = [1400, 1100];
+    let mut ui = ui_on(screen, &children);
+    let shown = ui.frame(1400.0, 1100.0, &Values::new(), 0.1).quads.len();
+    assert_eq!(shown, 13, "every one of them is drawn");
+    assert_eq!(ui.report().atlas, AtlasReport { rasterized: 13, evicted: 0 });
+    // Each shows its own texels, drawn before the atlas grew or after.
+    let drawn = raster::draw(&Paint { quads: ui.quads.all(), atlas: &ui.atlas, sounds: &[] }, 1400, 1100, [0.0; 3]);
+    for (i, seal) in seals.iter().enumerate() {
+        let mut alone = ui_on(screen, seal);
+        let want = raster::draw(&alone.frame(1400.0, 1100.0, &Values::new(), 0.1), 1400, 1100, [0.0; 3]);
+        let (x, y) = (i % 4 * 350, i / 4 * 350);
+        for row in y..y + 340 {
+            // (A share of a larger atlas rounds elsewhere: a shade at most.)
+            let at = (row * 1400 + x) * 4..(row * 1400 + x + 340) * 4;
+            let off = drawn[at.clone()].iter().zip(&want[at]).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(off <= Some(1), "seal {i}, row {row}: off by {off:?}");
+        }
+    }
+    ui.frame(1400.0, 1100.0, &Values::new(), 0.1);
+    assert_eq!(ui.report().atlas, AtlasReport::default(), "and stays drawn");
 }
 
 #[test]
@@ -884,4 +927,167 @@ fn health_coming_back_by_the_tick_keeps_one_steady_light_and_promises_nothing() 
     }
     let (least, most) = lights.iter().fold((1.0f32, 0.0f32), |(a, b), &l| (a.min(l), b.max(l)));
     assert!(least > 0.97 && most <= 1.0, "a steady light, no flicker: {least}..{most}");
+}
+
+/// A document with everything that animates, or that something elsewhere moves, in it: rows deep
+/// enough to be painted in several pieces.
+const LIVELY: &str = r##"{
+    "reference_height": 500, "icons": ["a.svg", "b.svg", "late.svg"],
+    "fonts": [{"name": "test", "src": "test.ttf"}],
+    "keep_clear": [{"name": "middle", "left": "40%", "right": "40%", "top": "40%", "bottom": "40%"}],
+    "templates": {
+        "row": {"id": "row@{n}", "present": "$row.@{n}.shown", "opacity": "$row.@{n}.opacity", "fade": 0.1,
+            "reset": "$row.@{n}.who", "style": {"flex_direction": "row", "gap": 4}, "fill": "#2228",
+            "leave": {"to": [30, 0], "hold": 0.02, "time": 0.05},
+            "enter": {"from": [0, 20], "delay": 0.02, "time": 0.06}, "sound": "row",
+            "children": [
+                {"id": "row@{n}/name", "kind": "text", "text": "{row.@{n}.name} {row.@{n}.left:clock}", "size": 14,
+                 "outline": {"width": 1, "color": "#000"}},
+                {"kind": "icon", "src": "$row.@{n}.icon", "style": {"width": 20, "height": 20}, "visible": "$row.@{n}.lit",
+                 "enter": {"scale": 1.4, "time": 0.05, "curve": "back"}},
+                {"id": "row@{n}/bar", "kind": "bar", "value": "$row.@{n}.health", "ease": 0.05, "fill": "#111", "ticks": 4,
+                 "trail": {"color": "#f00", "delay": 0.05, "rate": 2}, "color": "#0f0",
+                 "rise": {"color": "#0a0", "rate": 3, "glint": {"color": "#fff", "fade": 0.05}},
+                 "flash": "$row.@{n}.health", "flash_on": "falls", "flash_time": 0.05,
+                 "style": {"width": 60, "height": 10}},
+                {"kind": "ring", "value": "$row.@{n}.left", "color": "#ff0", "track": "#333", "thickness": 3,
+                 "pulse": "$row.@{n}.low", "flash": "$row.@{n}.ready", "style": {"width": 18, "height": 18}},
+                {"repeat": {"times": 3, "as": "k", "count": "$row.@{n}.pips"}, "id": "row@{n}/pip@{k}", "fill": "#fff",
+                 "extent": ["$row.@{n}.pip", 6]}
+            ]}
+    },
+    "root": {"style": {"flex_direction": "column", "gap": 3}, "children": [
+        {"id": "title", "kind": "text", "text": "{title}", "size": 20, "shadow": {"color": "#000"}},
+        {"id": "map", "style": {"position": "absolute", "right": 10, "top": 10, "width": 120, "height": 90}, "children": [
+            {"id": "me", "fill": "#f00", "obstacle": "names", "translate": ["$me.x", "$me.y"], "style": {"position": "absolute", "width": 8, "height": 8}},
+            {"id": "town", "kind": "text", "text": "Town", "size": 10, "style": {"position": "absolute"},
+             "label": {"group": "names", "around": ["$town.x", "$town.y", 6], "optional": true}},
+            {"id": "gate", "kind": "text", "text": "{gate}", "size": 10, "style": {"position": "absolute"},
+             "label": {"group": "names", "around": ["$gate.x", 30, 6], "first": "$gate.first"}}
+        ]},
+        {"id": "plate", "at": ["$plate.x", 0.5], "pivot": [0.5, 1], "fill": "#0008", "may_cover": ["middle"], "children": [
+            {"kind": "image", "image": "face", "rotate": "$plate.turn", "style": {"width": 16, "height": 16}, "radius": "full"},
+            {"kind": "icon", "src": "p.svg", "slice": [4, 4, 4, 4], "style": {"width": 60, "height": 24}}
+        ]},
+        {"id": "twin", "opacity": "$twin.a", "fade": 0.05, "fill": "#00f", "style": {"width": 9, "height": 9},
+         "enter": {"from": [9, 0], "time": 0.05}},
+        {"id": "twin", "opacity": "$twin.b", "present": "$twin.there", "fill": "#0ff", "style": {"width": 9, "height": 9},
+         "enter": {"from": [9, 0], "time": 0.05}},
+        {"id": "rows", "opacity": "$rows", "fade": 0.05, "children": [
+            {"use": "row", "args": {"n": "@{r}"}, "repeat": {"times": 9, "as": "r"}}
+        ], "style": {"flex_direction": "column", "gap": 2}}
+    ]}
+}"##;
+
+fn lively() -> Ui {
+    let files = |path: &str| match path {
+        "doc.json" => Some(LIVELY.as_bytes().to_vec()),
+        "test.ttf" => Some(include_bytes!("../../fixtures/SasameSerif-Medium.ttf").to_vec()),
+        "a.svg" | "b.svg" | "p.svg" => Some(PICTURE.as_bytes().to_vec()),
+        _ => None,
+    };
+    Ui::load("doc.json", &files).unwrap()
+}
+
+/// Something else for one of the names `LIVELY` binds, now and then nothing at all.
+fn stir(values: &mut BTreeMap<String, Value>, r: &mut Rng) {
+    let row = r.below(9);
+    let on = r.below(3) > 0;
+    let (name, value): (String, Value) = match r.below(24) {
+        0 => ("title".into(), ["Dawn", "The long way round", ""][r.below(3) as usize].into()),
+        1 => ("me.x".into(), r.range(0.0, 110.0).into()),
+        2 => ("town.x".into(), r.range(0.0, 110.0).into()),
+        3 => ("gate.first".into(), on.into()),
+        4 => ("plate.x".into(), r.unit().into()),
+        5 => ("plate.turn".into(), r.range(0.0, 360.0).into()),
+        6 => ("twin.a".into(), (r.below(2) as f32).into()),
+        7 => ("twin.there".into(), on.into()),
+        8 => ("rows".into(), (r.below(4) as f32 / 3.0).into()),
+        9 | 10 => (format!("row.{row}.shown"), on.into()),
+        11 => (format!("row.{row}.opacity"), r.unit().into()),
+        12 => (format!("row.{row}.who"), r.below(3).into()),
+        13 => (format!("row.{row}.name"), ["Oni", "Ume of the hill", "\u{10ffff}?"][r.below(3) as usize].into()),
+        14 => (format!("row.{row}.left"), r.range(0.0, 90.0).into()),
+        15 => (format!("row.{row}.icon"), ["a.svg", "b.svg", "late.svg", "no.svg", ""][r.below(5) as usize].into()),
+        16 => (format!("row.{row}.lit"), on.into()),
+        17 | 18 => (format!("row.{row}.health"), r.unit().into()),
+        19 => (format!("row.{row}.low"), (r.below(4) == 0).into()),
+        20 => (format!("row.{row}.ready"), on.into()),
+        21 => (format!("row.{row}.pips"), r.below(4).into()),
+        22 => (format!("row.{row}.pip"), (4 + r.below(4)).into()),
+        _ => ("gate".into(), ["North gate", "Gate"][r.below(2) as usize].into()),
+    };
+    if r.below(12) == 0 {
+        values.remove(&name);
+    } else {
+        values.insert(name, value);
+    }
+}
+
+#[test]
+fn a_new_screen_drops_the_warnings_of_what_is_no_longer_wrong() {
+    let doc = r#"{"reference_height": 100, "fonts": [{"name": "test", "src": "test.ttf"}],
+        "root": {"id": "name", "kind": "text", "text": "{name}"}}"#;
+    let files = |path: &str| match path {
+        "doc.json" => Some(doc.as_bytes().to_vec()),
+        "test.ttf" => Some(include_bytes!("../../fixtures/SasameSerif-Medium.ttf").to_vec()),
+        _ => None,
+    };
+    let mut ui = Ui::load("doc.json", &files).unwrap();
+    ui.frame(100.0, 100.0, &Values::new(), 0.1);
+    assert_eq!(ui.report().warnings, ["no value for `{name}` in name"]);
+    let mut values = Values::new();
+    values.set("name", "Ume");
+    ui.frame(200.0, 200.0, &values, 0.1);
+    assert_eq!(ui.report().warnings, [""; 0]);
+}
+
+#[test]
+fn what_is_kept_is_what_would_be_painted_afresh() {
+    // Two of a document given the same frames, one of them painting every piece of it every time.
+    for seed in 0..12 {
+        let mut r = Rng::seeded(seed);
+        let (mut kept, mut afresh) = (lively(), lively());
+        let face = |v: u8, w: u32| vec![v; (w * 8 * 4) as usize];
+        let mut bound = BTreeMap::new();
+        (0..200).for_each(|_| stir(&mut bound, &mut r));
+        let (mut stood, mut quads) = (0, 0);
+        let mut screen = (900.0, 500.0);
+        for frame in 0..500 {
+            // Bursts of change, and lulls long enough for everything to come to rest.
+            let stirs = if frame / 40 % 2 == 0 { r.below(3) } else { 0 };
+            let dt = [0.016, 0.016, 0.0, 0.1, 1.0][r.below(5) as usize];
+            let turned = r.below(60) == 0;
+            if turned {
+                screen = [(900.0, 500.0), (640.0, 750.0), (1300.0, 700.0)][r.below(3) as usize];
+            }
+            (0..stirs + 20 * turned as u32).for_each(|_| stir(&mut bound, &mut r));
+            let mut values = Values::new();
+            bound.iter().for_each(|(name, value)| values.set(name, value.clone()));
+            let handed = (r.below(90) == 0).then(|| face(r.below(255) as u8, 8 + 8 * r.below(2)));
+            for ui in [&mut kept, &mut afresh] {
+                if let Some(face) = &handed {
+                    ui.set_image("face", (face.len() / 32) as u32, 8, face);
+                }
+                if frame == 260 {
+                    ui.add_icon("late.svg", PICTURE.as_bytes()).unwrap();
+                }
+            }
+            afresh.kept.forget_pieces();
+            let sounds = |ui: &mut Ui| ui.frame(screen.0, screen.1, &values, dt).sounds.to_vec();
+            assert_eq!(sounds(&mut kept), sounds(&mut afresh), "seed {seed}, frame {frame}: the sounds");
+            let (got, want) = (kept.quads.all(), afresh.quads.all());
+            assert_eq!(got.len(), want.len(), "seed {seed}, frame {frame}: as many quads");
+            for (i, (got, want)) in got.iter().zip(want).enumerate() {
+                assert!(bytemuck::bytes_of(got) == bytemuck::bytes_of(want), "seed {seed}, frame {frame}: quad {i}: {got:?}, not {want:?}");
+            }
+            let told = |ui: &Ui| serde_json::to_value(ui.report()).unwrap();
+            assert_eq!(told(&kept), told(&afresh), "seed {seed}, frame {frame}: the report");
+            assert_eq!(kept.wanted_icons().collect::<Vec<_>>(), afresh.wanted_icons().collect::<Vec<_>>());
+            stood += kept.kept.pieces.iter().filter(|p| p.shown == kept.frames && p.painted != kept.frames).count();
+            quads += got.len();
+        }
+        assert!(quads > 20_000, "seed {seed}: it shows something ({quads} quads)");
+        assert!(stood > 500, "seed {seed}: and much of it stood ({stood} pieces)");
+    }
 }

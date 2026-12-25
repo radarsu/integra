@@ -12,8 +12,12 @@
 //! snapshot as a [`Cut`], shared with whoever made it: it keeps it to reference without copying
 //! it, compares only the sections its maker does not already know to be the same (`crate::delta`),
 //! and writes the message from its parts as they lie, with storage it keeps from state to state
-//! (the instructions, the compressed payload, LZ4's table). The message's own bytes are all a
-//! state allocates.
+//! (the delta, a whole state's compressed payload, LZ4's table).
+//!
+//! **A delta is coded by what the states before it taught** ([`Learned`]: how likely each field is to
+//! change, and by how much). That is kept with each state, at both ends, as its snapshot is: a
+//! delta begins with what its baseline's left, so a state lost on the way taught neither end
+//! anything the other does not know.
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -21,7 +25,9 @@ use lz4_flex::block::{CompressTable, compress_into, compress_into_with_table, ge
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::delta::{Cut, Weights};
+use crate::cut::Cut;
+use crate::delta::{Delta, Learned};
+use crate::weights::Weights;
 use crate::{DecodeError, ServerMsg, StateMsg, Travel};
 
 /// A bounded presentation queue. Wire deltas must be decoded before insertion. Every state is
@@ -67,8 +73,6 @@ impl StateInbox {
 }
 
 pub const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
-// A literal instruction can cost one tag per byte. Bound inflation before allocating.
-const MAX_DELTA_BYTES: usize = MAX_SNAPSHOT_BYTES * 2 + 5;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StateCompression {
@@ -126,17 +130,18 @@ pub(crate) fn unpack(
 pub struct StateUpdate {
     /// This state's number: one more than the encoder's last, across resets.
     pub id: u64,
-    /// None means a full snapshot. Otherwise the decoded payload contains lossless
-    /// copy/literal/XOR/rows instructions referencing the state numbered `base`, which the
-    /// decoder holds: the last one sent ([`Baseline::Sent`]), or one the client acknowledged
-    /// ([`Baseline::Acknowledged`]).
+    /// None: the payload is the whole snapshot. Otherwise it is how the snapshot's fields differ
+    /// from those of the state numbered `base` (`crate::delta`), which the decoder holds: the last
+    /// one sent ([`Baseline::Sent`]), or one the client acknowledged ([`Baseline::Acknowledged`]).
     pub base: Option<u64>,
     pub ack: u32,
     pub asked: u32,
     pub queued: u16,
     pub buffered_ms: f32,
     pub travel: Travel,
+    /// Of a whole snapshot: a delta is as short as it gets.
     pub compression: StateCompression,
+    #[serde(with = "integra_kernel::bytes")]
     pub payload: Vec<u8>,
     /// [`StateMsg::signals`], as they are (never a delta), each part with the state it was first
     /// sent with: states that may be lost carry again those of the states not acknowledged yet,
@@ -149,6 +154,7 @@ pub struct StateUpdate {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Said {
     pub state: u64,
+    #[serde(with = "integra_kernel::bytes")]
     pub bytes: Vec<u8>,
 }
 
@@ -173,17 +179,21 @@ pub enum Baseline {
 pub const BASELINES: usize = 32;
 
 /// A state encoded and kept ([`StateEncoder`]): its number, its snapshot (the one its maker
-/// handed over, not a copy) and the signals first sent with it.
+/// handed over, not a copy), what the states up to it taught and the signals first sent with it.
 struct Kept {
     id: u64,
     cut: Arc<Cut>,
+    learned: Learned,
     signals: Vec<u8>,
 }
 
-/// A state decoded and kept ([`StateDecoder`]): its number and snapshot.
+/// A state decoded and kept ([`StateDecoder`]): its number, its snapshot and what the states up to
+/// it taught.
+#[derive(Default)]
 struct Decoded {
     id: u64,
     snapshot: Vec<u8>,
+    learned: Learned,
 }
 
 /// What a state says besides its snapshot and its signals ([`StateEncoder::encode_cut`]): as
@@ -197,8 +207,8 @@ pub struct Head {
     pub travel: Travel,
 }
 
-/// The most storage an encoder keeps from one state to the next for its instructions and its
-/// compressed payload, each: a state that took more (a whole view of a large world) gives it back.
+/// The most storage an encoder keeps from one state to the next for a delta and for a whole state
+/// compressed, each: a state that took more (a whole view of a large world) gives it back.
 const SCRATCH: usize = 256 * 1024;
 
 #[derive(Default)]
@@ -210,25 +220,18 @@ pub struct StateEncoder {
     /// those from the newest acknowledged on ([`Baseline::Acknowledged`]).
     kept: VecDeque<Kept>,
     id: u64,
-    compression: StateCompression,
     baseline: Baseline,
     /// The newest state the client said it holds.
     acknowledged: u64,
-    /// The last delta's instructions: storage for the next one's.
-    instructions: Vec<u8>,
+    /// The last delta: storage for the next one's.
+    delta: Delta,
     packer: Packer,
 }
 
 impl StateEncoder {
-    /// Disable compression for bandwidth comparisons; ordinary connections use LZ4. Deltas
-    /// reference the last state encoded.
-    pub fn new(compression: StateCompression) -> Self {
-        Self { compression, ..Self::default() }
-    }
-
-    /// An encoder whose deltas reference what the client acknowledged ([`Baseline::Acknowledged`]).
-    pub fn acknowledged(compression: StateCompression) -> Self {
-        Self { compression, baseline: Baseline::Acknowledged, ..Self::default() }
+    /// An encoder whose deltas reference `baseline`.
+    pub fn new(baseline: Baseline) -> Self {
+        Self { baseline, ..Self::default() }
     }
 
     pub fn baseline(&self) -> Baseline {
@@ -286,28 +289,33 @@ impl StateEncoder {
         mut weights: Option<&mut Weights>,
     ) -> Vec<u8> {
         let reference = match self.baseline {
-            Baseline::Sent => self.kept.back(),
-            Baseline::Acknowledged => self.kept.front().filter(|k| k.id == self.acknowledged),
+            Baseline::Sent => self.kept.back_mut(),
+            Baseline::Acknowledged => self.kept.front_mut().filter(|k| k.id == self.acknowledged),
         };
         let snapshot = cut.snapshot();
-        let mut base = None;
+        let (mut base, mut learned) = (None, Learned::default());
         if let Some(reference) = reference {
-            crate::delta::encode(&reference.cut, cut, &mut self.instructions, weights.as_deref_mut());
-            if self.instructions.len() + 10 < snapshot.len() {
+            learned = match self.baseline {
+                // No other state is coded against it.
+                Baseline::Sent => std::mem::take(&mut reference.learned),
+                Baseline::Acknowledged => reference.learned.clone(),
+            };
+            let coded = self.delta.encode(&reference.cut, cut, &mut learned, weights.as_deref_mut());
+            if coded && self.delta.coded.len() + 10 < snapshot.len() {
                 base = Some(reference.id);
             }
         }
-        let payload = if base.is_some() {
-            &self.instructions[..]
+        self.id += 1;
+        let (payload, compression, unpacked) = if base.is_some() {
+            (&self.delta.coded[..], StateCompression::None, self.delta.coded.len())
         } else {
+            learned = Learned::default();
             if let Some(weights) = weights.as_deref_mut() {
                 weights.whole(cut);
             }
-            snapshot
+            let (payload, compression) = self.packer.pack(snapshot);
+            (payload, compression, snapshot.len())
         };
-        let unpacked = payload.len();
-        self.id += 1;
-        let (payload, compression) = self.packer.pack(payload, self.compression);
         // What the client may not have yet: the signals of every state kept after the one it
         // acknowledged (none with `Sent`: the last one was delivered), then this one's.
         let said = Signals {
@@ -350,9 +358,9 @@ impl StateEncoder {
         if self.baseline == Baseline::Acknowledged {
             kept.extend_from_slice(signals);
         }
-        self.kept.push_back(Kept { id: self.id, cut: Arc::clone(cut), signals: kept });
-        if self.instructions.capacity() > SCRATCH {
-            self.instructions = Vec::new();
+        self.kept.push_back(Kept { id: self.id, cut: Arc::clone(cut), learned, signals: kept });
+        if self.delta.coded.capacity() > SCRATCH {
+            self.delta.coded = Vec::new();
         }
         self.packer.trim();
         if let Some(weights) = weights {
@@ -371,7 +379,7 @@ impl Head {
     }
 }
 
-/// [`pack`] for an encoder's payloads, one after another: the same bytes, written to storage it
+/// [`pack`] for an encoder's whole states, one after another: the same bytes, written to storage it
 /// keeps, with LZ4's table kept too (cleared for each, not made again).
 #[derive(Default)]
 struct Packer {
@@ -382,8 +390,8 @@ struct Packer {
 }
 
 impl Packer {
-    fn pack<'a>(&'a mut self, bytes: &'a [u8], compression: StateCompression) -> (&'a [u8], StateCompression) {
-        if compression == StateCompression::Lz4 && bytes.len() >= COMPRESS_FROM {
+    fn pack<'a>(&'a mut self, bytes: &'a [u8]) -> (&'a [u8], StateCompression) {
+        if bytes.len() >= COMPRESS_FROM {
             let room = 4 + get_maximum_output_size(bytes.len());
             if self.packed.len() < room {
                 self.packed.resize(room, 0);
@@ -543,12 +551,14 @@ impl StateDecoder {
         if said > MAX_SNAPSHOT_BYTES {
             return Err(bad("signals too large"));
         }
-        let limit = if update.base.is_some() { MAX_DELTA_BYTES } else { MAX_SNAPSHOT_BYTES };
-        let payload = unpack(update.payload, update.compression, limit, "state payload")?;
-        // Reconstruct separately: a malformed reference never partly modifies a baseline.
-        let snapshot = match reference {
-            Some(at) => crate::delta::decode(&self.kept[at].snapshot, &payload)?,
-            None => payload,
+        let payload = unpack(update.payload, update.compression, MAX_SNAPSHOT_BYTES, "state payload")?;
+        // Reconstruct separately: a malformed delta never partly modifies a baseline.
+        let (snapshot, learned) = match reference {
+            Some(at) => {
+                let mut learned = self.kept[at].learned.clone();
+                (crate::delta::decode(&self.kept[at].snapshot, &payload, &mut learned)?, learned)
+            }
+            None => (payload, Learned::default()),
         };
         // What the states decoded before carried is not handed on again.
         let after = if integra_kernel::fault!("protocol.signals_handed_on_twice") { 0 } else { self.id.unwrap_or(0) };
@@ -568,10 +578,11 @@ impl StateDecoder {
             let oldest = usize::from(self.kept.front().is_some_and(|k| k.id == self.pinned));
             self.kept.remove(oldest).expect("kept")
         } else {
-            Decoded { id: 0, snapshot: Vec::new() }
+            Decoded::default()
         };
         kept.id = update.id;
         kept.snapshot.clone_from(&snapshot);
+        kept.learned = learned;
         self.kept.push_back(kept);
         self.id = Some(update.id);
         Ok(ServerMsg::State(StateMsg {
@@ -682,7 +693,7 @@ mod tests {
             world.insert(e, Moving(i as u64));
             world.insert(e, Still(i as u64 * 7));
         }
-        let mut encoder = StateEncoder::new(StateCompression::None);
+        let mut encoder = StateEncoder::default();
         let mut weights = Weights { by_entity: true, ..Weights::default() };
         let travel = Travel { held_ms: 3.5, link_ms: 20.0 };
         let mut weighed = |world: &World, weights: &mut Weights| {
@@ -692,7 +703,8 @@ mod tests {
         };
         let first = weighed(&world, &mut weights);
         assert!(weights.full);
-        assert_eq!(weights.literal(), weights.snapshot, "a full state is all literal");
+        let carried = |weights: &Weights| weights.other + weights.columns.iter().map(|c| c.payload).sum::<f64>();
+        assert_eq!((carried(&weights) as usize, weights.payload), (weights.snapshot, weights.snapshot), "a whole state is all of it");
         assert_eq!(weights.wire, first.len());
         let names = Cut::new(state(&world).snapshot).column_names();
         let column = |weights: &Weights, name: &str| {
@@ -700,13 +712,15 @@ mod tests {
         };
         assert!(column(&weights, "test.Moving").snapshot > 50 * 16);
 
-        // Only one entity's moving value changes: the delta's literal bytes are its, in that column.
+        // Only one entity's moving value changes: the delta's bytes are its, in that column.
         world.get_mut::<Moving>(ids[17]).unwrap().0 = 0xFFFF_FFFF_FFFF;
         let second = weighed(&world, &mut weights);
         assert!(!weights.full);
         let moving = column(&weights, "test.Moving");
-        assert!(moving.literal > 0 && moving.literal <= 8, "{moving:?}");
-        assert_eq!(column(&weights, "test.Still").literal, 0, "nothing of the still column changed");
+        assert!(moving.payload > 5.0 && moving.payload < 14.0, "{moving:?}");
+        assert_eq!(column(&weights, "test.Still").payload, 0.0, "nothing of the still column changed");
+        assert!((carried(&weights) - weights.payload as f64).abs() < 1.0, "{} of {}", carried(&weights), weights.payload);
+        assert!(weights.entities[&ids[17].0] > 3.0 && weights.entities[&ids[17].0] <= moving.payload);
         assert_eq!(weights.entities.keys().copied().collect::<Vec<_>>(), vec![ids[17].0]);
         assert!(weights.payload < weights.snapshot);
 

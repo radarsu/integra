@@ -166,3 +166,161 @@ test "the probes are counted whole, the uniform that places them too" {
         close_core(move core)
     }
 }
+
+test "light that goes on is told from light that jumps" {
+    let l = noon()
+    let key = ProbeKey.of(l)
+    l.sun.direction.x += 0.03
+    l.sun.color.z *= 0.9
+    assert !key.close(ProbeKey.of(l)) && key.follows(ProbeKey.of(l))
+    l.sun.color.z *= 0.5
+    assert !key.follows(ProbeKey.of(l))
+}
+
+/// Probes in a box of cells, each hit by a few lamps' light, with fills and walls among them.
+priv fn scattered_probes(lo: [i32; 3], size: [i32; 3], seed: u32) -> ProbeSet {
+    let r = Lcg { state: seed }
+    let set = ProbeSet {}
+    let cells = size[0] * size[1] * size[2]
+    let surfels = 64 + cells.to_u32() / 2
+    for _ in 0..surfels {
+        let x = r.signed()
+        let y = r.signed()
+        let normal = ig.math.vec3(x, y, r.signed()).normalize_or_zero()
+        let red = r.unit()
+        let green = r.unit()
+        let albedo = ig.math.vec3(red, green, r.unit())
+        let open = r.unit()
+        let sun = r.next()
+        let lamp = ig.math.Vec3.splat(r.unit())
+        let probe = (r.next() >> 8) % cells.to_u32()
+        set.surfels.push(Surfel { albedo, normal, open, sun, lamp, always: ig.math.Vec3.ZERO, probe, fill: 0.0 })
+    }
+    for i in 0..cells {
+        let cell: [i32; 3] = [lo[0] + i % size[0], lo[1] + i / size[0] % size[1], lo[2] + i / size[0] / size[1]]
+        if (r.next() >> 8) % 8 == 0 && !set.probes.is_empty() {
+            set.fills.push(ProbeFill { cell, probe: (r.next() >> 8) % set.probes.len().to_u32() })
+        } else {
+            let rays: [u16; 32] = [PROBE_SKY; 32]
+            for k in 0..PROBE_RAYS { if (r.next() >> 8) % 3 > 0 { rays[k] = ((r.next() >> 8) % surfels).to_u16() } }
+            set.probes.push(Probe { cell, rays })
+        }
+        if (r.next() >> 8) % 4 == 0 {
+            let at: [u8; 3] = [0; 3]
+            for k in 0..3 { at[k] = ((r.next() >> 8) % 128).to_u8() }
+            set.walls.push(Walls { cell, at })
+        }
+    }
+    set
+}
+
+/// The volume's texture, written as `write_probes` writes the GPU's.
+priv fn paint_probes(mut texture: Vec<u8>, data: [u8], part: Part) {
+    let (images, row, apart) = part.images()
+    let height = (part.y[1] - part.y[0]).to_u64()
+    let layers = (part.z[1] - part.z[0]).to_u64()
+    let across = (PROBE_COLUMNS * PROBE_SLABS).to_u64()
+    for image in 0..images.to_u64() {
+        for z in 0..layers {
+            for y in 0..height {
+                let from = (image * apart + (z * height + y) * row) * 8
+                let to = ((z + part.z[0].to_u64()) * PROBE_VOLUME[1].to_u64() + y + part.y[0].to_u64()) * across
+                    + image * PROBE_COLUMNS.to_u64() + part.x[0].to_u64()
+                for k in 0..row * 8 { texture[to * 8 + k] = data[from + k] }
+            }
+        }
+    }
+}
+
+/// The sky each way under `lighting`.
+priv fn sky_of(mut models: AirModels, lighting: Lighting) -> [ig.math.Vec4; 9] {
+    let harmonics = SkyHarmonics {}
+    harmonics.of(mut models, lighting)
+}
+
+test "a volume written as it changes holds what one written whole does" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let one = Probes.new(mut core)
+        let models = AirModels {}
+        let ids: Vec<ProbesId> = []
+        for i in 0i32..5 {
+            ids.push(one.add(scattered_probes([i * 17 - 40, -2 + i, (i * 31) % 60 - 30], [14, 6 + i, 12], 7 + i.to_u32())))
+        }
+        // What was never written reads as nothing the GPU's would hold.
+        let texture: Vec<u8> = Vec.filled(probe_volume_bytes(), 0xFF)
+        let light = noon()
+        let eye = ig.math.vec3(3.0, 5.0, -8.0)
+        let written: u64 = 0
+        for step in 0..60 {
+            // The camera walks round, climbs once, and is elsewhere at once; the light goes on.
+            if step == 20 {
+                eye.y += 40.0
+            } else if step == 40 {
+                eye = ig.math.vec3(-900.0, 5.0, 700.0)
+            } else if step == 41 {
+                eye = ig.math.vec3(30.0, 5.0, 10.0)
+            } else {
+                eye.x += 9.0 * (step.to_f32() * 0.3).cos()
+                eye.z += 9.0 * (step.to_f32() * 0.3).sin()
+            }
+            if step % 5 == 0 { light.sun.direction.x += 0.02 }
+            if step == 10 { one.remove(ids[1]) }
+            if step == 30 { let _ = one.add(scattered_probes([-6, 0, -6], [12, 5, 12], 99)) }
+            if step == 50 { one.remove(ids[3]) }
+            let sky = sky_of(mut models, light)
+            one.relight(mut models, light, sky)
+            let origin = one.place(ProbeSet.cell_of(eye))
+            one.move_to(origin)
+            for part in one.take_stale(origin) {
+                let data = one.texels(origin, part)
+                written += data.len()
+                paint_probes(mut texture, data, part)
+            }
+            let whole: Vec<u8> = Vec.filled(probe_volume_bytes(), 0xFF)
+            for part in parts_of(origin, volume_cells(origin)) {
+                paint_probes(mut whole, one.texels(origin, part), part)
+            }
+            assert whole == texture
+        }
+        assert written < probe_volume_bytes() * 15
+        close_core(move core)
+    }
+}
+
+test "probes lit as the light goes on end as if lit at once" {
+    provide { ig.gpu.Driver, Shaders, std.sys.SystemEnv, std.sys.SystemFs } {
+        let core = test_core(.{ settings: plain_settings() })?
+        let one: Probes = Probes.new(mut core)
+        let other: Probes = Probes.new(mut core)
+        let models = AirModels {}
+        for i in 0i32..6 {
+            let _ = one.add(scattered_probes([i * 12, 0, 0], [10, 6, 10], i.to_u32()))
+            let _ = other.add(scattered_probes([i * 12, 0, 0], [10, 6, 10], i.to_u32()))
+        }
+        let light = noon()
+        let sky = sky_of(mut models, light)
+        one.relight(mut models, light, sky)
+        assert one.sets.all(|s| s.lit == 1)
+        light.sun.direction.x += 0.02
+        let sky = sky_of(mut models, light)
+        let frames: u32 = 0
+        while one.sets.any(|s| s.lit < 2) {
+            one.relight(mut models, light, sky)
+            frames += 1
+        }
+        // A few sets a frame.
+        assert frames >= 3 && frames <= 6
+        other.relight(mut models, light, sky)
+        for i in 0..one.sets.len() {
+            for k in 0..one.sets[i].light.len() {
+                for side in 0..6 { assert one.sets[i].light[k].sides[side] == other.sets[i].light[k].sides[side] }
+            }
+        }
+        light.sun.color = ig.math.Vec3.splat(0.1)
+        let sky = sky_of(mut models, light)
+        one.relight(mut models, light, sky)
+        assert one.sets.all(|s| s.lit == 3)
+        close_core(move core)
+    }
+}

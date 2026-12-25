@@ -24,11 +24,11 @@
 //!   late, stalled, dropped from a full queue: `integra_host::SeatCounts`);
 //! - its states: how long each was held from the start of the tick it was built on to its
 //!   encoding (`held`), the part of that it waited for the writer once handed over (`writer`),
-//!   the encoding (delta and LZ4: `encode`) and the socket write (`write`); bytes on the wire and
+//!   the encoding (`encode`) and the socket write (`write`); bytes on the wire and
 //!   decoded (and of those the bytes the encoder did not have to read: of the sections the view's
 //!   cache told unchanged), full states, states coalesced (the writer sending only the newest of those due at
-//!   once, or a newer replacing one before the writer took it: `skipped`), and the literal bytes
-//!   the deltas carried for each component type (`columns`: which mechanism the bytes are for).
+//!   once, or a newer replacing one before the writer took it: `skipped`), and the bytes
+//!   the deltas took for each component type (`columns`: which mechanism the bytes are for).
 //!
 //! Measuring a state costs it no lock, no name and no allocation. The counters are atomics. The
 //! simulation thread keeps what it measures of a client's commands to itself ([`CommandTimes`],
@@ -176,7 +176,7 @@ pub struct Peer {
     pub times: Mutex<PeerTimes>,
 }
 
-/// A [`Peer`]'s histograms of its link and its states (µs) and the literal bytes by component
+/// A [`Peer`]'s histograms of its link and its states (µs) and the bytes by component
 /// type: what its reader and its writer hand over, about once a second each.
 #[derive(Default)]
 pub struct PeerTimes {
@@ -200,8 +200,12 @@ pub struct CommandTimes {
     pub late_states: u64,
 }
 
-/// A column's literal bytes in the deltas, and its bytes in the snapshots.
-type Bytes = [u64; 2];
+/// The bytes the states' payloads took for a column, and its bytes in the snapshots.
+type Bytes = (f64, u64);
+
+fn sum(a: Bytes, b: Bytes) -> Bytes {
+    (a.0 + b.0, a.1 + b.1)
+}
 
 /// The bytes of each component type: of the layout the client's states have now by the column's
 /// place in it, and of the layouts before by name.
@@ -215,10 +219,10 @@ struct Columns {
 impl Columns {
     /// The states since are of another layout, whose columns are `names`.
     fn layout(&mut self, names: Vec<String>) {
-        let totals = std::mem::replace(&mut self.totals, vec![[0; 2]; names.len()]);
+        let totals = std::mem::replace(&mut self.totals, vec![Bytes::default(); names.len()]);
         for (name, bytes) in std::mem::replace(&mut self.names, names).into_iter().zip(totals) {
             let kept = self.earlier.entry(name).or_default();
-            *kept = [kept[0] + bytes[0], kept[1] + bytes[1]];
+            *kept = sum(*kept, bytes);
         }
     }
 
@@ -227,7 +231,7 @@ impl Columns {
         let mut named: BTreeMap<&str, Bytes> = self.earlier.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect();
         for (name, bytes) in self.names.iter().zip(&self.totals) {
             let kept = named.entry(name).or_default();
-            *kept = [kept[0] + bytes[0], kept[1] + bytes[1]];
+            *kept = sum(*kept, *bytes);
         }
         named
     }
@@ -262,12 +266,11 @@ impl Written {
             // Another layout (the first, as a rule): what was measured of the last goes first.
             peer.wrote(self);
             self.schema = cut.schema();
-            self.columns = vec![[0; 2]; weights.columns.len()];
+            self.columns = vec![Bytes::default(); weights.columns.len()];
             self.names = Some(cut.column_names());
         }
         for (total, column) in self.columns.iter_mut().zip(&weights.columns) {
-            total[0] += column.literal as u64;
-            total[1] += column.snapshot as u64;
+            *total = sum(*total, (column.payload, column.snapshot as u64));
         }
         self.states.push(times.map(|time| time.as_micros().min(u32::MAX as u128) as u32));
     }
@@ -290,8 +293,7 @@ impl Peer {
             times.columns.layout(names);
         }
         for (total, bytes) in times.columns.totals.iter_mut().zip(&mut written.columns) {
-            *total = [total[0] + bytes[0], total[1] + bytes[1]];
-            *bytes = [0; 2];
+            *total = sum(*total, std::mem::take(bytes));
         }
     }
 
@@ -370,22 +372,23 @@ impl Peer {
     }
 }
 
-/// The heaviest component types by literal bytes, each with its share of the literal bytes and its
-/// estimated share of `wire` (compression works on the whole payload: shared alike).
+/// The heaviest component types by the bytes the payloads took for them, each with its share of
+/// those and so of `wire` (estimated: a whole state's payload is compressed as one, and a message
+/// has more in it than its payload).
 fn top_columns(columns: &Columns, wire: u64) -> Value {
     let columns = columns.named();
-    let literal: u64 = columns.values().map(|c| c[0]).sum();
+    let carried: f64 = columns.values().map(|c| c.0).sum();
     let mut heaviest: Vec<(&str, Bytes)> = columns.into_iter().collect();
-    heaviest.sort_by(|a, b| b.1[0].cmp(&a.1[0]).then(a.0.cmp(b.0)));
-    let share = |n: u64| if literal == 0 { 0.0 } else { (n as f64 / literal as f64 * 1000.0).round() / 1000.0 };
+    heaviest.sort_by(|a, b| b.1.0.total_cmp(&a.1.0).then(a.0.cmp(b.0)));
+    let share = |n: f64| if carried == 0.0 { 0.0 } else { (n / carried * 1000.0).round() / 1000.0 };
     Value::Array(
         heaviest
             .into_iter()
             .take(TOP_COLUMNS)
-            .map(|(name, [bytes, snapshot])| {
+            .map(|(name, (bytes, snapshot))| {
                 json!({
                     "component": name,
-                    "literal_bytes": bytes,
+                    "payload_bytes": bytes.round() as u64,
                     "snapshot_bytes": snapshot,
                     "share": share(bytes),
                     "wire_bytes_estimated": (share(bytes) * wire as f64).round(),

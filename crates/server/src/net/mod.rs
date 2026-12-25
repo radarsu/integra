@@ -87,7 +87,7 @@ mod inboxes;
 mod limits;
 mod link;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod transport;
 pub(crate) mod webtransport;
 mod writer;
@@ -115,9 +115,9 @@ use integra_analytics::{self as analytics, Event as AnalyticsEvent};
 use integra_host::Link;
 use integra_kernel::{Command, Hosting, Profile, Record, Sent};
 use integra_protocol::{
-    Audience, Auth, Character, ClientMsg, Head, INPUT_REDUNDANCY, MAX_CLIENT_MESSAGE, MAX_FOUND_BYTES,
+    Audience, Auth, Baseline, Character, ClientMsg, Head, INPUT_REDUNDANCY, MAX_CLIENT_MESSAGE, MAX_FOUND_BYTES,
     MAX_HELLO_MESSAGE, MAX_KNOWN_CONTENT, MAX_SAY_BYTES, MAX_STATE_INTERVAL, PARTITION_NAME_LENGTH, PROTOCOL_VERSION,
-    Play, Refusal, SAY_BURST, SAY_EVERY_MS, Secret, ServerMsg, StateCompression, StateEncoder, Travel, Unsaid, Weights,
+    Play, Refusal, SAY_BURST, SAY_EVERY_MS, Secret, ServerMsg, StateEncoder, Travel, Unsaid, Weights,
     decode, encode, hello_protocol,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
@@ -152,6 +152,10 @@ pub(crate) enum Control {
     Resync,
 }
 
+/// How much is read off a WebSocket at once: a few messages after the `Hello` (which takes several reads). The library
+/// zeroes as much before every read and keeps it for as long as the connection lasts, and left to itself makes it
+/// 128 KB: a fifth of what a server of many small messages did.
+const READ_AT_ONCE: usize = 2 * MAX_CLIENT_MESSAGE;
 /// How long a new connection has to say `Hello`, and the accounts and the simulation to answer.
 pub const HANDSHAKE: Duration = Duration::from_secs(10);
 /// How long the simulation has to seat a client that founds a place: the world is built first.
@@ -180,11 +184,14 @@ pub async fn upgrade<G: Hosting>(
     let Some(slot) = state.guard.connect(client) else {
         return (StatusCode::TOO_MANY_REQUESTS, "too many connections from your address").into_response();
     };
-    ws.max_message_size(MAX_HELLO_MESSAGE).max_frame_size(MAX_HELLO_MESSAGE).on_upgrade(move |socket| async move {
-        let (sink, stream) = socket.split();
-        session::<G>(socket_sink(sink), socket_stream(stream), client, country(&headers), state, None).await;
-        drop(slot);
-    })
+    ws.max_message_size(MAX_HELLO_MESSAGE)
+        .max_frame_size(MAX_HELLO_MESSAGE)
+        .read_buffer_size(READ_AT_ONCE)
+        .on_upgrade(move |socket| async move {
+            let (sink, stream) = socket.split();
+            session::<G>(socket_sink(sink), socket_stream(stream), client, country(&headers), state, None).await;
+            drop(slot);
+        })
 }
 
 /// The country a request comes from, as the proxy in front says (`CF-IPCountry`): for
@@ -811,11 +818,7 @@ pub(crate) async fn session<G: Hosting>(
     let mut out = Writer {
         sink,
         pacer: Pacer::new(link),
-        encoder: if unordered {
-            StateEncoder::acknowledged(StateCompression::Lz4)
-        } else {
-            StateEncoder::new(StateCompression::Lz4)
-        },
+        encoder: StateEncoder::new(if unordered { Baseline::Acknowledged } else { Baseline::Sent }),
         acked: acked.clone(),
         unordered,
         fence: 0,

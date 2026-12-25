@@ -1,19 +1,21 @@
 //! Cascaded shadow maps for the sun: the camera's view out to the shadow distance is cut into
 //! slices, each covered by its own orthographic view from the sun, drawn into one tile of a
-//! 2×2 depth atlas. Each cascade is the bounding sphere of its slice (so its size does not
-//! change as the camera turns) and its centre snaps to whole shadow texels (so edges do not
-//! crawl as the camera moves).
+//! 2×2 depth atlas. Each cascade is the smallest sphere round its slice (so its size does not
+//! change as the camera turns, and its texels are as fine as that allows: Valient, "Stable
+//! Rendering of Cascaded Shadow Maps", ShaderX6, 2008) and its centre snaps to whole shadow texels
+//! (so edges do not crawl as the camera moves).
 //!
 //! **Holding** ([`Settings::shadow_stagger`](crate::Settings::shadow_stagger)): a far cascade (the
 //! farther half of them, where a texel is far off) is made a share larger than its slice needs
 //! ([`STAGGER_ROOM`]) and keeps the projection it was last drawn with for as long as the camera's
 //! slice (and the shadow lookups' margin round it, [`HOLD_MARGIN`]) stays inside it, the sun and
-//! the cascade's size unchanged. The near ones are the tightest spheres round their slices,
-//! with no room to hold anything in; they follow the camera as without holding. Its centre is snapped to its own texels, so a held projection puts every texel
-//! where a fresh one would: what is sampled is the same, only a cascade that stays put can
-//! keep what it drew (shadow_cache.rs). One that is nearly out of room ([`STAGGER_SLACK`]) is
-//! re-centred early, at most one a frame and only on a frame no other cascade had to move, so
-//! the cascades' redraws are spread over frames rather than falling on the same one.
+//! the cascade's size unchanged. The near ones are the tightest spheres round their slices and
+//! follow the camera as without holding. A cascade's centre is snapped to its own texels, so a
+//! held projection puts every texel where a fresh one would: what is sampled is the same, only a
+//! cascade that stays put can keep what it drew (shadow_cache.rs). One that is nearly out of room
+//! ([`STAGGER_SLACK`]) is re-centred early, at most one a frame and only on a frame no other
+//! cascade had to move, so the cascades' redraws are spread over frames rather than falling on the
+//! same one.
 
 use integra_math::vec::{add, cross, dot, normalize_or_zero, scale, sub};
 
@@ -32,6 +34,9 @@ const LOG_SPLIT: f32 = 0.7;
 /// away, its texels six times the size of the one before it: a fence, a low wall or a lamp post
 /// lost its shadow past there, and cast it again only once the camera came close.
 const SPLIT_NEAR: f32 = 2.0;
+/// The share of its cascade's far end from which a receiver may be looked up in the next cascade too
+/// (`map_shadow` in shadows.wgsl blends into it over the last 15% of the slice).
+const HANDOVER: f32 = 0.85;
 /// Texels of a held cascade's edge the camera's slice keeps clear of: what shadow lookups reach
 /// past a receiver (its normal and sun offsets, the filter's taps, the clamp at the tile's edge).
 pub(crate) const HOLD_MARGIN: f32 = 8.0;
@@ -81,7 +86,7 @@ pub(crate) fn light_basis(sun: Vec3) -> Basis {
 
 pub(crate) fn cascades(camera: &CameraShape, sun: Vec3, distance: f32, count: usize, tile: u32) -> Vec<Cascade> {
     let basis = light_basis(sun);
-    slices(camera, distance, count).map(|(start, end)| cascade(&slice_corners(camera, start, end), &basis, end, tile, 0.0)).collect()
+    slices(camera, distance, count).map(|(start, end)| cascade(slice_ball(camera, start, end), &basis, end, tile, 0.0)).collect()
 }
 
 /// The view distances each of `count` cascades' slices runs between.
@@ -115,6 +120,18 @@ fn slice_corners(camera: &CameraShape, start: f32, end: f32) -> [Vec3; 8] {
     corners
 }
 
+/// The smallest sphere (its centre, its radius) round the camera's view between view distances
+/// `start` (from where the slice before it hands over) and `end`: on the view's axis, where the
+/// corners of both its ends are as far, or in the middle of the far one where the view opens so
+/// wide that this lies past it.
+fn slice_ball(camera: &CameraShape, start: f32, end: f32) -> (Vec3, f32) {
+    let start = start * HANDOVER;
+    let open = camera.tan_half_fov * camera.tan_half_fov * (1.0 + camera.aspect * camera.aspect);
+    let along = (0.5 * (1.0 + open) * (start + end)).min(end);
+    let radius = ((end - along) * (end - along) + open * end * end).sqrt();
+    (add(camera.eye, scale(camera.forward, along)), radius)
+}
+
 /// The cascades as [`cascades`] makes them, but each held where it was ([`Held`]) while the
 /// slice it covers stays inside it: the module documentation's *Holding*. `held` is what the
 /// previous frame drew with, kept up to date here.
@@ -137,11 +154,13 @@ pub(crate) fn held_cascades(
     // (None: it does not fit, or nothing is held).
     let mut early = None;
     let mut moved = false;
-    let room = |i: usize| if i >= (count / 2).max(1) { STAGGER_ROOM } else { 0.0 };
+    let far = |i: usize| i >= (count / 2).max(1);
+    let room = |i: usize| if far(i) { STAGGER_ROOM } else { 0.0 };
     for (i, (start, end)) in slices(camera, distance, count).enumerate() {
         let corners = slice_corners(camera, start, end);
-        let fresh = cascade(&corners, &basis, end, tile, room(i));
-        let room = held.cascades.get(i).filter(|old| old.radius == fresh.radius).and_then(|old| old.room(&corners, &basis));
+        let fresh = cascade(slice_ball(camera, start, end), &basis, end, tile, room(i));
+        let old = held.cascades.get(i).filter(|old| far(i) && old.radius == fresh.radius);
+        let room = old.and_then(|old| old.room(&corners, &basis));
         match room {
             Some(room) => {
                 if room < STAGGER_SLACK && early.is_none_or(|(_, least)| room < least) {
@@ -158,7 +177,7 @@ pub(crate) fn held_cascades(
     // One cascade nearly out of room re-centred early, on a frame nothing else moves.
     if let (false, Some((i, _))) = (moved, early) {
         let (start, end) = slices(camera, distance, count).nth(i).unwrap();
-        out[i] = cascade(&slice_corners(camera, start, end), &basis, end, tile, room(i));
+        out[i] = cascade(slice_ball(camera, start, end), &basis, end, tile, room(i));
     }
     held.cascades.clone_from(&out);
     out
@@ -207,8 +226,7 @@ impl Receivers {
     pub(crate) fn new(camera: &CameraShape, basis: &Basis, cascades: &[Cascade], tile: u32) -> Receivers {
         let mut start = 0.0;
         let slices = cascades.iter().map(|&c| {
-            // `map_shadow` blends into the next cascade over the last 15% of each.
-            let from = start * 0.85;
+            let from = start * HANDOVER;
             start = c.split;
             let mut bounds = [[f32::MAX; 3], [f32::MIN; 3]];
             for corner in slice_corners(camera, from, c.split) {
@@ -243,13 +261,6 @@ impl Receivers {
                 *bounds = None;
             }
         }
-    }
-
-    /// Whether what is looked up in some cascade comes within `texels` of its tile's edge.
-    pub(crate) fn reach_edge(&self, texels: f32) -> bool {
-        self.slices.iter().any(|(_, c, bounds)| {
-            bounds.is_some_and(|[lo, hi]| (0..2).any(|k| lo[k].abs().max(hi[k].abs()) > c.radius - texels * c.texel))
-        })
     }
 
     /// The texels of cascade `c` that may be looked up: from its tile's corner, half-open.
@@ -290,15 +301,11 @@ fn extend([lo, hi]: &mut [Vec3; 2], basis: &Basis, cascade: &Cascade, center: Ve
     }
 }
 
-/// The cascade round `corners` (its slice, ending `end` from the camera), `room` (a share of its
-/// radius) larger than they need.
-fn cascade(corners: &[Vec3; 8], basis: &Basis, end: f32, tile: u32, room: f32) -> Cascade {
-    // The slice's corners, their centroid, and the radius that holds them all.
-    let center = scale(corners.iter().fold([0.0; 3], |a, &c| add(a, c)), 1.0 / 8.0);
-    let radius =
-        corners.iter().map(|&c| dot(sub(c, center), sub(c, center)).sqrt()).fold(0.0, f32::max) * (1.0 + room);
-    // Quantised, so float noise in the corners cannot change it frame to frame.
-    let radius = (radius * 16.0).ceil() / 16.0;
+/// The cascade round a sphere (its slice's: [`slice_ball`], ending `end` from the camera), `room` (a
+/// share of its radius) larger than that.
+fn cascade((center, radius): (Vec3, f32), basis: &Basis, end: f32, tile: u32, room: f32) -> Cascade {
+    // Quantised, so a lens that breathes a little does not change it every frame.
+    let radius = (radius * (1.0 + room) * 16.0).ceil() / 16.0;
     let texel = 2.0 * radius / tile as f32;
     let snap = |v: f32| (v / texel).floor() * texel;
     let x = snap(dot(center, basis.right));
@@ -377,6 +384,23 @@ mod tests {
         let x = m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0];
         let y = m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1];
         [(x * 0.5 + 0.5) * tile as f32, (0.5 - y * 0.5) * tile as f32]
+    }
+
+    #[test]
+    fn a_cascade_is_the_smallest_sphere_round_its_slice() {
+        for (degrees, aspect) in [(20.0f32, 1.0), (30.0, 16.0 / 9.0), (55.0, 16.0 / 9.0), (90.0, 2.4)] {
+            let mut camera = camera([3.0, 2.0, -7.0], [0.6, -0.2, -1.0]);
+            (camera.tan_half_fov, camera.aspect) = ((degrees.to_radians() * 0.5).tan(), aspect);
+            for (start, end) in slices(&camera, 150.0, 3) {
+                let corners = slice_corners(&camera, start * HANDOVER, end);
+                let round = |c: Vec3| corners.iter().map(|&p| dot(sub(p, c), sub(p, c)).sqrt()).fold(0.0, f32::max);
+                let (center, radius) = slice_ball(&camera, start, end);
+                assert!((round(center) - radius).abs() < 1e-3 * radius, "{degrees}°: {radius} m, its corners {}", round(center));
+                // (By symmetry the smallest one's centre is on the view's axis.)
+                let least = (0..=400).map(|k| round(add(camera.eye, scale(camera.forward, end * k as f32 / 200.0)))).fold(f32::MAX, f32::min);
+                assert!(radius <= least * 1.0001, "{degrees}°: a sphere of {least} m holds the slice, not one of {radius} m only");
+            }
+        }
     }
 
     #[test]

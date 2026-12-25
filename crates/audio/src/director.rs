@@ -939,6 +939,7 @@ impl Audio {
             gain: h.gain.map(|g| g * v.volume),
             delay: h.delay,
             cutoff: h.cutoff,
+            highs: h.highs,
             send,
         }
     }

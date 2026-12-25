@@ -182,8 +182,10 @@ fn change(rng: &mut Random, worlds: &mut [World], w: usize, o: usize, snapshots:
             document["tick"] = serde_json::json!(world.tick() + 1);
             *world = World::from_document(schema(), &document).unwrap();
         }
-        21 if !alive.is_empty() => world.redact(pick(rng)),
-        22 if rng.below(4) == 0 => world.remove_unsent(),
+        21 if !alive.is_empty() => {
+            *world = world.shown(&Shown { redaction: &Redaction::of([pick(rng)]), ..Shown::default() });
+        }
+        22 if rng.below(4) == 0 => world.remove_components(|info| info.view == View::Never),
         23 if !alive.is_empty() => {
             world.insert(pick(rng), Unsent(rng.below(9)));
         }
@@ -313,20 +315,8 @@ fn every_part_of_a_snapshot_is_in_its_hash() {
         *w = World::from_document(schema(), &document).unwrap();
     }));
     // A view of the world (some of its sections' rows) hashes as the bytes it is.
-    let view = world.filtered_snapshot(&Without(a));
+    let view = world.filtered_snapshot(&Shown { hidden: &[a], ..Shown::default() });
     assert_eq!(view.hash(), Ok(by_definition(view.as_bytes())));
-}
-
-/// A view without one entity.
-struct Without(EntityId);
-
-impl SnapshotFilter for Without {
-    fn entity(&self, id: EntityId) -> bool {
-        id != self.0
-    }
-    fn component<'a>(&'a self, _: &ComponentInfo, _: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        Some(bytes)
-    }
 }
 
 #[test]

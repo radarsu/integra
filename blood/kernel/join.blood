@@ -1,29 +1,28 @@
 /// Entities with two components at once, in id order.
 namespace ig.kernel
 
-/// A walk over the rows of the ids two columns both hold, in id order, a [[Batch]] at a time. An `and` of
-/// two words ([[RowWord]]) says it of 64 ids at once. Nothing is allocated while the rows are in order, as they are
-/// whenever a step begins.
-priv struct Pairs {
-    by: Paired
-    /// Where the walk is: in the `k`th span of the one and the `at`th of the other, at word `number`; or, of rows put
-    /// in order aside, at the `k`th and the `at`th.
+/// A walk over the rows of the ids two columns both hold, in id order. An `and` of two words ([[RowWord]]) says it of
+/// 64 ids at once, so there is nothing to look up, to keep or to bring up to date, and nothing is allocated unless
+/// rows of a column only read are out of order.
+priv struct Walk {
+    /// In the `k`th span of the one and the `at`th of the other, at word `number`; or, of rows put in order aside, at the
+    /// `k`th and the `at`th.
     k: u64 = 0
     at: u64 = 0
     number: u64 = 0
-    /// What is walked instead of the columns' ids where some are out of order or gone.
-    in_a: Placed = Placed {}
-    in_b: Placed = Placed {}
+    /// Of the word before that one, the ids both hold that are still to come.
+    left: u64 = 0
+    u: RowWord = RowWord { held: 0, before: 0 }
+    v: RowWord = RowWord { held: 0, before: 0 }
+    /// What is walked instead of the columns' ids where some are out of order.
+    aside: Option<(Placed, Placed)> = .None
 }
 
-@derive(Copy, Eq)
-priv enum Paired { Run, Words, Placed }
-
-/// Some of the pairs: `n` of them, among the rows of the one column from `a` on and of the other from `b` on. Each
-/// is a row on from the one before in both columns (`even`), or there is one for each bit of `both`, whose row in a
-/// column is found among the bits that column `held`.
+/// Some of the way: `n` ids both hold, among the rows of the one column from `a` on and of the other from `b` on. Each is a
+/// row on from the one before in both columns (`even`), or there is one for each bit of `both`, whose row in a column is
+/// found among the bits that column `held`. None: the end.
 @derive(Copy)
-priv struct Batch {
+priv struct Stretch {
     n: u64 = 0
     even: bool = true
     a: u64 = 0
@@ -33,214 +32,216 @@ priv struct Batch {
     held_b: u64 = 0
 }
 
+/// The rows of id `k` of them in both columns: of the first of the bits left, taken from them, where it is not `even`.
 @inline(always)
-priv fn a_run(n: u64, a: u64, b: u64) -> Batch { Batch { n, a, b } }
-
-/// The rows of pair `k` in both columns: of the first of the bits left, taken from them, where it is not `even`.
-@inline(always)
-priv fn Batch.pair(mut p: Batch, k: u64) -> (u64, u64) {
-    if p.even { return (p.a.wrapping_add(k), p.b.wrapping_add(k)) }
-    let less = p.both.wrapping_sub(1)
-    let below = ~p.both & less
-    p.both &= less
-    (p.a.wrapping_add((p.held_a & below).popcount()), p.b.wrapping_add((p.held_b & below).popcount()))
+priv fn Stretch.pair(mut s: Stretch, k: u64) -> (u64, u64) {
+    if s.even { return (s.a.wrapping_add(k), s.b.wrapping_add(k)) }
+    let less = s.both.wrapping_sub(1)
+    let below = ~s.both & less
+    s.both &= less
+    (s.a.wrapping_add((s.held_a & below).popcount()), s.b.wrapping_add((s.held_b & below).popcount()))
 }
 
-/// The ids of rows that are out of order or gone, put in order, and the row of each.
-priv struct Placed { ids: Vec<EntityId> = [], rows: Vec<u32> = [] }
+/// The ids of rows that are out of order, put in order, and the row of each.
+priv struct Placed { ids: Vec<EntityId>, rows: Vec<u32> }
 
 priv fn Placed.of(r: Rows) -> Placed {
     let rows = r.ordered()
-    if ig.math.fault("kernel.join_plan_keeps_removed_rows") {
-        rows.clear()
-        for row in 0..r.stored() { rows.push(row.to_u32()) }
-    }
-    let ids = Vec.with_capacity<EntityId>(rows.len())
-    for row in rows { ids.push(r.ids[row.to_u64()]) }
-    Placed { ids, rows }
+    Placed { ids: [r.ids[row.to_u64()] for row in rows], rows }
 }
 
 /// Whether no id is missing between the first and the last.
 @inline(always)
 fn gapless(ids: [EntityId]) -> bool { ids.len() > 0 && ids[ids.len() - 1].raw - ids[0].raw == ids.len() - 1 }
 
-priv fn Pairs.of(a: Rows, b: Rows) -> Pairs {
-    if !(a.settled() && b.settled()) { return Pairs { by: .Placed, in_a: Placed.of(a), in_b: Placed.of(b) } }
-    Pairs { by: if gapless(a.ids) && gapless(b.ids) { .Run } else { .Words } }
+/// Which ids of a word have a row that is not gone.
+priv fn Rows.alive_in(r: Rows, w: RowWord) -> u64 {
+    let held = w.held
+    if ig.math.fault("kernel.join_plan_keeps_removed_rows") { return held }
+    for row in w.before..w.before + w.held.popcount() { if r.is_gone(row) { held &= ~(1 << (r.ids[row].raw % 64)) } }
+    held
 }
 
-/// The next batch: one of no pairs once there are no more.
-@inline(never)
-priv fn Pairs.next(mut p: Pairs, a: Rows, b: Rows) -> Batch {
-    match p.by {
-        .Run => {
-            let first = p.k == 0
-            p.k = 1
-            if first { one_run(a.ids, b.ids) } else { Batch {} }
-        },
-        .Words => next_word(mut p, a, b),
-        .Placed => next_placed(mut p),
-    }
-}
-
-/// What two columns share neither of which misses an id: every one from the later first to the earlier last.
-priv fn one_run(x: [EntityId], y: [EntityId]) -> Batch {
-    let from = std.num.max(x[0].raw, y[0].raw)
-    let to = std.num.min(x[x.len() - 1].raw, y[y.len() - 1].raw) + 1
-    if from >= to || (to - from == 1 && ig.math.fault("kernel.dense_join_misses_single_overlap")) { return Batch {} }
-    a_run(to - from, from - x[0].raw, from - y[0].raw)
-}
-
-/// The next word of ids of which both have some.
+/// Whether ids both hold (a bit each) come in runs long enough to be worth taking run by run.
 @inline(always)
-priv fn next_word(mut p: Pairs, a: Rows, b: Rows) -> Batch {
-    while p.k < a.spans.len() && p.at < b.spans.len() {
-        let (x, y) = (a.spans[p.k], b.spans[p.at])
-        let number = std.num.max(p.number, std.num.max(x.base, y.base))
+priv fn in_runs(both: u64) -> bool { both.popcount() >= 6 * (both & ~(both << 1)).popcount() }
+
+priv fn Walk.of(a: Rows, b: Rows) -> Walk {
+    Walk { aside: if a.sorted() && b.sorted() { .None } else { .Some((Placed.of(a), Placed.of(b))) } }
+}
+
+/// The next stretch.
+@inline(never)
+priv fn Walk.next(mut w: Walk, a: Rows, b: Rows) -> Stretch {
+    if w.aside is .Some(_) { return w.next_aside() }
+    if w.left != 0 { return w.next_run(a, b) }
+    let whole = a.dead == 0 && b.dead == 0
+    while w.k < a.spans.len() && w.at < b.spans.len() {
+        let (x, y) = (a.spans[w.k], b.spans[w.at])
+        let number = std.num.max(w.number, std.num.max(x.base, y.base))
         let end = std.num.min(x.base + x.len, y.base + y.len)
         while number < end {
             let (u, v) = (a.words[x.from + number - x.base], b.words[y.from + number - y.base])
             let both = u.held & v.held
             number += 1
-            if both == 0 { continue }
-            if ~both == 0 {
-                // One run for as many words as both have whole.
-                let n: u64 = 64
-                while number < end && ~(a.words[x.from + number - x.base].held & b.words[y.from + number - y.base].held) == 0 {
-                    number += 1
-                    n += 64
-                }
-                p.number = number
-                return a_run(n, u.before, v.before)
+            if !whole { both &= a.alive_in(u) & b.alive_in(v) }
+            if both == 0 || (both & (both - 1) == 0 && ig.math.fault("kernel.dense_join_misses_single_overlap")) { continue }
+            w.number = number
+            if in_runs(both) {
+                w.left = both
+                w.u = u
+                w.v = v
+                return w.next_run(a, b)
             }
-            p.number = number
-            return Batch {
+            return Stretch {
                 n: both.popcount(), even: false, a: u.before, b: v.before, both, held_a: u.held, held_b: v.held,
             }
         }
-        p.number = number
-        if x.base + x.len <= y.base + y.len { p.k += 1 } else { p.at += 1 }
+        w.number = number
+        if x.base + x.len <= y.base + y.len { w.k += 1 } else { w.at += 1 }
     }
-    Batch {}
+    Stretch {}
 }
 
-/// The next pair of rows put in order aside.
-priv fn next_placed(mut p: Pairs) -> Batch {
-    while p.k < p.in_a.ids.len() && p.at < p.in_b.ids.len() {
-        let (x, y) = (p.in_a.ids[p.k], p.in_b.ids[p.at])
-        if x <= y { p.k += 1 }
-        if y <= x { p.at += 1 }
-        if x == y { return a_run(1, p.in_a.rows[p.k - 1].to_u64(), p.in_b.rows[p.at - 1].to_u64()) }
+/// The first run of the ids left of a word, and on through the words after it that both hold whole.
+priv fn Walk.next_run(mut w: Walk, a: Rows, b: Rows) -> Stretch {
+    let at = w.left.trailing_zeros()
+    let n = (~(w.left >> at)).trailing_zeros()
+    let run = Stretch { n, a: w.u.row(1 << at), b: w.v.row(1 << at) }
+    if at + n < 64 {
+        w.left &= std.u64.MAX << (at + n)
+        return run
     }
-    Batch {}
+    w.left = 0
+    if a.dead > 0 || b.dead > 0 { return run }
+    let (x, y) = (a.spans[w.k], b.spans[w.at])
+    let end = std.num.min(x.base + x.len, y.base + y.len)
+    while w.number < end && ~(a.words[x.from + w.number - x.base].held & b.words[y.from + w.number - y.base].held) == 0 {
+        w.number += 1
+        run.n += 64
+    }
+    run
+}
+
+/// The next two rows put in order aside.
+priv fn Walk.next_aside(mut w: Walk) -> Stretch {
+    if w.aside is .Some((x, y)) {
+        while w.k < x.ids.len() && w.at < y.ids.len() {
+            let (i, j) = (w.k, w.at)
+            if x.ids[i] <= y.ids[j] { w.k += 1 }
+            if y.ids[j] <= x.ids[i] { w.at += 1 }
+            if x.ids[i] == y.ids[j] { return Stretch { n: 1, a: x.rows[i].to_u64(), b: y.rows[j].to_u64() } }
+        }
+    }
+    Stretch {}
+}
+
+/// The rows of every id both hold, in id order: `visit` is handed the row it has in each. It is called from one place, as
+/// what is handed on into a loop only then is made part of it.
+@inline(always)
+priv fn meet(a: Rows, b: Rows, visit: (u64, u64) -> ()) {
+    let walk = Walk.of(a, b)
+    let s = walk.next(a, b)
+    while s.n > 0 {
+        // In a place of its own, which the walk is not handed: kept in registers.
+        let left = s
+        for k in 0..left.n {
+            let (i, j) = left.pair(k)
+            visit(i, j)
+        }
+        s = walk.next(a, b)
+    }
 }
 
 // Of an empty column there is nothing to walk. Said before the rows are borrowed, it also lets a walk over a run
 // change many at a time: the borrow of an empty `Vec` points at one place shared by all of them, and rows that may
-// both be there are changed one by one. Ids and values are borrowed to the same length, so that one check does for
-// both.
+// both be there are changed one by one. What is changed is taken out of its column meanwhile, whose rows are walked.
 
 /// See every entity with both.
-@inline
+@inline(always)
 pub fn join<A, B>(a: Column<A>, b: Column<B>, see: (EntityId, A, B) -> ()) {
-    if a.rows.ids.len() == 0 || a.data.len() == 0 || b.data.len() == 0 { return }
+    if a.data.len() == 0 || b.data.len() == 0 { return }
     let rows = a.data.len()
     let (ids, xs, ys) = (a.rows.ids[0..rows], a.data[0..rows], b.data.view_of())
-    let pairs = Pairs.of(a.rows, b.rows)
-    let p = pairs.next(a.rows, b.rows)
-    while p.n > 0 {
-        // In a place of its own, which the walk is not handed: kept in registers.
-        let left = p
-        for k in 0..left.n {
-            let (i, j) = left.pair(k)
-            see(ids[i], xs[i], ys[j])
-        }
-        p = pairs.next(a.rows, b.rows)
-    }
+    meet(a.rows, b.rows) { i, j => see(ids[i], xs[i], ys[j]) }
 }
 
 /// Change the first of every entity with both. Its column counts as changed once anything is
 /// visited, written or not; a join with nothing in it leaves it as it was.
-@inline
+@inline(always)
 pub fn join_mut<A: Pod + Copy + std.Storable, B: std.Storable>(mut a: Column<A>, b: Column<B>, change: (EntityId, mut A, B) -> ()) {
     a.settle()
-    if a.rows.ids.len() == 0 || a.data.len() == 0 || b.data.len() == 0 { return }
-    let pairs = Pairs.of(a.rows, b.rows)
-    let p = pairs.next(a.rows, b.rows)
-    if p.n > 0 { a.stamp.changed() }
-    let rows = a.data.len()
+    if a.data.len() == 0 || b.data.len() == 0 { return }
+    let met = false
+    let data = std.mem.replace(mut a.data, Vec.new())
+    let rows = data.len()
     let (ids, ys) = (a.rows.ids[0..rows], b.data.view_of())
-    let xs = a.data.slice_mut(0, rows)
-    while p.n > 0 {
-        // In a place of its own, which the walk is not handed: kept in registers.
-        let left = p
-        for k in 0..left.n {
-            let (i, j) = left.pair(k)
-            let value = Pod.own(xs[i])
-            change(ids[i], mut value, ys[j])
-            xs[i] = value
-        }
-        p = pairs.next(a.rows, b.rows)
+    let xs = data.slice_mut(0, rows)
+    meet(a.rows, b.rows) { i, j =>
+        met = true
+        let value = Pod.own(xs[i])
+        change(ids[i], mut value, ys[j])
+        xs[i] = value
     }
+    a.data = data
+    if met { a.stamp.changed() }
 }
 
 /// [[join_mut]], both changed.
-@inline
+@inline(always)
 pub fn join_both<A: Pod + Copy + std.Storable, B: Pod + Copy + std.Storable>(mut a: Column<A>, mut b: Column<B>, change: (EntityId, mut A, mut B) -> ()) {
     a.settle()
     b.settle()
-    if a.rows.ids.len() == 0 || a.data.len() == 0 || b.data.len() == 0 { return }
-    let pairs = Pairs.of(a.rows, b.rows)
-    let p = pairs.next(a.rows, b.rows)
-    if p.n > 0 {
+    if a.data.len() == 0 || b.data.len() == 0 { return }
+    let met = false
+    let (data, others) = (std.mem.replace(mut a.data, Vec.new()), std.mem.replace(mut b.data, Vec.new()))
+    let rows = data.len()
+    let ids = a.rows.ids[0..rows]
+    let (xs, ys) = (data.slice_mut(0, rows), others.slice_mut(0, others.len()))
+    meet(a.rows, b.rows) { i, j =>
+        met = true
+        let value = Pod.own(xs[i])
+        let other = Pod.own(ys[j])
+        change(ids[i], mut value, mut other)
+        xs[i] = value
+        ys[j] = other
+    }
+    a.data = data
+    b.data = others
+    if met {
         a.stamp.changed()
         b.stamp.changed()
-    }
-    let rows = a.data.len()
-    let ids = a.rows.ids[0..rows]
-    let xs = a.data.slice_mut(0, rows)
-    let ys = b.data.view_of_mut()
-    while p.n > 0 {
-        // In a place of its own, which the walk is not handed: kept in registers.
-        let left = p
-        for k in 0..left.n {
-            let (i, j) = left.pair(k)
-            let value = Pod.own(xs[i])
-            let other = Pod.own(ys[j])
-            change(ids[i], mut value, mut other)
-            xs[i] = value
-            ys[j] = other
-        }
-        p = pairs.next(a.rows, b.rows)
     }
 }
 
 /// [[join_both]], where each column only counts as changed if a visit left one of its values
 /// another, to the bit: for a rule that settles values every tick and mostly settles them where
 /// they were.
-@inline
+@inline(always)
 pub fn join_amend<A: Pod + Copy + std.Storable, B: Pod + Copy + std.Storable>(mut a: Column<A>, mut b: Column<B>, change: (EntityId, mut A, mut B) -> ()) {
     a.settle()
     b.settle()
-    let pairs = Pairs.of(a.rows, b.rows)
-    let p = pairs.next(a.rows, b.rows)
-    while p.n > 0 {
-        // In a place of its own, which the walk is not handed: kept in registers.
-        let left = p
-        for k in 0..left.n {
-            let (i, j) = left.pair(k)
-            let value = Pod.own(a.data[i])
-            let other = Pod.own(b.data[j])
-            change(a.rows.ids[i], mut value, mut other)
-            if !Pod.same(value, a.data[i]) {
-                a.stamp.changed()
-                a.data[i] = value
-            }
-            if !Pod.same(other, b.data[j]) {
-                b.stamp.changed()
-                b.data[j] = other
-            }
+    if a.data.len() == 0 || b.data.len() == 0 { return }
+    let (changed_a, changed_b) = (false, false)
+    let (data, others) = (std.mem.replace(mut a.data, Vec.new()), std.mem.replace(mut b.data, Vec.new()))
+    let rows = data.len()
+    let ids = a.rows.ids[0..rows]
+    let (xs, ys) = (data.slice_mut(0, rows), others.slice_mut(0, others.len()))
+    meet(a.rows, b.rows) { i, j =>
+        let value = Pod.own(xs[i])
+        let other = Pod.own(ys[j])
+        change(ids[i], mut value, mut other)
+        if !Pod.same(value, xs[i]) {
+            changed_a = true
+            xs[i] = value
         }
-        p = pairs.next(a.rows, b.rows)
+        if !Pod.same(other, ys[j]) {
+            changed_b = true
+            ys[j] = other
+        }
     }
+    a.data = data
+    b.data = others
+    if changed_a { a.stamp.changed() }
+    if changed_b { b.stamp.changed() }
 }

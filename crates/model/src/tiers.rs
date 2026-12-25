@@ -2,15 +2,16 @@
 //! it can afford), and block-compressed ([`Blocks`]: BC7 for desktop GPUs, ASTC 4×4 for mobile
 //! ones) with their whole mip chains, which the renderer cannot make for compressed maps itself.
 //!
-//! Every level is made by the CPU's one mip filter, [`resize_map`], as the renderer makes the
-//! levels of uncompressed maps on the GPU (`integra-render`'s `mipmaps.wgsl`, to within a byte:
-//! that shader says why): an area filter over the level above (a 2×2 box where the size is
-//! even), colour averaged in linear light, a normal as the renormalised sum of its texels'
-//! directions, occlusion, roughness, metalness and subsurface as they are stored. So a tier is
-//! the full-size maps' own mip level, and a compressed chain holds the same levels as the
-//! uncompressed maps' would. A decal atlas's levels are made by the same filter
-//! ([`crate::decal`]). Encoding blocks is a tool's (`integra model pack`): it needs native
-//! encoders.
+//! Every level is made by the CPU's one mip filter ([`resize`], and [`resize_map`] of a map that
+//! stands alone), as the renderer makes the levels of uncompressed maps on the GPU
+//! (`integra-render`'s `mipmaps.wgsl`, to within a byte: that shader says why): an area filter
+//! over the level above (a 2×2 box where the size is even), colour averaged in linear light, a
+//! normal as the renormalised sum of its texels' directions, occlusion, metalness and subsurface
+//! as they are stored, and roughness widened by how far those normals part ([`widened`]): a bump
+//! too fine for its level goes on scattering light. So a tier is the full-size maps' own mip
+//! level, and a compressed chain holds the same levels as the uncompressed maps' would. A decal
+//! atlas's levels are made by the same filter ([`crate::decal`]). Encoding blocks is a tool's
+//! (`integra model pack`): it needs native encoders.
 
 use integra_math::color::{linear_to_srgb8, srgb8_to_linear};
 
@@ -114,18 +115,85 @@ pub fn halve(maps: &Textures) -> Textures {
 }
 
 /// `maps` filtered down to `width`×`height` (no larger than they are) as [`halve`] filters: each
-/// texel the area-weighted average of what it covers ([`resize_map`]). Maps are addressed by
-/// normalised UVs, so any size draws the same surface.
+/// texel the area-weighted average of what it covers ([`resize_map`]), its roughness [`widened`] by
+/// how far the normals it covers part. Maps are addressed by normalised UVs, so any size draws the
+/// same surface.
 pub fn resize(maps: &Textures, width: u32, height: u32) -> Textures {
     let from = (maps.width, maps.height);
     let to = (width.clamp(1, maps.width), height.clamp(1, maps.height));
+    let (mut normal, mut orm) = (Vec::new(), Vec::new());
+    // How far the normals under each texel agree: 1 where they are one, 0 where they cancel. (Of
+    // their own lengths, which a byte's rounding leaves a little off 1.)
+    let mut agree = Vec::new();
+    area_filter(
+        from,
+        to,
+        |i| {
+            let texel = &maps.normal[i * 4..][..4];
+            let n = direction(texel);
+            [n[0], n[1], n[2], f64::from(texel[3]), length(n)]
+        },
+        |[x, y, z, a, lengths], weight| {
+            normal.extend(encoded([x, y, z]));
+            normal.push((a / weight).round() as u8);
+            agree.push(length([x, y, z]) / lengths.max(1e-6));
+        },
+    );
+    let mut agree = agree.into_iter();
+    area_filter(
+        from,
+        to,
+        |i| std::array::from_fn(|c| f64::from(maps.orm[i * 4 + c])),
+        |sum: [f64; 4], weight| {
+            let [occlusion, roughness, metalness, subsurface] = sum.map(|s| s / weight);
+            let roughness = widened(roughness / 255.0, agree.next().expect("a texel of each map")) * 255.0;
+            orm.extend([occlusion, roughness, metalness, subsurface].map(|v| v.round() as u8));
+        },
+    );
     Textures {
         width: to.0,
         height: to.1,
         base_color: resize_map(&maps.base_color, from, to, Texels::Color),
-        normal: resize_map(&maps.normal, from, to, Texels::Normal),
-        orm: resize_map(&maps.orm, from, to, Texels::Linear),
+        normal,
+        orm,
     }
+}
+
+/// The roughness of a texel that stands for several of mean roughness `roughness` whose normals'
+/// mean is `agree` long (0..1).
+///
+/// The mean of unit normals falls short of 1 as they part: they are taken for a von Mises-Fisher
+/// lobe of concentration κ = (3a − a³) / (1 − a²) (Banerjee et al. 2005, as in Toksvig's and
+/// Olano & Baker's filtering), whose spread is a rough surface's slope variance, and variances
+/// add: α² gains [`PARTED`] / κ. Level by level, each on the one above, they add up to the whole
+/// chain's.
+pub fn widened(roughness: f64, agree: f64) -> f64 {
+    let a = agree.min(1.0);
+    let parted = PARTED * (1.0 - a * a) / (a * (3.0 - a * a));
+    let square = roughness * roughness;
+    (square * square + parted).min(1.0).sqrt().sqrt()
+}
+
+/// What a lobe of normals of concentration 1 adds to a surface's α² (`mipmaps.wgsl` has the same).
+/// Beckmann's α² is twice the slopes' variance on an axis, 1 / κ here, which would make it 2; the
+/// GGX lobe the renderer shades with is longer in the tail than the normals' own, and is nearest
+/// the mean of what the texels themselves reflect at this (`bench/optimizations/polish-geometry.md`).
+const PARTED: f64 = 1.0;
+
+/// The direction a texel encodes, not normalised: each byte centred on 127.5, so opposing normals
+/// cancel without inventing one.
+fn direction(texel: &[u8]) -> [f64; 3] {
+    std::array::from_fn(|c| f64::from(texel[c]) * 2.0 - 255.0)
+}
+
+fn length(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+/// A sum of directions, renormalised, as a normal map's bytes.
+fn encoded(sum: [f64; 3]) -> [u8; 3] {
+    let length = length(sum).max(1e-6);
+    sum.map(|v| ((v / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 /// What an RGBA8 map's texels hold, which says how [`resize_map`] averages them.
@@ -147,55 +215,61 @@ pub enum Texels {
 /// The CPU's one mip filter: every level a renderer is not left to make itself (block-compressed
 /// tiers, a decal atlas) is made by it.
 pub fn resize_map(rgba: &[u8], from: (u32, u32), to: (u32, u32), texels: Texels) -> Vec<u8> {
+    let mut out = Vec::with_capacity(to.0.max(1) as usize * to.1.max(1) as usize * 4);
+    area_filter(
+        from,
+        to,
+        |i| {
+            let texel = &rgba[i * 4..][..4];
+            let [r, g, b] = match texels {
+                Texels::Color => std::array::from_fn(|c| f64::from(srgb8_to_linear(texel[c]))),
+                Texels::Normal => direction(texel),
+                Texels::Linear => std::array::from_fn(|c| f64::from(texel[c])),
+            };
+            [r, g, b, f64::from(texel[3])]
+        },
+        |[r, g, b, a], weight| {
+            out.extend(match texels {
+                Texels::Color => [r, g, b].map(|v| linear_to_srgb8((v / weight) as f32)),
+                Texels::Normal => encoded([r, g, b]),
+                Texels::Linear => [r, g, b].map(|v| (v / weight).round() as u8),
+            });
+            out.push((a / weight).round() as u8);
+        },
+    );
+    out
+}
+
+/// For each texel of a map of `to`, row by row, over those of a map of `from` it covers: `put` with
+/// the sum of their `value`s (by their index), each by the area of it covered, and all that area.
+fn area_filter<const N: usize>(
+    from: (u32, u32),
+    to: (u32, u32),
+    value: impl Fn(usize) -> [f64; N],
+    mut put: impl FnMut([f64; N], f64),
+) {
     let (sw, sh) = (from.0 as usize, from.1 as usize);
     let (dw, dh) = ((to.0 as usize).clamp(1, sw), (to.1 as usize).clamp(1, sh));
-    let mut out = vec![0u8; dw * dh * 4];
     for y in 0..dh {
         // The source rows this one covers, each with its share of it (in units of `dh`).
         let (lo_y, hi_y) = (y * sh, (y + 1) * sh);
         for x in 0..dw {
             let (lo_x, hi_x) = (x * sw, (x + 1) * sw);
-            let (mut sum, mut weight) = ([0f64; 4], 0f64);
+            let (mut sum, mut weight) = ([0f64; N], 0f64);
             for sy in lo_y / dh..hi_y.div_ceil(dh) {
                 let wy = (hi_y.min((sy + 1) * dh) - lo_y.max(sy * dh)) as f64;
                 for sx in lo_x / dw..hi_x.div_ceil(dw) {
                     let wx = (hi_x.min((sx + 1) * dw) - lo_x.max(sx * dw)) as f64;
                     let w = wx * wy;
-                    let texel = &rgba[(sy * sw + sx) * 4..][..4];
-                    for (i, (s, &v)) in sum.iter_mut().zip(texel).enumerate() {
-                        let value = match texels {
-                            Texels::Color if i < 3 => f64::from(srgb8_to_linear(v)),
-                            Texels::Normal if i < 3 => f64::from(v) * 2.0 - 255.0,
-                            _ => f64::from(v),
-                        };
-                        *s += value * w;
+                    for (s, v) in sum.iter_mut().zip(value(sy * sw + sx)) {
+                        *s += v * w;
                     }
                     weight += w;
                 }
             }
-            let texel = &mut out[(y * dw + x) * 4..][..4];
-            match texels {
-                Texels::Color => {
-                    for i in 0..3 {
-                        texel[i] = linear_to_srgb8((sum[i] / weight) as f32);
-                    }
-                }
-                Texels::Normal => {
-                    let length = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt().max(1e-6);
-                    for i in 0..3 {
-                        texel[i] = ((sum[i] / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                    }
-                }
-                Texels::Linear => {
-                    for i in 0..3 {
-                        texel[i] = (sum[i] / weight).round() as u8;
-                    }
-                }
-            }
-            texel[3] = (sum[3] / weight).round() as u8;
+            put(sum, weight);
         }
     }
-    out
 }
 
 /// The whole mip chain of one RGBA8 `width`×`height` map ([`resize_map`] level by level),
@@ -328,6 +402,36 @@ mod tests {
         let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
         assert!((length - 1.0).abs() < 0.02, "unit length: {n:?}");
         assert!((n[0] - n[1]).abs() < 0.01, "between the two: {n:?}");
+    }
+
+    /// A bump too fine for a level roughens it: by nothing where the normals are one, however
+    /// their bytes round; by their spread where they part, as much whichever way the levels go
+    /// there; wholly where they cancel.
+    #[test]
+    fn normals_that_part_widen_the_roughness_of_the_level_above_them() {
+        let encode = |n: [f64; 3]| n.map(|v| ((v * 0.5 + 0.5) * 255.0).round() as u8);
+        // Ripples of 0.2 rad either way along x, on a surface leaning along y.
+        let rippled = |angle: f64| {
+            let mut maps = flat(8, 8, [9; 4], [0; 4], [255, 77, 0, 10]);
+            for (i, n) in maps.normal.chunks_exact_mut(4).enumerate() {
+                let a = if i % 2 == 0 { angle } else { -angle };
+                n[..3].copy_from_slice(&encode([a.sin(), 0.6 * a.cos(), 0.8 * a.cos()]));
+            }
+            maps
+        };
+        for level in &chain(rippled(0.0))[1..] {
+            assert_eq!(&level.orm[..4], &[255, 77, 0, 10], "normals that are one leave it as it is");
+        }
+        let levels = chain(rippled(0.2));
+        let want = widened(77.0 / 255.0, 0.2f64.cos());
+        assert!(want > 0.4, "{want}");
+        for level in &levels[1..] {
+            let got = f64::from(level.orm[1]) / 255.0;
+            assert!((got - want).abs() < 0.006, "{got}, not {want}, at {}×{}", level.width, level.height);
+        }
+        assert_eq!((levels[1].orm[0], levels[1].orm[3]), (255, 10));
+        assert_eq!(resize(&rippled(0.2), 1, 1).orm, levels[3].orm, "at one go or level by level");
+        assert_eq!(widened(0.3, 0.0), 1.0, "normals that cancel");
     }
 
     #[test]

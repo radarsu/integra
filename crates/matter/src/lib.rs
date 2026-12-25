@@ -33,8 +33,10 @@
 mod base;
 mod collapse;
 mod config;
+mod kept;
 pub mod lump;
 pub mod mesh;
+mod ops;
 pub mod pieces;
 mod query;
 mod shape;
@@ -49,10 +51,12 @@ mod tests;
 pub use base::{Base, BaseColumn, Extent};
 pub use collapse::{Budget, Island, Settled, Unsettled, settle, unsettle, unsettled};
 pub use config::{Config, Heal, Look, Material, Stamp, built_top};
+pub use kept::{Entry, PageIndex};
 pub use lump::Lump;
+pub use ops::{Op, Outcome, heal, pack};
 pub use query::Column;
 pub use shape::Shape;
-pub use state::{Entry, Head, Matter, Op, Outcome, Page, PageIndex, corner, heal, pack, roots};
+pub use state::{Head, Matter, Page, corner, roots};
 
 use std::sync::Arc;
 
@@ -107,15 +111,11 @@ pub fn cell_bit(cx: i32, cy: i32, cz: i32) -> Occupancy {
 /// the brick is made or first read (bricks never change), so a line through a brick can pass a
 /// cell of air in one stride (`Matter::blocks_line`).
 pub fn occupancy(voxels: &[u8]) -> Occupancy {
+    // A cell's four voxels of a column lie together, their fills in the low nibbles.
     let mut bits = 0;
-    for lz in 0..BRICK {
-        for lx in 0..BRICK {
-            for ly in 0..BRICK {
-                if fill(voxels[index(lx, ly, lz)]) > 0 {
-                    bits |= cell_bit(lx / CELL, ly / CELL, lz / CELL);
-                }
-            }
-        }
+    for (n, four) in voxels.as_chunks::<4>().0.iter().enumerate() {
+        let any = u32::from_le_bytes(*four) & 0x0f0f_0f0f != 0;
+        bits |= u64::from(any) << ((n >> 8) << 4 | (n >> 4 & 3) << 2 | n & 3);
     }
     bits
 }
@@ -137,6 +137,12 @@ pub fn quantize(share: f32) -> u8 {
     } else {
         f as u8
     }
+}
+
+/// The page brick `c` is listed by.
+#[inline]
+pub(crate) fn page_of(c: [i32; 3]) -> [i32; 2] {
+    [c[0].div_euclid(PAGE), c[2].div_euclid(PAGE)]
 }
 
 /// The brick a voxel coordinate is in, and where in it.

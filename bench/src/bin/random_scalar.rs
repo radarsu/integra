@@ -24,6 +24,8 @@ mod loops;
 #[path = "../../../crates/math/src/random.rs"]
 mod random;
 
+// `random.rs` asks for the macro at its crate root.
+use integra_math::fault;
 use std::{cell::RefCell, convert::Infallible, hint::black_box};
 
 use common::{

@@ -77,7 +77,7 @@ struct Scene {
     shadow: vec4<f32>,
     // World size of one shadow texel, per cascade.
     texel: vec4<f32>,
-    // x: SSAO on (1) or off (0); y: AO strength; z: rim strength; w: sun disc on
+    // x: screen-space AO on (1) or off (0); y: AO strength; z: rim strength; w: sun disc on
     params: vec4<f32>,
     // Mist. x: density per metre at height y; z: how fast it thins upwards, per metre; w: sun glow
     fog: vec4<f32>,
@@ -521,16 +521,6 @@ fn env_specular(r: vec3<f32>, roughness: f32) -> vec3<f32> {
     return mix(sharp, blurry, smoothstep(0.0, 0.75, roughness));
 }
 
-// Split-sum DFG term, analytic fit (Karis, "Physically Based Shading on Mobile").
-fn env_brdf(f0: vec3<f32>, roughness: f32, n_v: f32) -> vec3<f32> {
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r = roughness * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * n_v)) * r.x + r.y;
-    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
-    return f0 * ab.x + ab.y;
-}
-
 // ---- shadows ------------------------------------------------------------------------------------
 // The shadow maps' side (`map_shadow`) is shadows.wgsl's, or shadows_off.wgsl's; ambient occlusion
 // and contact shadows (`screen_ao`, `contact_shadow`) ao.wgsl's or ao_off.wgsl's; the clouds'
@@ -659,46 +649,6 @@ fn coat_lobe(s: Surface, v: vec3<f32>, l: vec3<f32>, roughness: f32) -> f32 {
     return f * d_ggx(clamp(dot(s.n, h), 0.0, 1.0), a) * v_smith(n_v, n_l, a) * n_l;
 }
 
-fn d_ggx(n_h: f32, a: f32) -> f32 {
-    let a2 = a * a;
-    let d = n_h * n_h * (a2 - 1.0) + 1.0;
-    return a2 / (PI * d * d);
-}
-
-fn v_smith(n_v: f32, n_l: f32, a: f32) -> f32 {
-    let a2 = a * a;
-    let gv = n_l * sqrt(n_v * n_v * (1.0 - a2) + a2);
-    let gl = n_v * sqrt(n_l * n_l * (1.0 - a2) + a2);
-    return 0.5 / max(gv + gl, 1e-5);
-}
-
-fn f_schlick(f0: vec3<f32>, v_h: f32) -> vec3<f32> {
-    let f = pow(1.0 - v_h, 5.0);
-    return f0 + (vec3<f32>(1.0) - f0) * f;
-}
-
-fn burley(n_v: f32, n_l: f32, l_h: f32, roughness: f32) -> f32 {
-    let f90 = 0.5 + 2.0 * roughness * l_h * l_h;
-    let lv = 1.0 + (f90 - 1.0) * pow(1.0 - n_l, 5.0);
-    let vv = 1.0 + (f90 - 1.0) * pow(1.0 - n_v, 5.0);
-    return lv * vv / PI;
-}
-
-fn d_charlie(n_h: f32, roughness: f32) -> f32 {
-    let inv = 1.0 / max(roughness, 0.07);
-    let sin2 = max(1.0 - n_h * n_h, 0.0078125);
-    return (2.0 + inv) * pow(sin2, inv * 0.5) / (2.0 * PI);
-}
-
-// Kajiya-Kay strand highlight along tangent `t`, shifted along the normal.
-fn strand_highlight(t: vec3<f32>, n: vec3<f32>, h: vec3<f32>, shift: f32, exponent: f32) -> f32 {
-    let ts = normalize(t + n * shift);
-    let t_h = dot(ts, h);
-    let sin_th = sqrt(max(1.0 - t_h * t_h, 0.0));
-    let atten = smoothstep(-1.0, 0.0, t_h);
-    return atten * pow(sin_th, exponent);
-}
-
 // The least share of the light a surface lit on its geometry keeps however far its relief (a
 // dressing's lean, a normal map) turns away from the light, as a fraction of what the bare
 // geometry would receive (`relief_cosine`).
@@ -739,7 +689,8 @@ fn direct_light(s: Surface, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, sha
     let l_h = clamp(dot(l, h), 0.0, 1.0);
     let a = max(s.roughness * s.roughness, 0.002);
     let f0 = mix(vec3<f32>(0.04), s.base, s.metalness);
-    let diffuse_color = s.base * (1.0 - s.metalness);
+    let mirrored = specular_albedo(s.roughness, n_v);
+    let diffuse_color = s.base * (1.0 - s.metalness) * under_the_surface(mirrored);
 
     // Diffuse: Burley, or for subsurface materials a wrapped, colour-shifted terminator (red light
     // travels further under skin) and softened shadows.
@@ -752,7 +703,7 @@ fn direct_light(s: Surface, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, sha
 
     // Specular: GGX with height-correlated Smith visibility.
     let f = f_schlick(f0, l_h);
-    var spec = f * (d_ggx(n_h, a) * v_smith(n_v, n_l, a)) * n_l;
+    var spec = f * bounces_again(f0, mirrored.x) * (d_ggx(n_h, a) * v_smith(n_v, n_l, a) * n_l);
     // Hair: two strand highlights (a white one, and a shifted one tinted by the hair colour).
     if (s.anisotropy > 0.0) {
         // Strand highlights are much narrower than a surface lobe of the same roughness.
@@ -808,7 +759,8 @@ fn shade_surface(s: Surface, world: vec3<f32>, ao: f32, sun_shadow_amount: f32) 
         irradiance = irradiance * cloud_ambient(world);
     }
     let diffuse_ao = mix(occlusion, sqrt(occlusion), s.subsurface * 0.6);
-    color = color + s.base * (1.0 - s.metalness) * irradiance * diffuse_ao;
+    let through = under_the_surface(specular_albedo(s.roughness, n_v));
+    color = color + s.base * (1.0 - s.metalness) * through * irradiance * diffuse_ao;
     if (FLAT) {
         // The sky's reflection as its diffuse light seen the mirrored way (no prefiltered map),
         // so metal and gloss still read.

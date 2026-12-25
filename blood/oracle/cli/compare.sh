@@ -6,10 +6,10 @@
 #   oracle/cli/compare.sh TOY_PROGRAM       compare a built Blood program's answers to the toy's cases with the Rust's
 #   GAMES=yard oracle/cli/compare.sh PROGRAM   the same for the yard's
 #
-# Needs the Rust built: ORACLE (default /tmp/oracle-target-cli/debug/oracle-cli; `cargo build` in oracle/cli makes it).
+# Needs the Rust built: ORACLE (default this checkout's; `scripts/oracle.sh cli help` makes it).
 set -euo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
-rust=${ORACLE:-/tmp/oracle-target-cli/debug/oracle-cli}
+rust=${ORACLE:-$here/../target/oracle/debug/oracle-cli}
 cases=$here/cli/fixtures/golden.cases
 data=$(cd "$here/../../shinobi-society/data" && pwd)
 work=$(mktemp -d)

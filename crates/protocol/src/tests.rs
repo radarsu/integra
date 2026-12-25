@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use integra_kernel::content::{self, ContentHash};
 use integra_kernel::serde::{Deserialize, Serialize};
-use integra_kernel::{Asked, Component, ComponentInfo, EntityId, Random, Schema, SectionMark, Sent, SnapshotFilter, ViewCache, World};
+use integra_kernel::{Asked, Component, EntityId, Random, Schema, SectionMark, Sent, Shown, ViewCache, World};
 
 use crate::*;
 
@@ -147,8 +147,8 @@ fn state(snapshot: Vec<u8>, ack: u32) -> StateMsg {
 }
 
 /// Encode a stream of states and decode it: every one comes out as it went in.
-fn round_trip(states: &[StateMsg], compression: StateCompression) -> Vec<StateUpdate> {
-    let mut encoder = StateEncoder::new(compression);
+fn round_trip(states: &[StateMsg]) -> Vec<StateUpdate> {
+    let mut encoder = StateEncoder::default();
     let mut decoder = StateDecoder::default();
     let mut updates = Vec::new();
     for sent in states {
@@ -172,15 +172,13 @@ fn deltas_of_random_worlds_decode_to_the_states_encoded() {
             change(&mut world, &mut alive, &mut rng);
             states.push(state(world.snapshot().into_bytes(), tick));
         }
-        for compression in [StateCompression::None, StateCompression::Lz4] {
-            let updates = round_trip(&states, compression);
-            assert!(updates[0].base.is_none(), "round {round}: the first state is full");
-        }
+        let updates = round_trip(&states);
+        assert!(updates[0].base.is_none(), "round {round}: the first state is full");
     }
 }
 
 #[test]
-fn deltas_of_arbitrary_bytes_decode_too() {
+fn arbitrary_bytes_go_whole_and_decode_too() {
     let mut rng = Random::seeded(9);
     let mut bytes: Vec<u8> = (0..2000).map(|_| rng.below(256) as u8).collect();
     let mut states = Vec::new();
@@ -195,7 +193,7 @@ fn deltas_of_arbitrary_bytes_decode_too() {
         }
         states.push(state(bytes.clone(), ack));
     }
-    round_trip(&states, StateCompression::Lz4);
+    assert!(round_trip(&states).iter().all(|update| update.base.is_none()));
 }
 
 #[test]
@@ -208,7 +206,7 @@ fn only_the_first_state_and_a_reset_are_full() {
         world.insert(e, B([1, 2, 3]));
         alive.push(e);
     }
-    let mut encoder = StateEncoder::new(StateCompression::None);
+    let mut encoder = StateEncoder::default();
     let mut full = Vec::new();
     for i in 0..400 {
         if i == 300 {
@@ -350,6 +348,66 @@ fn the_inbox_keeps_states_bounded_and_control_messages_whole() {
     assert!(inbox.push(ServerMsg::Watched { watchers: 9 }, Arrival::default()).is_err(), "control messages are bounded");
 }
 
+/// Every reader that a client's bytes reach, given messages with bytes changed, cut off and put in.
+#[test]
+fn whatever_a_client_sends_is_a_message_or_refused() {
+    let mut random = Random::seeded(7);
+    let sent = |bytes: Vec<u8>| Sent { command: bytes, asks: vec![Asked { serial: 9, kind: 1, body: vec![7; 5] }] };
+    let commands: Vec<_> = (0..INPUT_REDUNDANCY as u8).map(|n| sent(vec![n / 4; 24])).collect();
+    let whole: [Vec<u8>; 6] = [
+        encode(&ClientMsg::<Vec<u8>>::Hello {
+            protocol: PROTOCOL_VERSION,
+            game: "toy".into(),
+            schema: 1,
+            data: 2,
+            auth: Auth::Enter { name: "ann".into(), password: "hunter22".into() },
+            partition: Some("square".into()),
+            play: Play::New { name: "ann".into(), profile: Profile([3; Profile::LEN]) },
+            found: None,
+            state_interval: 3,
+            known: vec![ContentHash([5, 6]); 3],
+        }),
+        encode(&ClientMsg::Input { epoch: 1, seq: 9, command: commands[0].clone() }),
+        inputs_datagram(1, 9, &commands, Some(77)),
+        inputs_datagram(1, 9, &[sent((0..200).collect())], None),
+        encode(&ClientMsg::<Vec<u8>>::Op { id: 1, tool: "spawn".into(), args: "{}".into() }),
+        encode(&ClientMsg::<Vec<u8>>::Say { to: Audience::Near, text: "hello".into() }),
+    ];
+    let (mut read, mut refused) = (0, 0);
+    for round in 0..60_000 {
+        let mut bytes = whole[round % whole.len()].clone();
+        for _ in 0..random.below(4) {
+            let at = random.below(bytes.len() as u32) as usize;
+            match random.below(4) {
+                0 => bytes.truncate(at.max(1)),
+                1 => bytes.insert(at, random.below(256) as u8),
+                2 => bytes[at] = 0xFF,
+                _ => bytes[at] = random.below(256) as u8,
+            }
+        }
+        let _ = hello_protocol(&bytes);
+        for message in [decode::<ClientMsg<Vec<u8>>>(&bytes), decode_client_datagram(&bytes)] {
+            let Ok(message) = message else {
+                refused += 1;
+                continue;
+            };
+            read += 1;
+            // Nothing says that it is longer than what came, or than what a datagram may hold.
+            assert!(encode(&message).len() <= bytes.len().max(MAX_CLIENT_DATAGRAM), "{message:?}");
+        }
+        // In pieces, as a stream has them.
+        let mut frames = framing::Frames::new(1024);
+        for piece in bytes.chunks(1 + round % 7) {
+            frames.push(piece);
+            match frames.message() {
+                Ok(message) => assert!(message.is_none_or(|message| message.len() <= 1024)),
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(read > 1000 && refused > 1000, "{read} read, {refused} refused");
+}
+
 #[test]
 fn a_hello_listing_every_known_node_fits_its_limit() {
     let known = vec![ContentHash([u64::MAX, u64::MAX]); MAX_KNOWN_CONTENT];
@@ -419,7 +477,7 @@ fn acknowledged_deltas_survive_lost_and_reordered_states() {
     for round in 0..12 {
         let mut world = World::new(schema());
         let mut alive = Vec::new();
-        let mut encoder = StateEncoder::acknowledged(if round % 2 == 0 { StateCompression::Lz4 } else { StateCompression::None });
+        let mut encoder = StateEncoder::new(Baseline::Acknowledged);
         let mut decoder = StateDecoder::default();
         let (loss, spread) = [(0, 0), (10, 3), (30, 6), (60, 2)][round % 4];
         let mut down: Lossy<Vec<u8>> = Lossy::new(round as u64, loss, spread);
@@ -495,7 +553,7 @@ fn an_acknowledged_baseline_outlives_the_states_kept_after_it() {
     let mut world = World::new(schema());
     let mut alive = Vec::new();
     let mut rng = Random::seeded(8);
-    let mut encoder = StateEncoder::acknowledged(StateCompression::None);
+    let mut encoder = StateEncoder::new(Baseline::Acknowledged);
     let mut decoder = StateDecoder::default();
     let mut bases = Vec::new();
     let decode_one = |encoder: &mut StateEncoder, decoder: &mut StateDecoder, world: &World, tick: u32| {
@@ -554,31 +612,12 @@ fn framed_messages_come_out_whole_however_the_stream_splits_them() {
     assert!(frames.message().is_err(), "past the limit");
 }
 
-/// Hides the entities listed and shows every value as it is: a view a `ViewCache` keeps, so its
-/// snapshots come with marks.
-struct Hide(Vec<EntityId>);
-
-impl SnapshotFilter for Hide {
-    fn entity(&self, id: EntityId) -> bool {
-        self.0.binary_search(&id).is_err()
-    }
-    fn component<'a>(&'a self, _: &ComponentInfo, _: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        Some(bytes)
-    }
-    fn unchanged_column(&self, _: &ComponentInfo) -> bool {
-        true
-    }
-    fn hidden(&self) -> Option<&[EntityId]> {
-        Some(&self.0)
-    }
-}
-
-/// The encoder as it was and the encoder as it is, given the same states: the same bytes, and
-/// the same account of them.
+/// Two encoders given the same states, one with the marks their maker has of them, one without:
+/// the same bytes, and the same account of them.
 struct Pair {
-    was: reference::Encoder,
-    is: StateEncoder,
-    was_weights: reference::Weights,
+    told: StateEncoder,
+    reads: StateEncoder,
+    told_weights: Weights,
     weights: Weights,
     /// States encoded, and how many went as deltas.
     states: usize,
@@ -586,59 +625,47 @@ struct Pair {
 }
 
 impl Pair {
-    fn new(acknowledged: bool, compression: StateCompression, by_entity: bool) -> Pair {
-        let (was, is) = if acknowledged {
-            (reference::Encoder::acknowledged(compression), StateEncoder::acknowledged(compression))
-        } else {
-            (reference::Encoder::new(compression), StateEncoder::new(compression))
-        };
+    fn new(baseline: Baseline, by_entity: bool) -> Pair {
+        let weights = Weights { by_entity, ..Default::default() };
         Pair {
-            was,
-            is,
-            was_weights: reference::Weights { by_entity, ..Default::default() },
-            weights: Weights { by_entity, ..Default::default() },
+            told: StateEncoder::new(baseline),
+            reads: StateEncoder::new(baseline),
+            told_weights: weights.clone(),
+            weights,
             states: 0,
             deltas: 0,
         }
     }
 
     fn reset(&mut self) {
-        self.was.reset();
-        self.is.reset();
+        self.told.reset();
+        self.reads.reset();
     }
 
     fn acknowledge(&mut self, id: u64) {
-        self.was.acknowledge(id);
-        self.is.acknowledge(id);
+        self.told.acknowledge(id);
+        self.reads.acknowledge(id);
     }
 
-    /// Encodes `cut` both ways and holds them to each other; the bytes.
+    /// Encodes `cut` as it is and read from its bytes, and holds them to each other; the bytes.
     fn encode(&mut self, cut: &Arc<Cut>, head: Head, signals: &[u8], what: &str) -> Vec<u8> {
-        let message = StateMsg {
-            ack: head.ack,
-            asked: head.asked,
-            queued: head.queued,
-            buffered_ms: head.buffered_ms,
-            travel: Travel::default(),
-            snapshot: cut.snapshot().to_vec(),
-            signals: vec![0xEE; 3],
-        };
-        let was = self.was.encode(&message, head.travel, signals, Some(&mut self.was_weights));
-        let is = self.is.encode_cut(cut, head, signals, Some(&mut self.weights));
-        assert_eq!(is, was, "{what}: the bytes the encoder always wrote");
-        let (a, b) = (&self.weights, &self.was_weights);
+        let told = self.told.encode_cut(cut, head, signals, Some(&mut self.told_weights));
+        let read = Arc::new(Cut::new(cut.snapshot().to_vec()));
+        let weights = &mut self.weights;
+        let is = self.reads.encode_cut(&read, head, signals, Some(weights));
+        assert_eq!(is, told, "{what}: marks change nothing of what is written");
+        let (a, b) = (&self.weights, &self.told_weights);
         assert_eq!(
-            (a.full, a.snapshot, a.payload, a.wire, a.other, &a.entities),
-            (b.full, b.snapshot, b.payload, b.wire, b.other, &b.entities),
+            (a.full, a.snapshot, a.payload, a.wire, a.other, &a.columns, &a.entities),
+            (b.full, b.snapshot, b.payload, b.wire, b.other, &b.columns, &b.entities),
             "{what}: weights"
         );
-        let names = cut.column_names();
-        assert_eq!(names.len(), a.columns.len(), "{what}: a name for each column weighed");
-        let named: Vec<(String, usize, usize)> =
-            names.into_iter().zip(&a.columns).map(|(name, c)| (name, c.snapshot, c.literal)).collect();
-        let was_named: Vec<(String, usize, usize)> =
-            b.columns.iter().map(|c| (c.name.clone(), c.snapshot, c.literal)).collect();
-        assert_eq!(named, was_named, "{what}: weights by column");
+        assert_eq!(a.unread, 0, "{what}: with no marks everything is read");
+        assert_eq!(cut.column_names().len(), a.columns.len(), "{what}: a name for each column weighed");
+        let carried = a.other + a.columns.iter().map(|c| c.payload).sum::<f64>();
+        // The zeros a payload ends with are not sent.
+        let over = carried - a.payload as f64;
+        assert!((-1.0..8.0).contains(&over), "{what}: {carried} bytes accounted for of {}", a.payload);
         self.states += 1;
         self.deltas += !a.full as usize;
         is
@@ -646,20 +673,19 @@ impl Pair {
 }
 
 /// The encoder that reads only the sections its marks do not call the same writes, byte for
-/// byte, what the encoder that compared every byte wrote: over views of changing worlds cut by a
-/// `ViewCache` (marked), the same views read (unmarked), and both in turn; against the last state
-/// sent, with states dropped before they were encoded and resets, and against the last one
-/// acknowledged over a link that loses and reorders; compressed and not; and the weights agree.
+/// byte, what one that reads every byte writes: over views of changing worlds cut by a
+/// `ViewCache`, now and then without its marks; against the last state sent, with states dropped
+/// before they were encoded and resets, and against the last one acknowledged over a link that
+/// loses and reorders. Every state decodes to the snapshot it was.
 #[test]
-fn the_encoder_writes_what_the_one_that_read_every_byte_wrote() {
+fn an_encoder_told_what_is_the_same_writes_what_one_that_reads_every_byte_does() {
     let mut rng = Random::seeded(31);
     let mut shared_tokens = 0;
     for round in 0..48u32 {
         let acknowledged = round % 2 == 1;
-        let compression = if round % 4 < 2 { StateCompression::Lz4 } else { StateCompression::None };
         let by_entity = round % 8 >= 4;
-        // 0: every cut marked; 1: none; 2: now one, now the other.
-        let marking = round % 3;
+        // Every cut marked, or now and then one that is not.
+        let all_marked = round % 3 != 0;
         let (loss, spread) = [(0, 0), (10, 3), (30, 6), (60, 2)][(round / 2 % 4) as usize];
         let mut world = World::new(schema());
         let mut alive = Vec::new();
@@ -669,11 +695,13 @@ fn the_encoder_writes_what_the_one_that_read_every_byte_wrote() {
             world.insert(e, B([rng.next_u64(), 1, 2]));
             alive.push(e);
         }
-        let mut hide = Hide(Vec::new());
+        // A view a `ViewCache` keeps, so its snapshots come with marks.
+        let mut hidden: Vec<EntityId> = Vec::new();
         let mut cache = ViewCache::default();
-        let mut pair = Pair::new(acknowledged, compression, by_entity);
+        let baseline = if acknowledged { Baseline::Acknowledged } else { Baseline::Sent };
+        let mut pair = Pair::new(baseline, by_entity);
         let mut decoder = StateDecoder::default();
-        let mut down: Lossy<Vec<u8>> = Lossy::new(round as u64, loss, spread);
+        let mut down: Lossy<(Vec<u8>, Vec<u8>)> = Lossy::new(round as u64, loss, spread);
         let mut up: Lossy<u64> = Lossy::new(500 + round as u64, loss, spread);
         let mut last_marks: Vec<SectionMark> = Vec::new();
         let mut waiting: Vec<u8> = Vec::new();
@@ -691,16 +719,17 @@ fn the_encoder_writes_what_the_one_that_read_every_byte_wrote() {
                 }
                 6 if !alive.is_empty() => {
                     let e = alive[rng.below(alive.len() as u32) as usize];
-                    match hide.0.binary_search(&e) {
-                        Ok(at) => drop(hide.0.remove(at)),
-                        Err(at) => hide.0.insert(at, e),
+                    match hidden.binary_search(&e) {
+                        Ok(at) => drop(hidden.remove(at)),
+                        Err(at) => hidden.insert(at, e),
                     }
                 }
                 7 => alive.push(world.spawn()),
                 _ => change(&mut world, &mut alive, &mut rng),
             }
-            hide.0.retain(|e| alive.contains(e));
-            let snapshot = world.cached_snapshot(&hide, &mut cache).into_bytes();
+            hidden.retain(|e| alive.contains(e));
+            let shown = Shown { hidden: &hidden, ..Shown::default() };
+            let snapshot = world.cached_snapshot(&shown, &mut cache).into_bytes();
             let marks = cache.take_marks(&snapshot).expect("a cached view is marked");
             shared_tokens += marks.iter().zip(&last_marks).filter(|(a, b)| a.token == b.token).count();
             last_marks = marks.clone();
@@ -716,11 +745,7 @@ fn the_encoder_writes_what_the_one_that_read_every_byte_wrote() {
             if rng.below(40) == 0 {
                 pair.reset();
             }
-            let marked = match marking {
-                0 => true,
-                1 => false,
-                _ => rng.below(2) == 0,
-            };
+            let marked = all_marked || rng.below(2) == 0;
             let cut = Arc::new(if marked { Cut::marked(snapshot.clone(), marks) } else { Cut::new(snapshot.clone()) });
             let head = Head {
                 ack: tick,
@@ -732,9 +757,10 @@ fn the_encoder_writes_what_the_one_that_read_every_byte_wrote() {
             let bytes = pair.encode(&cut, head, &waiting, &format!("round {round} tick {tick}"));
             waiting.clear();
             if acknowledged {
-                down.send(bytes);
-                for bytes in down.tick() {
-                    if let Some(ServerMsg::State(_)) = decoder.accept(decode::<ServerMsg>(&bytes).unwrap()).unwrap() {
+                down.send((bytes, snapshot));
+                for (bytes, snapshot) in down.tick() {
+                    if let Some(ServerMsg::State(got)) = decoder.accept(decode::<ServerMsg>(&bytes).unwrap()).unwrap() {
+                        assert_eq!(got.snapshot, snapshot, "round {round} tick {tick}: and it decodes");
                         up.send(decoder.newest().unwrap());
                     }
                 }
@@ -753,15 +779,15 @@ fn the_encoder_writes_what_the_one_that_read_every_byte_wrote() {
     assert!(shared_tokens > 5000, "the marks said {shared_tokens} sections were the ones before");
 }
 
-/// Bytes that are no snapshot, and snapshots cut short or damaged, are encoded as the encoder
-/// that read every byte encoded them: what is not a snapshot is compared as bytes.
+/// Bytes that are no snapshot, and snapshots cut short or damaged (their lists out of order, rows
+/// of entities there are not), decode to what they were.
 #[test]
-fn what_is_not_a_snapshot_is_encoded_as_it_always_was() {
+fn what_is_not_a_snapshot_comes_out_as_it_went_in() {
     let mut rng = Random::seeded(41);
     for round in 0..40u32 {
         let mut world = World::new(schema());
         let mut alive = Vec::new();
-        let mut pair = Pair::new(false, if round % 2 == 0 { StateCompression::Lz4 } else { StateCompression::None }, true);
+        let mut pair = Pair::new(Baseline::Sent, true);
         let mut decoder = StateDecoder::default();
         for tick in 0..60u32 {
             change(&mut world, &mut alive, &mut rng);
@@ -797,7 +823,7 @@ fn marks_that_do_not_fit_their_snapshot_are_let_go() {
     change(&mut world, &mut alive, &mut rng);
     change(&mut world, &mut alive, &mut rng);
     let mut cache = ViewCache::default();
-    let snapshot = world.cached_snapshot(&Hide(Vec::new()), &mut cache).into_bytes();
+    let snapshot = world.cached_snapshot(&Shown::default(), &mut cache).into_bytes();
     let marks = cache.take_marks(&snapshot).unwrap();
     let names: Vec<String> = schema().components().iter().map(|c| c.name.to_string()).collect();
     assert!(names.iter().any(|n| n == A::NAME) && names.iter().any(|n| n == B::NAME));
@@ -821,7 +847,7 @@ fn marks_that_do_not_fit_their_snapshot_are_let_go() {
 /// An update written from its parts is the message, encoded: whatever it carries.
 #[test]
 fn an_update_written_from_its_parts_is_the_message_encoded() {
-    let mut encoder = StateEncoder::acknowledged(StateCompression::None);
+    let mut encoder = StateEncoder::new(Baseline::Acknowledged);
     let mut expected: Vec<Said> = Vec::new();
     for tick in 0..5u32 {
         let snapshot = vec![tick as u8; 20 + tick as usize];
@@ -845,6 +871,169 @@ fn an_update_written_from_its_parts_is_the_message_encoded() {
         });
         assert_eq!(bytes, encode(&message));
     }
+}
+
+/// A canonical snapshot written by hand: a tick, the next id, entities, and columns of values of
+/// any size, which no component has to be of.
+#[derive(Clone, Default)]
+struct Written {
+    tick: u64,
+    next: u64,
+    entities: std::collections::BTreeSet<u64>,
+    columns: Vec<(usize, std::collections::BTreeMap<u64, Vec<u8>>)>,
+}
+
+impl Written {
+    fn bytes(&self) -> Vec<u8> {
+        let mut out = b"INTG\x01\0\0\0".to_vec();
+        out.extend(0xABCD_u64.to_le_bytes());
+        out.extend(3u16.to_le_bytes());
+        out.extend(self.tick.to_le_bytes());
+        out.extend(self.next.to_le_bytes());
+        out.extend((self.entities.len() as u32).to_le_bytes());
+        self.entities.iter().for_each(|id| out.extend(id.to_le_bytes()));
+        out.extend((self.columns.len() as u32).to_le_bytes());
+        for (i, (size, rows)) in self.columns.iter().enumerate() {
+            let name = format!("column.{i}");
+            out.extend((name.len() as u16).to_le_bytes());
+            out.extend(name.as_bytes());
+            out.extend(1u32.to_le_bytes());
+            out.extend((*size as u32).to_le_bytes());
+            out.extend((rows.len() as u32).to_le_bytes());
+            rows.keys().for_each(|id| out.extend(id.to_le_bytes()));
+            rows.values().for_each(|row| out.extend(row));
+        }
+        out
+    }
+
+    /// One tick on: entities come (new and old ones) and go, rows come and go, words of rows move
+    /// a little, jump, or are zeroed.
+    fn step(&mut self, rng: &mut Random) {
+        self.tick += 1 + rng.below(3) as u64;
+        for _ in 0..rng.below(4) {
+            let id = if rng.below(4) == 0 { rng.next_u64() >> (1 + rng.below(60)) } else { self.next + rng.below(3) as u64 };
+            self.next = self.next.max(id + 1);
+            self.entities.insert(id);
+        }
+        if rng.below(6) == 0 {
+            let gone: Vec<u64> = self.entities.iter().copied().filter(|_| rng.below(5) == 0).collect();
+            for id in gone {
+                self.entities.remove(&id);
+                self.columns.iter_mut().for_each(|(_, rows)| _ = rows.remove(&id));
+            }
+        }
+        for (size, rows) in &mut self.columns {
+            match rng.below(5) {
+                0 => rows.retain(|_, _| rng.below(8) != 0),
+                1 => {
+                    for &id in &self.entities {
+                        if rng.below(6) == 0 {
+                            rows.entry(id).or_insert_with(|| (0..*size).map(|_| rng.below(3) as u8).collect());
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for row in rows.values_mut().filter(|_| *size > 0) {
+                for _ in 0..rng.below(3) {
+                    let at = rng.below(*size as u32) as usize / 4 * 4;
+                    let word = at..(at + 4).min(*size);
+                    let mut value = [0; 4];
+                    value[..word.len()].copy_from_slice(&row[word.clone()]);
+                    let was = u32::from_le_bytes(value);
+                    let is = match rng.below(4) {
+                        0 => 0,
+                        1 => rng.next_u64() as u32,
+                        2 => was.wrapping_add(rng.below(9)).wrapping_sub(4),
+                        _ => was ^ 0x8000_0000,
+                    };
+                    row[word.clone()].copy_from_slice(&is.to_le_bytes()[..word.len()]);
+                }
+            }
+        }
+    }
+}
+
+/// Rows of every size (none, less than a word, words and a few bytes, more words than one flag is
+/// for), in columns of a few and of many, whatever becomes of them.
+#[test]
+fn fields_of_every_shape_come_out_as_they_went_in() {
+    let mut deltas = 0;
+    for seed in 0..30 {
+        let mut rng = Random::seeded(900 + seed);
+        let mut world = Written { next: 1, ..Written::default() };
+        world.columns = [0, 1, 3, 4, 6, 8, 44, 48, 52, 99, 1001].map(|size| (size, Default::default())).to_vec();
+        for _ in 0..rng.below(60) {
+            world.step(&mut rng);
+        }
+        let mut pair = Pair::new(Baseline::Sent, false);
+        let mut decoder = StateDecoder::default();
+        for tick in 0..80 {
+            world.step(&mut rng);
+            let snapshot = world.bytes();
+            let cut = Arc::new(Cut::new(snapshot.clone()));
+            assert_eq!(cut.columns(), world.columns.len());
+            let bytes = pair.encode(&cut, Head::default(), &[], &format!("seed {seed} tick {tick}"));
+            let ServerMsg::State(got) = decoder.decode(decode::<ServerMsg>(&bytes).unwrap()).unwrap() else {
+                panic!("a state")
+            };
+            assert_eq!(got.snapshot, snapshot, "seed {seed} tick {tick}");
+        }
+        deltas += pair.deltas;
+    }
+    assert!(deltas > 2000, "{deltas} of 2400 went as deltas");
+}
+
+/// Deltas no encoder wrote are refused, or make a state within its limit: never a panic, never a
+/// state past what one may hold.
+#[test]
+fn a_damaged_delta_is_refused_or_bounded() {
+    let mut rng = Random::seeded(77);
+    let mut world = Written { next: 1, columns: vec![(12, Default::default()), (64, Default::default())], ..Written::default() };
+    let mut encoder = StateEncoder::default();
+    let mut updates = Vec::new();
+    for _ in 0..60 {
+        world.step(&mut rng);
+        let cut = Arc::new(Cut::new(world.bytes()));
+        let bytes = encoder.encode_cut(&cut, Head::default(), &[], None);
+        let ServerMsg::Update(update) = decode::<ServerMsg>(&bytes).unwrap() else { panic!("an update") };
+        updates.push(update);
+    }
+    let (mut refused, mut made) = (0, 0);
+    for _ in 0..3000 {
+        let at = 1 + rng.below(updates.len() as u32 - 1) as usize;
+        let mut decoder = StateDecoder::default();
+        for update in &updates[updates[..at].iter().rposition(|u| u.base.is_none()).expect("a whole one")..at] {
+            decoder.decode(ServerMsg::Update(update.clone())).unwrap();
+        }
+        let mut damaged = updates[at].clone();
+        if damaged.base.is_none() {
+            continue;
+        }
+        let payload = &mut damaged.payload;
+        match rng.below(4) {
+            0 => payload.truncate(rng.below(payload.len() as u32 + 1) as usize),
+            1 => payload.extend((0..1 + rng.below(40)).map(|_| rng.next_u64() as u8)),
+            2 => *payload = (0..rng.below(200)).map(|_| rng.next_u64() as u8).collect(),
+            _ => {
+                for _ in 0..1 + rng.below(4) {
+                    if !payload.is_empty() {
+                        let at = rng.below(payload.len() as u32) as usize;
+                        payload[at] ^= 1 << rng.below(8);
+                    }
+                }
+            }
+        }
+        match decoder.decode(ServerMsg::Update(damaged)) {
+            Ok(ServerMsg::State(state)) => {
+                assert!(state.snapshot.len() <= MAX_SNAPSHOT_BYTES);
+                made += 1;
+            }
+            Ok(_) => panic!("a state or nothing"),
+            Err(_) => refused += 1,
+        }
+    }
+    assert!(refused > 100 && made > 100, "{refused} refused, {made} made");
 }
 
 #[test]

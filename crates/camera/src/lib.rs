@@ -12,15 +12,17 @@
 //!   (walls, the ground through what was dug out of it, open water...). The camera is a ball as
 //!   wide as its near plane ([`Lens::clearance`]), so it never clips a wall it stands against
 //!   either; standing in the figure's head (no room for the boom), it stands off a wall nearer it
-//!   than that (`stand_off`: in a corner, the figure pressed against the wall beside it).
+//!   than that (`stand_off`: in a corner, the figure pressed against the wall beside it, over the edge
+//!   of a chest).
 //! - **The look point** rises from the figure's centre only as far as the ceiling lets it. It looks
 //!   a moment ahead along the figure's motion, so it starts to duck before the figure walks under a
 //!   lintel and does not drop when it is already there. Looking up, the open-air camera sets it
 //!   back behind the figure; it goes back as far as there is room (its back to a wall, not at all).
-//!   What the boom comes down into behind a figure looking up (a wall's top, the ground rising
-//!   behind it) holds it down as a ceiling does: no higher than keeps the figure's chest as far up
-//!   the picture as in the open air (the boom cut short with the look point high, the figure would
-//!   sink out of the foot of the picture).
+//!   What cuts the boom short behind the figure (a wall's top or the ground rising behind it,
+//!   looking up; a wall that hides its head, looking level or down) holds it down as a ceiling does,
+//!   there and a moment ahead: no higher than keeps the figure's chest as far up the picture as in
+//!   the open air (with the look point left high, the figure would sink out of the foot of the
+//!   picture).
 //! - **The boom** runs from the look point back along the view, as far as the open-air camera
 //!   would be, and stops short of the first thing it would touch. It closes in at once (a wall
 //!   never stands between the figure and the camera) and opens out gently after a moment's hold, so
@@ -29,7 +31,9 @@
 //!   wall). It also sweeps where the boom will be a moment from now (where the figure is heading,
 //!   where the view is turning, and as long as the open-air boom will be by then: looking up, it
 //!   shortens as it swings down) and starts to close in before the wall arrives, so turning round
-//!   in a room glides rather than snaps. Recovery tracks a distance in metres, independent of the
+//!   in a room glides rather than snaps. Of what the figure is heading for it asks at a few moments
+//!   (`GLIDE_AHEAD`), the later the longer it may still be by now: the end of a wall run past
+//!   (a gate's post) swings across the whole boom in one frame. Recovery tracks a distance in metres, independent of the
 //!   open-air distance the game asks for; changing that distance cannot pull a wall-limited camera
 //!   inward and release it again.
 //! - **In a cramped space it frames the figure closer**: the look point comes down towards its
@@ -104,6 +108,8 @@ const UNDER: f32 = 0.6;
 /// it may be, at most, with the camera close behind it.
 const CHEST: f32 = 0.3;
 const CHEST_IN_PICTURE: f32 = 0.8;
+/// ...and at the very most, the boom cut short without warning.
+const CHEST_AT_EDGE: f32 = 0.9;
 /// How long the boom may be behind the figure, at most, before it counts as cramped (fully at the
 /// first, not at all at the second), metres.
 const CRAMPED_AT: (f32, f32) = (1.4, 4.0);
@@ -120,6 +126,15 @@ const CEILING_AHEAD: f32 = 0.3;
 /// How far ahead (seconds of the figure's motion and of the view's turning) the boom watches for
 /// walls.
 const BOOM_AHEAD: f32 = 0.15;
+/// The moments ahead (seconds of the figure's motion) the boom is asked for, the nearest
+/// [`BOOM_AHEAD`], and how fast it glides in towards what waits at the later ones, metres per
+/// second: the end of a wall run past swings across the whole boom in one frame, further than it
+/// closes smoothly in the time to the nearest.
+const GLIDE_AHEAD: [f32; 4] = [BOOM_AHEAD, 0.25, 0.35, 0.5];
+const GLIDE: f32 = 8.0;
+/// Easing time of a boom that closes in on what is still ahead, seconds: gentler than one that has
+/// to be out of the way already ([`CLOSE_IN`]).
+const GLIDE_IN: f32 = 0.1;
 /// After closing in, how long the boom holds before it opens out again, seconds.
 const HOLD: f32 = 0.12;
 /// Easing times, seconds (critically damped: about the time to settle most of the way).
@@ -754,6 +769,9 @@ impl Rig {
         let gap = space.sweep(foot, Vec3::UP, watch_above, r, true);
         let eave = reserve > 0.0 && gap < watch_above;
         let headroom = gap.min(climb);
+        // Whether the look point comes down to keep the figure's chest in the picture (below): not on a
+        // wall looked down along, where the figure lies across the picture and the eaves have their say.
+        let in_picture = up.y > 0.5 || back.y < 0.05;
         let mut ceiling = headroom;
         let mut cramped = self.cramped;
         // How low the ceiling over a rising boom is (looking down in a low room): the look point
@@ -776,36 +794,41 @@ impl Rig {
                 ceiling = ceiling.min(space.sweep(there, Vec3::UP, climb, r, true));
                 soon = Some(there);
             }
-            // Looking up, the boom comes down behind the figure, and what it meets there (a wall's
-            // top, the ground rising behind it) cuts it short with the look point still high over
-            // the figure, which sinks out of the foot of the picture. That holds the look point
-            // down as a ceiling does: no higher than leaves the figure's chest as far up the
-            // picture as the open-air camera has it, or `CHEST_IN_PICTURE` of the way down if that
-            // is further, with the boom it has from there (the lower, the shorter it may be, into
-            // the face of what it met). The highest such, as near as a few halvings find; where
-            // none is, as low as the look point comes.
-            if back.y < -0.05 {
-                let chest = focus + up * CHEST;
-                let deepest = CHEST_IN_PICTURE.max(down_picture(lens, ideal_eye, -back, chest));
+            // What the boom meets behind the figure cuts it short with the look point still high over
+            // the figure, which sinks out of the foot of the picture: a wall's top or the ground
+            // rising behind it, looking up; a wall lower than the look point that hides the
+            // figure's head, looking level or down. That holds the look point down as a ceiling does:
+            // no higher than leaves the figure's chest as far up the picture as the open-air camera
+            // has it, or `CHEST_IN_PICTURE` of the way down if that is further, with the boom it has
+            // from there (the lower, the shorter it may be, into the face of what it met). The highest
+            // such, as near as a few halvings find; where none is, as low as the look point comes. As a
+            // ceiling does, both where the figure is and where it will be shortly: the boom is cut the
+            // frame it meets a wall's top, and the look point eased down only from then on would leave
+            // the figure out of the picture.
+            let chest = focus + up * CHEST;
+            let deepest = CHEST_IN_PICTURE.max(down_picture(lens, ideal_eye, -back, chest));
+            for moved in [Some(Vec3::ZERO), soon.map(|there| there - foot)].into_iter().flatten().filter(|_| in_picture)
+            {
                 let sinks = |h: f32| {
-                    let pivot = foot + Vec3::UP * h;
-                    let eye = pivot + back * boom(space, pivot, back, length, r, sight);
-                    down_picture(lens, eye, -back, chest) > deepest
+                    let pivot = foot + moved + Vec3::UP * h;
+                    let eye = pivot + back * boom(space, pivot, back, length, r, sight + moved);
+                    down_picture(lens, eye, -back, focus + moved + up * CHEST) > deepest
                 };
-                if sinks(ceiling) {
-                    let (mut low, mut high) = ((LOWEST_LOOK_HEIGHT - (foot.y - focus.y)).clamp(0.0, ceiling), ceiling);
-                    if !sinks(low) {
-                        for _ in 0..8 {
-                            let mid = (low + high) * 0.5;
-                            if sinks(mid) {
-                                high = mid;
-                            } else {
-                                low = mid;
-                            }
+                if !sinks(ceiling) {
+                    continue;
+                }
+                let (mut low, mut high) = ((LOWEST_LOOK_HEIGHT - (foot.y - focus.y)).clamp(0.0, ceiling), ceiling);
+                if !sinks(low) {
+                    for _ in 0..8 {
+                        let mid = (low + high) * 0.5;
+                        if sinks(mid) {
+                            high = mid;
+                        } else {
+                            low = mid;
                         }
                     }
-                    ceiling = low;
                 }
+                ceiling = low;
             }
             // How cramped: how much room there is behind the figure, level (the ground under a camera
             // looking up is no room's wall); how much there is up along the boom when it rises
@@ -835,8 +858,16 @@ impl Rig {
         let close_climb = (close - (foot.y - focus.y)).clamp(0.0, climb);
 
         // How far the look point ducks: down towards the shoulders when cramped, under the
-        // ceiling always (at once if it is already there).
-        let lowest = climb - headroom;
+        // ceiling always (at once if it is already there); and with the boom as it
+        // comes in, so that the figure stays in the picture however fast it is cut short.
+        let lowest = if let Some(dt) = step.filter(|_| in_picture) {
+            let reach = (self.distance.value + self.distance.rate.min(0.0) * dt).max(0.0);
+            let deepest = CHEST_IN_PICTURE.max(down_picture(lens, ideal_eye, -back, focus + up * CHEST));
+            let highest = highest_look(lens, foot, -back, reach, focus + up * CHEST, deepest);
+            climb - headroom.min(highest.max(LOWEST_LOOK_HEIGHT - (foot.y - focus.y)).max(0.0))
+        } else {
+            climb - headroom
+        };
         let under = if eave { UNDER + r + rise } else { UNDER };
         let mut duck_goal = (climb - (climb + (close_climb - climb) * cramped).min(ceiling)).max(0.0);
         if eave {
@@ -940,11 +971,18 @@ impl Rig {
         let mut shoulder_goal = side * threaded.map_or(want, |(over, _)| over.abs()).min(room);
         if dt.is_some() && shoulder_goal.abs() > 0.05 {
             // Out over the shoulder only as far as leaves the boom its room (in a round tunnel
-            // the ceiling is lower at the sides): the farthest out of a few whose boom is
-            // nearly the longest of them; and, the camera close behind the figure, only as far as
-            // keeps it in the picture.
+            // the ceiling is lower at the sides), now and where it will be shortly (the end of a
+            // wall it is about to pass): the farthest out of a few whose boom is nearly the longest
+            // of them; and, the camera close behind the figure, only as far as keeps it in the
+            // picture.
             let outs = [shoulder_goal, shoulder_goal * 0.5, 0.0];
-            let booms = outs.map(|s| boom(space, goal_column + right * s, back, length, r, sight));
+            let booms = outs.map(|s| {
+                let pivot = goal_column + right * s;
+                // Now, half way there and there: past a wall's end, there may be room again.
+                let ahead = soon.map_or(Vec3::ZERO, |there| there - foot);
+                let at = |share: f32| boom(space, pivot + ahead * share, back, length, r, sight + ahead * share);
+                if ahead == Vec3::ZERO { at(0.0) } else { at(0.0).min(at(0.5)).min(at(1.0)) }
+            });
             let best = booms.iter().fold(0.0f32, |a, &b| a.max(b));
             if let Some(k) = booms.iter().position(|&b| b >= best * 0.85 - 1e-3) {
                 let most = SHOULDER_IN_PICTURE * lens.half_width(booms[k]);
@@ -972,10 +1010,10 @@ impl Rig {
             (None, _) if primed => held.clamp(-room_left, room_right),
             (None, _) => shoulder_goal,
         };
-        let pivot = column + right * shoulder;
+        let mut pivot = column + right * shoulder;
 
         // The boom: back along the view, short of what is in the way.
-        let free = boom(space, pivot, back, length, r, sight);
+        let mut free = boom(space, pivot, back, length, r, sight);
         let distance = match (dt, step) {
             (Some(_), Some(dt)) => {
                 if self.distance.value >= self.last_length - 1e-3 {
@@ -988,34 +1026,43 @@ impl Rig {
                 let goal_pivot = goal_column + right * shoulder_goal;
                 let goal_free =
                     if goal_pivot == pivot { free } else { boom(space, goal_pivot, back, length, r, sight) };
-                let mut moving = next.motion * BOOM_AHEAD;
+                let mut moving = next.motion;
                 if eave {
                     // The duck above already accounts for the climb. Keep predicting lateral travel and turns.
                     moving.y = moving.y.min(0.0);
                 }
-                let reach = moving.length();
-                let soon = if reach > 0.02 {
-                    let way = moving * (1.0 / reach);
-                    goal_pivot + way * space.sweep(goal_pivot, way, reach, r, false)
-                } else {
-                    goal_pivot
-                };
                 let turning = next.turning.length() > 1e-4;
-                let predicted_free = if soon == goal_pivot && !turning {
-                    goal_free
-                } else {
-                    let ahead = offset + next.turning * BOOM_AHEAD;
-                    let reach = ahead.length();
-                    if reach > 1e-3 {
-                        boom(space, soon, ahead * (1.0 / reach), reach, r, sight)
+                let predicted = |ahead: f32| {
+                    let going = moving * ahead;
+                    let reach = going.length();
+                    let soon = if reach > 0.02 {
+                        let way = going * (1.0 / reach);
+                        goal_pivot + way * space.sweep(goal_pivot, way, reach, r, false)
                     } else {
-                        boom(space, soon, back, length, r, sight)
+                        goal_pivot
+                    };
+                    if soon == goal_pivot && !turning {
+                        return goal_free;
+                    }
+                    // The figure's head goes with it: what the camera must see then.
+                    let head = sight + (soon - goal_pivot);
+                    let turned = offset + next.turning * BOOM_AHEAD;
+                    let reach = turned.length();
+                    if reach > 1e-3 {
+                        boom(space, soon, turned * (1.0 / reach), reach, r, head)
+                    } else {
+                        boom(space, soon, back, length, r, head)
                     }
                 };
-                let goal = goal_free.min(predicted_free);
+                // What cuts the boom shorter further ahead may still be longer now, by as much as
+                // it glides in until then.
+                let goal = GLIDE_AHEAD
+                    .iter()
+                    .map(|&ahead| predicted(ahead) + GLIDE * (ahead - BOOM_AHEAD))
+                    .fold(goal_free, f32::min);
                 let (hold, open) = if next.distance.value < CRAMPED_AT.0 { CLOSE_OPEN } else { (HOLD, OPEN_OUT) };
                 if goal <= next.distance.value + RECOVER_EPS {
-                    next.distance.toward(goal, CLOSE_IN, dt);
+                    next.distance.toward(goal, if goal < goal_free { GLIDE_IN } else { CLOSE_IN }, dt);
                     next.clear_for = 0.0;
                 } else {
                     next.clear_for += dt;
@@ -1038,7 +1085,24 @@ impl Rig {
         // Safety is immediate, including throughout a framing transition. Remember the actual
         // distance even for a one-frame obstruction, so clearing it cannot reveal a stale,
         // long spring distance and snap back out. The framing's own limits do not rearm the hold.
-        let limited = distance.min(free).max(0.0);
+        let mut limited = distance.min(free).max(0.0);
+        // Cut short without warning: the look point comes down with it, the same frame,
+        // to where the figure is in the picture still.
+        if step.is_some() && in_picture && !wall {
+            let chest = focus + up * CHEST;
+            let eye = pivot + back * limited;
+            if down_picture(lens, eye, -back, chest) > CHEST_AT_EDGE {
+                let least = pivot.y - (focus.y + LOWEST_LOOK_HEIGHT);
+                let down = (pivot.y - foot.y - highest_look(lens, foot, -back, limited, chest, CHEST_AT_EDGE))
+                    .min(least)
+                    .max(0.0);
+                let down = space.sweep(pivot, -Vec3::UP, down, r, true);
+                pivot = pivot - Vec3::UP * down;
+                next.duck.value += down;
+                free = boom(space, pivot, back, length, r, sight);
+                limited = limited.min(free);
+            }
+        }
         let mut reach = limited;
         // Eased, the eye may be where a trunk is now (the view turned it across the boom, held
         // short): in front of it instead, opening out again from there.
@@ -1077,35 +1141,79 @@ impl Rig {
     }
 }
 
-/// The most the eye moves off what is nearer it than its clearance ([`stand_off`]), metres.
-const STAND_OFF: f32 = 0.25;
+/// How often [`stand_off`] pushes the eye off what is about it, at most: between a wall and the edge
+/// of a chest under it, each push off the one is half a push nearer the other, and half a push up.
+const PUSHES: usize = 12;
 
-/// `eye` moved off whatever is nearer it than `radius` (the camera's clearance): out along each of
-/// the six ways, level and upright, that something is that near, by as much as it is too near (at
-/// most [`STAND_OFF`] in all). Its boom swept the eye clear of what it went towards, but not of
-/// what it started within reach of: with no room for the boom the eye stands in the figure's head,
-/// whose centre may be nearer a wall beside it than the clearance (in a corner, pressed against a
-/// pier), and the near plane would cut that wall. `eye` itself where that is not clear either.
+/// The ways [`stand_off`] feels about the eye, each the middle of a face, an edge or a corner of the
+/// cube about it as wide as the camera's clearance: a wall is met through a face, a beam's or a
+/// pier's edge that stands past the eye on both sides of it only through an edge.
+const FACES: [[f32; 3]; 6] =
+    [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0]];
+const EDGES: [[f32; 3]; 12] = [
+    [1.0, 1.0, 0.0],
+    [1.0, -1.0, 0.0],
+    [-1.0, 1.0, 0.0],
+    [-1.0, -1.0, 0.0],
+    [0.0, 1.0, 1.0],
+    [0.0, 1.0, -1.0],
+    [0.0, -1.0, 1.0],
+    [0.0, -1.0, -1.0],
+    [1.0, 0.0, 1.0],
+    [1.0, 0.0, -1.0],
+    [-1.0, 0.0, 1.0],
+    [-1.0, 0.0, -1.0],
+];
+const CORNERS: [[f32; 3]; 8] = [
+    [1.0, 1.0, 1.0],
+    [1.0, 1.0, -1.0],
+    [1.0, -1.0, 1.0],
+    [1.0, -1.0, -1.0],
+    [-1.0, 1.0, 1.0],
+    [-1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0],
+    [-1.0, -1.0, -1.0],
+];
+
+/// `eye` moved off whatever is nearer it than `radius` (the camera's clearance): a few times over
+/// ([`PUSHES`]), off the nearest thing met through one of the [`FACES`], or with none through one of
+/// the [`EDGES`], or of the [`CORNERS`], by as much as it is too near. Its boom swept the eye clear of
+/// what it went towards, but not of what it started within reach of: with no room for the boom the
+/// eye stands in the figure's head, whose centre may be nearer a wall beside it than the clearance
+/// (in a corner, pressed against a pier), and the near plane would cut that wall. `eye` itself where
+/// that is not clear either.
 fn stand_off(space: &impl Surroundings, eye: Vec3, radius: f32) -> Vec3 {
     // An eye the boom stopped against something touches it: that is clear.
     let within = radius - RECOVER_EPS;
-    if !space.blocked(eye, within) {
-        return eye;
+    let mut moved = eye;
+    for _ in 0..PUSHES {
+        if !space.blocked(moved, within) {
+            return if space.clear_line(eye, moved) { moved } else { eye };
+        }
+        let off = |ways: &[[f32; 3]]| off_nearest(space, moved, ways, radius);
+        let Some(push) = off(&FACES).or_else(|| off(&EDGES)).or_else(|| off(&CORNERS)) else { break };
+        moved = moved + push;
     }
-    let ways = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::UP];
-    let mut push = Vec3::ZERO;
-    for way in ways.into_iter().flat_map(|w| [w, -w]) {
-        let free = space.sweep(eye, way, radius, 0.0, false);
-        if free < radius {
-            push = push - way * (radius - free);
+    eye
+}
+
+/// The way off the nearest thing `eye` meets along `ways` within the cube of `radius` about it, as far
+/// as to have it at the cube's face. None if there is none, or it only touches the cube.
+fn off_nearest(space: &impl Surroundings, eye: Vec3, ways: &[[f32; 3]], radius: f32) -> Option<Vec3> {
+    let mut deepest = RECOVER_EPS * 0.5;
+    let mut off = None;
+    for way in ways {
+        let way = Vec3::from_array(*way);
+        // As far as the cube reaches that way.
+        let far = way.length();
+        let dir = way * (1.0 / far);
+        let back = radius * far - space.sweep(eye, dir, radius * far, 0.0, false);
+        if back > deepest * far {
+            deepest = back / far;
+            off = Some(dir * -back);
         }
     }
-    let far = push.length();
-    if far < 1e-4 {
-        return eye;
-    }
-    let moved = eye + push * (far.min(STAND_OFF) / far);
-    if space.blocked(moved, within) || !space.clear_line(eye, moved) { eye } else { moved }
+    off
 }
 
 /// How long the boom from `pivot` along `back` may be, at most `length`: short of anything
@@ -1154,6 +1262,27 @@ fn down_picture(lens: &Lens, eye: Vec3, view: Vec3, p: Vec3) -> f32 {
     // The picture's up: the world's, square to the view.
     let up = (Vec3::UP - view * view.y) * (1.0 / level);
     -d.dot(up) / (depth * math::tan(lens.fov_y * 0.5))
+}
+
+/// How high over `foot` a look point `reach` metres before the eye along `view` (a unit vector)
+/// leaves `p` no further down the picture than `deepest` ([`down_picture`]): that is a line in the
+/// height. Without a limit looking straight up, or down so steeply that raising the look point
+/// takes `p` no further down.
+fn highest_look(lens: &Lens, foot: Vec3, view: Vec3, reach: f32, p: Vec3, deepest: f32) -> f32 {
+    let level = view.horizontal().length();
+    if level < 1e-3 {
+        return f32::INFINITY;
+    }
+    let edge = deepest * math::tan(lens.fov_y * 0.5);
+    // `p` seen from a look point `h` over the foot: `d.up - h * level` up the picture, and
+    // `d.view + reach - h * view.y` deep.
+    let falls = level + edge * view.y;
+    if falls < 1e-3 {
+        return f32::INFINITY;
+    }
+    let up = (Vec3::UP - view * view.y) * (1.0 / level);
+    let d = p - foot;
+    (edge * (d.dot(view) + reach) + d.dot(up)) / falls
 }
 
 #[cfg(test)]
@@ -1319,6 +1448,129 @@ mod tests {
     }
 
     #[test]
+    fn running_backwards_at_a_bank_looking_up_the_figure_never_leaves_the_picture() {
+        // The bank is met on the way, not stood before: the boom is cut the frame it comes down
+        // into its top, so the look point has to be on its way down before that.
+        let space = Bank { at: 1.0, top: 1.9 };
+        let pitch = 0.3f32;
+        let aim = Vec3::new(0.0, math::sin(pitch), -math::cos(pitch));
+        let ideal = |focus: Vec3| {
+            let target = focus + Vec3::UP * 1.8;
+            (target - aim * 3.86, target)
+        };
+        let mut rig = Rig::default();
+        let (mut z, mut worst) = (-8.0f32, (0.0f32, 0.0f32));
+        while z < 0.0 {
+            let focus = Vec3::new(0.0, 0.9, z);
+            let placed = rig.update(1.0 / 60.0, &space, focus, Vec3::UP, ideal(focus), &LENS);
+            assert!(!space.blocked(placed.eye, LENS.clearance() * 0.9), "at {z}: {placed:?}");
+            let down = down_picture(&LENS, placed.eye, aim, focus + Vec3::UP * CHEST);
+            if down > worst.0 {
+                worst = (down, z);
+            }
+            z += 6.0 / 60.0;
+        }
+        assert!(worst.0 < 1.0, "the chest is {} of the way down the picture at {} m", worst.0, worst.1);
+    }
+
+    /// Level ground at y 0 and boxes standing on it: no thin things, no rooms.
+    struct Walls(Vec<Aabb>);
+
+    impl Surroundings for Walls {
+        fn figure(&self) -> Figure {
+            FIGURE
+        }
+
+        fn sweep(&self, from: Vec3, dir: Vec3, max: f32, radius: f32, _: bool) -> f32 {
+            let mut free = if dir.y < 0.0 { max.min((from.y - radius) / -dir.y) } else { max };
+            for wall in &self.0 {
+                let grown = Aabb { min: wall.min - Vec3::ONE * radius, max: wall.max + Vec3::ONE * radius };
+                if let Some((enter, exit)) = grown.ray(from, dir)
+                    && exit > 1e-3
+                // else it only touches it, and moves off
+                {
+                    free = free.min(enter.max(0.0));
+                }
+            }
+            free.max(0.0)
+        }
+
+        fn thin_along(&self, _: Vec3, _: Vec3, _: f32, _: f32) -> Vec<(f32, f32)> {
+            Vec::new()
+        }
+
+        fn clear_line(&self, from: Vec3, to: Vec3) -> bool {
+            self.0.iter().all(|w| w.ray(from, to - from).is_none_or(|(enter, _)| enter > 1.0))
+        }
+
+        fn blocked(&self, at: Vec3, radius: f32) -> bool {
+            // Each face out by the radius, as `sweep` meets them.
+            let out = Vec3::ONE * radius;
+            let holds = |w: &Aabb| Aabb { min: w.min - out, max: w.max + out }.distance_to(at) <= 0.0;
+            at.y < radius || self.0.iter().any(holds)
+        }
+
+        fn room(&self, _: Vec3) -> Option<Room> {
+            None
+        }
+
+        fn doorways(&self, _: &mut dyn FnMut(Doorway)) {}
+    }
+
+    #[test]
+    fn through_a_garden_wall_s_gate_looking_aside_the_boom_glides_in() {
+        // A garden wall as high as the look point, its gate a stride wide: running in through it
+        // looking aside, the wall's end swings across the boom at once, most of its length gone.
+        // The camera sees it coming: over any tenth of a second the boom shortens by no more than
+        // a glide, and the figure stays in the picture.
+        let wall = |z0: f32, z1: f32| Aabb { min: Vec3::new(-0.4, 0.0, z0), max: Vec3::new(0.4, 1.9, z1) };
+        let space = Walls(vec![wall(-6.0, -0.86), wall(0.86, 6.0)]);
+        let mut worst = (0.0f32, String::new());
+        for aside in [0.0f32, 0.5, -0.5, 1.0, -1.0] {
+            for pitch in [-0.35f32, 0.0, 0.3] {
+                let level = math::cos(pitch);
+                let aim = Vec3::new(-math::cos(aside) * level, math::sin(pitch), math::sin(aside) * level);
+                let mut rig = Rig::default();
+                let mut booms = Vec::new();
+                let mut x = 5.0f32;
+                while x > -5.0 {
+                    let focus = Vec3::new(x, 0.9, 0.0);
+                    let target = focus + Vec3::UP * 1.8;
+                    let placed = rig.update(1.0 / 60.0, &space, focus, Vec3::UP, (target - aim * 3.86, target), &LENS);
+                    let what = format!("aside {aside}, pitch {pitch}, {x:.1} m before it: {placed:?}");
+                    assert!(!space.blocked(placed.eye, LENS.clearance() * 0.9), "{what}");
+                    let down = down_picture(&LENS, placed.eye, aim, focus + Vec3::UP * CHEST);
+                    assert!(placed.hide_body || down < 1.0, "the chest is {down} of the way down the picture, {what}");
+                    booms.push((placed.eye - placed.target).length());
+                    let drop = booms[booms.len().saturating_sub(7)] - booms[booms.len() - 1];
+                    if drop > worst.0 {
+                        worst = (drop, what);
+                    }
+                    x -= 6.0 / 60.0;
+                }
+            }
+        }
+        assert!(worst.0 < 1.5, "the boom shortened {} m in a tenth of a second, {}", worst.0, worst.1);
+    }
+
+    #[test]
+    fn before_a_wall_that_hides_only_its_head_the_figure_stays_in_the_picture() {
+        // A wall a step and a half behind the figure, higher than its head and lower than the look point:
+        // from beyond it the camera would look over it at nothing but the wall. Closer in, the look
+        // point comes down with it, looking level or a little either way.
+        let focus = Vec3::new(0.0, 0.9, 0.0);
+        let space = Walls(vec![Aabb { min: Vec3::new(-6.0, 0.0, 1.5), max: Vec3::new(6.0, 2.4, 1.7) }]);
+        for pitch in [-0.04f32, 0.0, 0.04] {
+            let aim = Vec3::new(0.0, math::sin(pitch), -math::cos(pitch));
+            let target = focus + Vec3::UP * 1.8;
+            let placed = settled(&space, focus, (target - aim * 4.0, target));
+            assert!(space.clear_line(placed.eye, focus + Vec3::UP * FIGURE.sight), "pitch {pitch}: {placed:?}");
+            let down = down_picture(&LENS, placed.eye, aim, focus + Vec3::UP * CHEST);
+            assert!(down < 1.0, "pitch {pitch}: the chest is {down} of the way down the picture: {placed:?}");
+        }
+    }
+
+    #[test]
     fn with_no_room_behind_it_against_a_wall_the_eye_keeps_its_clearance() {
         // The figure's centre nearer the wall than the camera's clearance, the boom into the
         // wall: the camera stands in its head, off the wall, the view as aimed.
@@ -1330,6 +1582,32 @@ mod tests {
         let (want, got) = ((target - eye).normalize_or_zero(), (placed.target - placed.eye).normalize_or_zero());
         assert!(want.dot(got) > 0.999, "the view keeps its direction: {placed:?}");
         assert!(placed.hide_body, "in the figure's head: {placed:?}");
+    }
+
+    #[test]
+    fn beside_edges_and_corners_the_eye_keeps_its_clearance() {
+        // A beam's end past the eye on two sides of it or on all three: no way straight out from the eye
+        // meets it, and the near plane would cut it. And between a wall and a chest's edge under the eye:
+        // off the one is into the other, but there is room a little higher.
+        let eye = Vec3::new(0.0, 5.0, 0.0);
+        let r = LENS.clearance();
+        let from = |x: f32, y: f32, z: f32| {
+            let min = eye + Vec3::new(x, y, z) * r;
+            Aabb { min, max: min + Vec3::ONE * 3.0 }
+        };
+        let under = eye + Vec3::new(-1.1, -0.7, 2.0) * r;
+        let chest = Aabb { min: under - Vec3::ONE * 1.5, max: under };
+        for (what, boxes) in [
+            ("edge", vec![from(0.4, -5.0, 0.7)]),
+            ("corner", vec![from(0.4, 0.4, 0.7)]),
+            ("between", vec![from(0.8, -5.0, -5.0), chest]),
+        ] {
+            let space = Walls(boxes);
+            assert!(space.blocked(eye, r - RECOVER_EPS), "{what}: too near to begin with");
+            let moved = stand_off(&space, eye, r);
+            assert!(!space.blocked(moved, r - RECOVER_EPS), "{what}: {moved:?}");
+            assert!((moved - eye).length() < r, "{what}: {moved:?}");
+        }
     }
 
     #[test]

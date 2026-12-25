@@ -39,10 +39,8 @@ pub fn run() {
         black_box(crate::packed::textured(&list));
     });
     let (frustum, spheres) = (Frustum::new(cull::planes()), cull::spheres(10_000));
-    let mut seen = vec![0u8; spheres.len()];
     best("cull spheres", spheres.len(), 2000, || (), |_| {
-        frustum.cull_spheres(&spheres, &mut seen, |o, v| *o = v as u8);
-        black_box(&seen);
+        black_box(cull::seen(&frustum, &spheres).map(u32::from).sum::<u32>());
     });
     let mut r = Lcg(1);
     let list: Vec<Mat4> = (0..1000).map(|_| math::matrix(&mut r)).collect();

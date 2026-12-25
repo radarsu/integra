@@ -16,9 +16,12 @@
 //! joints stay where the rest pose has them); and `mesh.extras.groom`, a coat of strands rooted on
 //! the mesh's skin ([`MeshGroom`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::marker::PhantomData;
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::math::V3;
 
@@ -64,6 +67,27 @@ pub struct MeshMaterial {
     /// Cut out where the base colour's alpha is below this (`alphaMode: MASK`).
     pub alpha_cutoff: Option<f32>,
     pub double_sided: bool,
+}
+
+impl MeshMaterial {
+    /// White, rough and bare, called `name`: what a primitive that names no material has.
+    pub fn plain(name: &str) -> MeshMaterial {
+        MeshMaterial {
+            name: name.into(),
+            base_color: [1.0; 4],
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            metallic: 0.0,
+            roughness: 1.0,
+            subsurface: 0.0,
+            coat: 0.0,
+            coat_roughness: crate::recipe::default_coat_roughness(),
+            alpha_cutoff: None,
+            double_sided: false,
+        }
+    }
 }
 
 /// One primitive: triangles of one material.
@@ -166,6 +190,15 @@ impl MeshAsset {
         self.materials.iter().position(|m| m.name == name)
     }
 
+    /// Which of its morphs is `name`, added (moving no joint) if there is none.
+    fn ensure_morph(&mut self, name: &str) -> usize {
+        self.morph(name).unwrap_or_else(|| {
+            self.morphs.push(name.to_string());
+            self.joint_morphs.push(vec![V3::ZERO; self.joints.len()]);
+            self.morphs.len() - 1
+        })
+    }
+
     /// Joint rest positions with morph `weights` (one per [`MeshAsset::morphs`]) applied.
     pub fn joint_positions(&self, weights: &[f32]) -> Vec<V3> {
         let mut at: Vec<V3> = self.joints.iter().map(|j| j.at).collect();
@@ -200,39 +233,331 @@ pub fn parse_glb(bytes: &[u8]) -> Result<MeshAsset, String> {
     let mut at = 12;
     while at + 8 <= bytes.len() {
         let (len, kind) = (u32_at(at)? as usize, u32_at(at + 4)?);
-        let chunk = bytes.get(at + 8..at + 8 + len).ok_or("truncated chunk")?;
+        let chunk = bytes[at + 8..].get(..len).ok_or("truncated chunk")?;
         match kind {
             0x4E4F534A => json = Some(chunk),
             0x004E4942 => bin = chunk,
             _ => {}
         }
-        at += 8 + len.div_ceil(4) * 4;
+        at += 8 + len.next_multiple_of(4);
     }
     let json = json.ok_or("no JSON chunk")?;
-    let doc: Value = serde_json::from_slice(json).map_err(|e| format!("glTF JSON: {e}"))?;
-    Doc { doc: &doc, bin }.asset()
+    let file: File = serde_json::from_slice(json).map_err(|e| format!("glTF JSON: {e}"))?;
+    Doc { file: &file, bin }.asset()
 }
 
-struct Doc<'a> {
-    doc: &'a Value,
-    bin: &'a [u8],
+// ---- the file's JSON ---------------------------------------------------------------------------
+// Read straight into what is used of it. Its numbers are read as doubles and narrowed where they
+// are used: a value halfway between two `f32`s (what quantising tools write) then rounds as it does
+// for everyone who reads the file so.
+
+#[derive(Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+#[derive(Default)]
+struct File {
+    nodes: Vec<Node>,
+    skins: Vec<Skin>,
+    meshes: Vec<Mesh>,
+    materials: Vec<Material>,
+    textures: Vec<Texture>,
+    images: Vec<StoredImage>,
+    accessors: Vec<Accessor>,
+    buffer_views: Vec<View>,
 }
 
-fn arr<'v>(v: &'v Value, key: &str) -> &'v [Value] {
-    v.get(key).and_then(Value::as_array).map_or(&[], |a| a.as_slice())
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Node {
+    name: Option<String>,
+    children: Vec<usize>,
+    matrix: Option<[f64; 16]>,
+    translation: Option<[f64; 3]>,
+    rotation: Option<[f64; 4]>,
+    scale: Option<[f64; 3]>,
+    mesh: Option<usize>,
+    skin: Option<usize>,
 }
 
-fn idx(v: &Value, key: &str) -> Option<usize> {
-    v.get(key).and_then(Value::as_u64).map(|i| i as usize)
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Skin {
+    joints: Vec<usize>,
 }
 
-fn num(v: &Value, key: &str, default: f32) -> f32 {
-    v.get(key).and_then(Value::as_f64).map_or(default, |x| x as f32)
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Mesh {
+    primitives: Vec<StoredPrimitive>,
+    #[serde(deserialize_with = "ours")]
+    extras: MeshExtras,
 }
 
-fn floats(v: &Value, key: &str) -> Option<Vec<f32>> {
-    v.get(key)?.as_array()?.iter().map(|x| x.as_f64().map(|f| f as f32)).collect()
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MeshExtras {
+    target_names: Vec<String>,
+    joint_targets: HashMap<String, Vec<[f64; 3]>>,
+    target_groups: BTreeMap<String, Vec<String>>,
+    groom: Option<GroomSpec>,
 }
+
+#[derive(Deserialize)]
+struct GroomSpec {
+    material: usize,
+    width: Option<f64>,
+    detail: Option<f64>,
+    segment: Option<f64>,
+    counts: usize,
+    points: usize,
+    normals: usize,
+    shape: usize,
+    spread: usize,
+    strands: usize,
+    root: usize,
+    tip: usize,
+    joints: usize,
+    blend: usize,
+}
+
+#[derive(Deserialize)]
+struct StoredPrimitive {
+    mode: Option<u32>,
+    attributes: Attributes,
+    indices: Option<usize>,
+    material: Option<usize>,
+    #[serde(default)]
+    targets: Vec<Target>,
+}
+
+#[derive(Deserialize)]
+struct Attributes {
+    #[serde(rename = "POSITION")]
+    position: usize,
+    #[serde(rename = "NORMAL")]
+    normal: Option<usize>,
+    #[serde(rename = "TEXCOORD_0")]
+    uv: Option<usize>,
+    #[serde(rename = "JOINTS_0")]
+    joints: Option<usize>,
+    #[serde(rename = "WEIGHTS_0")]
+    weights: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    #[serde(rename = "POSITION")]
+    position: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Material {
+    name: Option<String>,
+    pbr_metallic_roughness: Pbr,
+    normal_texture: Option<TextureRef>,
+    occlusion_texture: Option<TextureRef>,
+    alpha_mode: Option<String>,
+    alpha_cutoff: Option<f64>,
+    double_sided: bool,
+    #[serde(deserialize_with = "ours")]
+    extras: MaterialExtras,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Pbr {
+    base_color_factor: Option<[f64; 4]>,
+    base_color_texture: Option<TextureRef>,
+    metallic_roughness_texture: Option<TextureRef>,
+    metallic_factor: Option<f64>,
+    roughness_factor: Option<f64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MaterialExtras {
+    subsurface: f64,
+    coat: f64,
+    coat_roughness: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct TextureRef {
+    index: usize,
+}
+
+#[derive(Deserialize)]
+struct Texture {
+    source: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredImage {
+    name: Option<String>,
+    buffer_view: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Accessor {
+    buffer_view: Option<usize>,
+    #[serde(default)]
+    byte_offset: usize,
+    component_type: u32,
+    #[serde(default)]
+    normalized: bool,
+    count: usize,
+    #[serde(rename = "type")]
+    kind: String,
+    sparse: Option<Sparse>,
+}
+
+#[derive(Deserialize)]
+struct Sparse {
+    count: usize,
+    indices: SparseIndices,
+    values: SparseValues,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SparseIndices {
+    buffer_view: usize,
+    #[serde(default)]
+    byte_offset: usize,
+    component_type: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SparseValues {
+    buffer_view: usize,
+    #[serde(default)]
+    byte_offset: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct View {
+    buffer: usize,
+    #[serde(default)]
+    byte_offset: usize,
+    byte_length: usize,
+    #[serde(default)]
+    byte_stride: usize,
+}
+
+/// `extras`, where any application may put any JSON: ours where it is an object, else nothing of ours.
+fn ours<'de, D: Deserializer<'de>, T: Default + Deserialize<'de>>(input: D) -> Result<T, D::Error> {
+    struct Any<T>(PhantomData<T>);
+    impl<'de, T: Default + Deserialize<'de>> Visitor<'de> for Any<T> {
+        type Value = T;
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("any JSON")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<T, A::Error> {
+            while seq.next_element::<de::IgnoredAny>()?.is_some() {}
+            Ok(T::default())
+        }
+        fn visit_unit<E>(self) -> Result<T, E> {
+            Ok(T::default())
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<T, E> {
+            Ok(T::default())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<T, E> {
+            Ok(T::default())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<T, E> {
+            Ok(T::default())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<T, E> {
+            Ok(T::default())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<T, E> {
+            Ok(T::default())
+        }
+    }
+    input.deserialize_any(Any(PhantomData))
+}
+
+// ---- the binary chunk --------------------------------------------------------------------------
+
+/// Elements of the binary chunk: `count` of `N` numbers each, `stride` bytes apart from the start of
+/// `data`, which holds all of them ([`Doc::elements`] saw to it).
+#[derive(Clone, Copy)]
+struct Elements<'a> {
+    data: &'a [u8],
+    stride: usize,
+    count: usize,
+    /// glTF's component type, and whether integers stand for 0..1 (or -1..1).
+    kind: u32,
+    normalized: bool,
+}
+
+fn component_size(kind: u32) -> Result<usize, String> {
+    Ok(match kind {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        5125 | 5126 => 4,
+        other => return Err(format!("component type {other} unsupported")),
+    })
+}
+
+/// Refuses the kinds of component glTF gives no indices, joints and counts in.
+fn unsigned(kind: u32) -> Result<(), String> {
+    match kind {
+        5121 | 5123 | 5125 => Ok(()),
+        _ => Err(format!("component type {kind}, where unsigned integers are wanted")),
+    }
+}
+
+impl<'a> Elements<'a> {
+    /// Its elements, each the `N` components of `SIZE` bytes `one` reads.
+    fn map<const SIZE: usize, const N: usize, T>(
+        self,
+        one: impl Fn([u8; SIZE]) -> T + Copy + 'a,
+    ) -> impl ExactSizeIterator<Item = [T; N]> + 'a {
+        (0..self.count).map(move |e| {
+            let element = &self.data[e * self.stride..][..SIZE * N];
+            std::array::from_fn(|c| one(std::array::from_fn(|b| element[c * SIZE + b])))
+        })
+    }
+
+    /// Its elements as floats, normalised integers mapped to 0..1 or -1..1, handed to `take`.
+    fn floats<const N: usize>(self, mut take: impl FnMut(usize, [f32; N])) {
+        let mut all = |elements: &mut dyn Iterator<Item = [f32; N]>| elements.enumerate().for_each(|(i, v)| take(i, v));
+        match (self.kind, self.normalized) {
+            (5126, _) => self.map(f32::from_le_bytes).enumerate().for_each(|(i, v)| take(i, v)),
+            (5125, _) => all(&mut self.map(|b| u32::from_le_bytes(b) as f32)),
+            (5123, false) => all(&mut self.map(|b| u16::from_le_bytes(b) as f32)),
+            (5123, true) => all(&mut self.map(|b| u16::from_le_bytes(b) as f32 / 65535.0)),
+            (5122, false) => all(&mut self.map(|b| i16::from_le_bytes(b) as f32)),
+            (5122, true) => all(&mut self.map(|b| (i16::from_le_bytes(b) as f32 / 32767.0).max(-1.0))),
+            (5121, false) => all(&mut self.map(|b: [u8; 1]| b[0] as f32)),
+            (5121, true) => all(&mut self.map(|b: [u8; 1]| b[0] as f32 / 255.0)),
+            (_, false) => all(&mut self.map(|b: [u8; 1]| b[0] as i8 as f32)),
+            (_, true) => all(&mut self.map(|b: [u8; 1]| (b[0] as i8 as f32 / 127.0).max(-1.0))),
+        }
+    }
+
+    /// Its elements as the unsigned integers they are stored as (indices, joints, counts):
+    /// [`unsigned`] kinds only.
+    fn integers<const N: usize>(self) -> Vec<[u32; N]> {
+        match self.kind {
+            5125 => self.map(u32::from_le_bytes).collect(),
+            5123 => self.map(|b| u16::from_le_bytes(b) as u32).collect(),
+            _ => self.map(|b: [u8; 1]| b[0] as u32).collect(),
+        }
+    }
+}
+
+/// The most elements an accessor may say it has (a sparse one needs no bytes for them).
+const MAX_ELEMENTS: usize = 1 << 24;
 
 type Mat4 = [f32; 16];
 
@@ -264,593 +589,528 @@ fn transform_vector(m: &Mat4, v: V3) -> V3 {
 
 const IDENTITY: Mat4 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
-fn local_matrix(node: &Value) -> Mat4 {
-    if let Some(m) = floats(node, "matrix").filter(|m| m.len() == 16) {
-        let mut out = [0.0; 16];
-        out.copy_from_slice(&m);
-        return out;
-    }
-    let t = floats(node, "translation").filter(|v| v.len() == 3).unwrap_or(vec![0.0; 3]);
-    let r = floats(node, "rotation").filter(|v| v.len() == 4).unwrap_or(vec![0.0, 0.0, 0.0, 1.0]);
-    let s = floats(node, "scale").filter(|v| v.len() == 3).unwrap_or(vec![1.0; 3]);
-    let (x, y, z, w) = (r[0], r[1], r[2], r[3]);
-    let rot = [
-        1.0 - 2.0 * (y * y + z * z),
-        2.0 * (x * y + z * w),
-        2.0 * (x * z - y * w),
-        2.0 * (x * y - z * w),
-        1.0 - 2.0 * (x * x + z * z),
-        2.0 * (y * z + x * w),
-        2.0 * (x * z + y * w),
-        2.0 * (y * z - x * w),
-        1.0 - 2.0 * (x * x + y * y),
-    ];
-    [
-        rot[0] * s[0],
-        rot[1] * s[0],
-        rot[2] * s[0],
-        0.0,
-        rot[3] * s[1],
-        rot[4] * s[1],
-        rot[5] * s[1],
-        0.0,
-        rot[6] * s[2],
-        rot[7] * s[2],
-        rot[8] * s[2],
-        0.0,
-        t[0],
-        t[1],
-        t[2],
-        1.0,
-    ]
+/// Doubles as the file has them, narrowed.
+fn narrow<const N: usize>(v: [f64; N]) -> [f32; N] {
+    v.map(|x| x as f32)
 }
 
-impl Doc<'_> {
-    fn view(&self, index: usize) -> Result<(&[u8], usize), String> {
-        let view = arr(self.doc, "bufferViews").get(index).ok_or(format!("bufferView {index} missing"))?;
-        if idx(view, "buffer") != Some(0) {
-            return Err("only the binary chunk's buffer (0) is supported".into());
+impl Node {
+    /// Where it puts what it holds, in its parent.
+    fn local(&self) -> Mat4 {
+        if let Some(m) = self.matrix {
+            return narrow(m);
         }
-        let offset = idx(view, "byteOffset").unwrap_or(0);
-        let len = idx(view, "byteLength").ok_or("bufferView without byteLength")?;
-        let data = self.bin.get(offset..offset + len).ok_or(format!("bufferView {index} outside the buffer"))?;
-        Ok((data, idx(view, "byteStride").unwrap_or(0)))
+        let [x, y, z, w] = self.rotation.map_or([0.0, 0.0, 0.0, 1.0], narrow);
+        let s = self.scale.map_or([1.0; 3], narrow);
+        let t = self.translation.map_or([0.0; 3], narrow);
+        let rot = [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + z * w),
+            2.0 * (x * z - y * w),
+            2.0 * (x * y - z * w),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + x * w),
+            2.0 * (x * z + y * w),
+            2.0 * (y * z - x * w),
+            1.0 - 2.0 * (x * x + y * y),
+        ];
+        [
+            rot[0] * s[0],
+            rot[1] * s[0],
+            rot[2] * s[0],
+            0.0,
+            rot[3] * s[1],
+            rot[4] * s[1],
+            rot[5] * s[1],
+            0.0,
+            rot[6] * s[2],
+            rot[7] * s[2],
+            rot[8] * s[2],
+            0.0,
+            t[0],
+            t[1],
+            t[2],
+            1.0,
+        ]
     }
+}
 
-    /// An accessor's elements as `f32`s (normalised integers mapped to 0..1 / -1..1), `n` per element.
-    fn read(&self, index: usize) -> Result<(Vec<f32>, usize), String> {
-        let a = arr(self.doc, "accessors").get(index).ok_or(format!("accessor {index} missing"))?;
-        let count = idx(a, "count").ok_or("accessor without count")?;
-        let n = match a.get("type").and_then(Value::as_str) {
-            Some("SCALAR") => 1,
-            Some("VEC2") => 2,
-            Some("VEC3") => 3,
-            Some("VEC4") => 4,
-            Some("MAT4") => 16,
-            other => return Err(format!("accessor type {other:?} unsupported")),
-        };
-        let ctype = idx(a, "componentType").ok_or("accessor without componentType")?;
-        let normalized = a.get("normalized").and_then(Value::as_bool).unwrap_or(false);
-        let mut out = vec![0.0f32; count * n];
-        if let Some(view) = idx(a, "bufferView") {
-            let offset = idx(a, "byteOffset").unwrap_or(0);
-            let (data, stride) = self.view(view)?;
-            decode_components(data, offset, stride, ctype, normalized, count, n, &mut out)?;
-        }
-        if let Some(sparse) = a.get("sparse") {
-            let k = idx(sparse, "count").ok_or("sparse without count")?;
-            let ind = sparse.get("indices").ok_or("sparse without indices")?;
-            let val = sparse.get("values").ok_or("sparse without values")?;
-            let mut indices = vec![0.0f32; k];
-            let (data, _) = self.view(idx(ind, "bufferView").ok_or("sparse indices without bufferView")?)?;
-            let ictype = idx(ind, "componentType").ok_or("sparse indices without componentType")?;
-            decode_integers(data, idx(ind, "byteOffset").unwrap_or(0), ictype, k, &mut indices)?;
-            let mut values = vec![0.0f32; k * n];
-            let (data, _) = self.view(idx(val, "bufferView").ok_or("sparse values without bufferView")?)?;
-            decode_components(data, idx(val, "byteOffset").unwrap_or(0), 0, ctype, normalized, k, n, &mut values)?;
-            for (j, &i) in indices.iter().enumerate() {
-                let i = i as usize;
-                if i >= count {
-                    return Err("sparse index out of range".into());
-                }
-                out[i * n..(i + 1) * n].copy_from_slice(&values[j * n..(j + 1) * n]);
+/// The file's nodes as a tree: each one's parent, how it stands in the scene, and which of the skins'
+/// joints it is.
+struct Tree {
+    world: Vec<Mat4>,
+    joint: Vec<Option<usize>>,
+    /// The joint nearest above each.
+    above: Vec<Option<usize>>,
+    joints: Vec<Joint>,
+}
+
+impl File {
+    fn tree(&self) -> Result<Tree, String> {
+        let n = self.nodes.len();
+        let mut parent = vec![None; n];
+        for (i, node) in self.nodes.iter().enumerate() {
+            for &c in node.children.iter().filter(|&&c| c < n) {
+                parent[c] = Some(i);
             }
         }
-        Ok((out, n))
+        // Parents before children, by how many nodes stand above each: walked up to the first node whose
+        // number is known, so a chain of thousands costs each of them one step.
+        const UNKNOWN: usize = usize::MAX;
+        let mut depth = vec![UNKNOWN; n];
+        for i in 0..n {
+            let (mut steps, mut up) = (0, Some(i));
+            while let Some(p) = up.filter(|&p| depth[p] == UNKNOWN) {
+                if steps == n {
+                    return Err(format!("node {i} is its own ancestor"));
+                }
+                steps += 1;
+                up = parent[p];
+            }
+            let known = up.map_or(0, |p| depth[p] + 1);
+            let mut at = i;
+            for step in (0..steps).rev() {
+                depth[at] = known + step;
+                at = parent[at].unwrap_or(at);
+            }
+        }
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| depth[i]);
+        // Joints: every node any skin names.
+        let mut is_joint = vec![false; n];
+        for &j in self.skins.iter().flat_map(|skin| &skin.joints) {
+            *is_joint.get_mut(j).ok_or_else(|| format!("skin joint {j} is not a node"))? = true;
+        }
+        let world = self.nodes.iter().map(Node::local).collect();
+        let mut tree = Tree { world, joint: vec![None; n], above: vec![None; n], joints: Vec::new() };
+        let mut names = HashSet::new();
+        for i in order {
+            if let Some(p) = parent[i] {
+                tree.world[i] = mat_mul(&tree.world[p], &tree.world[i]);
+                tree.above[i] = tree.joint[p].or(tree.above[p]);
+            }
+            if !is_joint[i] {
+                continue;
+            }
+            let name = self.nodes[i].name.clone().unwrap_or_else(|| format!("joint{i}"));
+            if !names.insert(name.clone()) {
+                return Err(format!("two joints are named `{name}`"));
+            }
+            let at = V3::new(tree.world[i][12], tree.world[i][13], tree.world[i][14]);
+            tree.joint[i] = Some(tree.joints.len());
+            tree.joints.push(Joint { name, parent: tree.above[i], at });
+        }
+        // A vertex names its joints in 16 bits.
+        if tree.joints.len() > u16::MAX as usize {
+            return Err(format!("{} joints (at most {})", tree.joints.len(), u16::MAX));
+        }
+        Ok(tree)
     }
 
-    fn read_v3(&self, index: usize) -> Result<Vec<V3>, String> {
-        let (v, n) = self.read(index)?;
-        if n != 3 {
-            return Err("expected a VEC3 accessor".into());
+    fn image_of(&self, texture: &Option<TextureRef>) -> Option<usize> {
+        self.textures.get(texture.as_ref()?.index)?.source.filter(|&s| s < self.images.len())
+    }
+
+    fn material(&self, index: usize) -> MeshMaterial {
+        let m = &self.materials[index];
+        let pbr = &m.pbr_metallic_roughness;
+        MeshMaterial {
+            name: m.name.clone().unwrap_or_else(|| format!("material{index}")),
+            base_color: pbr.base_color_factor.map_or([1.0; 4], narrow),
+            base_color_texture: self.image_of(&pbr.base_color_texture),
+            metallic_roughness_texture: self.image_of(&pbr.metallic_roughness_texture),
+            normal_texture: self.image_of(&m.normal_texture),
+            occlusion_texture: self.image_of(&m.occlusion_texture),
+            metallic: pbr.metallic_factor.unwrap_or(1.0) as f32,
+            roughness: pbr.roughness_factor.unwrap_or(1.0) as f32,
+            subsurface: (m.extras.subsurface as f32).clamp(0.0, 1.0),
+            coat: (m.extras.coat as f32).clamp(0.0, 1.0),
+            coat_roughness: m
+                .extras
+                .coat_roughness
+                .map_or_else(crate::recipe::default_coat_roughness, |r| (r as f32).clamp(0.02, 1.0)),
+            alpha_cutoff: match m.alpha_mode.as_deref() {
+                Some("MASK") => Some(m.alpha_cutoff.unwrap_or(0.5) as f32),
+                Some("BLEND") => Some(0.5),
+                _ => None,
+            },
+            double_sided: m.double_sided,
         }
-        Ok(v.as_chunks::<3>().0.iter().map(|c| V3::new(c[0], c[1], c[2])).collect())
+    }
+}
+
+struct Doc<'a> {
+    file: &'a File,
+    bin: &'a [u8],
+}
+
+impl<'a> Doc<'a> {
+    fn view(&self, index: usize) -> Result<&'a [u8], String> {
+        let view = self.file.buffer_views.get(index).ok_or(format!("bufferView {index} missing"))?;
+        if view.buffer != 0 {
+            return Err("only the binary chunk's buffer (0) is supported".into());
+        }
+        self.bin
+            .get(view.byte_offset..)
+            .and_then(|from| from.get(..view.byte_length))
+            .ok_or(format!("bufferView {index} outside the buffer"))
+    }
+
+    /// `count` elements of `components` numbers each, `offset` bytes into view `view`.
+    #[allow(clippy::too_many_arguments)]
+    fn elements(
+        &self,
+        view: usize,
+        offset: usize,
+        stride: usize,
+        kind: u32,
+        normalized: bool,
+        count: usize,
+        components: usize,
+    ) -> Result<Elements<'a>, String> {
+        let size = component_size(kind)? * components;
+        let stride = if stride == 0 { size } else { stride };
+        let data = self.view(view)?;
+        if count == 0 {
+            return Ok(Elements { data: &[], stride, count, kind, normalized });
+        }
+        let data = data.get(offset..).unwrap_or(&[]);
+        if data.len() < size || count - 1 > (data.len() - size) / stride {
+            return Err("accessor reaches past its bufferView".into());
+        }
+        Ok(Elements { data, stride, count, kind, normalized })
+    }
+
+    fn accessor(&self, index: usize, components: usize) -> Result<&'a Accessor, String> {
+        let a = self.file.accessors.get(index).ok_or(format!("accessor {index} missing"))?;
+        let has = match a.kind.as_str() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" => 4,
+            other => return Err(format!("accessor {index}: type {other} unsupported")),
+        };
+        if a.count > MAX_ELEMENTS {
+            return Err(format!("accessor {index} has {} elements (at most {MAX_ELEMENTS})", a.count));
+        }
+        if has != components {
+            return Err(format!("accessor {index} has {has} components, not {components}"));
+        }
+        Ok(a)
+    }
+
+    fn stride(&self, view: usize) -> usize {
+        self.file.buffer_views.get(view).map_or(0, |v| v.byte_stride)
+    }
+
+    /// Accessor `index`'s elements, each `one` of its `N` numbers (normalised integers mapped to 0..1
+    /// or -1..1).
+    fn floats<const N: usize, T: Clone>(&self, index: usize, one: impl Fn([f32; N]) -> T) -> Result<Vec<T>, String> {
+        self.all(self.accessor(index, N)?, one)
+    }
+
+    /// Accessor `a`'s elements, each `one` of its `N` numbers.
+    fn all<const N: usize, T: Clone>(&self, a: &Accessor, one: impl Fn([f32; N]) -> T) -> Result<Vec<T>, String> {
+        let mut out = Vec::new();
+        match a.buffer_view {
+            Some(view) => {
+                let all =
+                    self.elements(view, a.byte_offset, self.stride(view), a.component_type, a.normalized, a.count, N)?;
+                out.reserve_exact(a.count);
+                all.floats(|_, v| out.push(one(v)));
+            }
+            None => out.resize(a.count, one([0.0; N])),
+        }
+        self.replaced(a, |i, v| out[i] = one(v))?;
+        Ok(out)
+    }
+
+    /// The elements a sparse accessor has other numbers for, each once and in order, handed to `take`.
+    fn replaced<const N: usize>(&self, a: &Accessor, mut take: impl FnMut(usize, [f32; N])) -> Result<(), String> {
+        let Some(s) = &a.sparse else { return Ok(()) };
+        unsigned(s.indices.component_type)?;
+        let (at, by) = (&s.indices, &s.values);
+        let which =
+            self.elements(at.buffer_view, at.byte_offset, 0, at.component_type, false, s.count, 1)?.integers::<1>();
+        if which.last().is_some_and(|&[i]| i as usize >= a.count) || !which.is_sorted_by(|a, b| a < b) {
+            return Err("sparse indices that do not increase, or reach past their accessor".into());
+        }
+        self.elements(by.buffer_view, by.byte_offset, 0, a.component_type, a.normalized, s.count, N)?
+            .floats(|k, v| take(which[k][0] as usize, v));
+        Ok(())
+    }
+
+    /// Whom the morph target of accessor `a` moves, turned by `place`: the vertices it holds more than
+    /// zeros for. A sparse one names them (a face's target a few hundred of its thousands).
+    fn moved(&self, a: &Accessor, place: &Mat4) -> Result<Vec<(u32, V3)>, String> {
+        let mut moved = Vec::new();
+        let mut take = |i: usize, by: [f32; 3]| {
+            let by = V3::from(by);
+            if by != V3::ZERO {
+                moved.push((i as u32, transform_vector(place, by)));
+            }
+        };
+        match a.buffer_view {
+            None => self.replaced(a, take)?,
+            Some(_) => self.all(a, |v| v)?.into_iter().enumerate().for_each(|(i, by)| take(i, by)),
+        }
+        Ok(moved)
+    }
+
+    fn points(&self, index: usize) -> Result<Vec<V3>, String> {
+        self.floats(index, V3::from)
+    }
+
+    /// An accessor of integers (indices, joints, counts).
+    fn integers<const N: usize>(&self, index: usize) -> Result<Vec<[u32; N]>, String> {
+        let a = self.accessor(index, N)?;
+        if a.sparse.is_some() {
+            return Err("sparse integer accessors are unsupported".into());
+        }
+        unsigned(a.component_type)?;
+        let view = a.buffer_view.ok_or("integer accessor without bufferView")?;
+        Ok(self.elements(view, a.byte_offset, self.stride(view), a.component_type, false, a.count, N)?.integers())
     }
 
     fn asset(&self) -> Result<MeshAsset, String> {
-        let doc = self.doc;
-        let nodes = arr(doc, "nodes");
-        let mut parent = vec![None; nodes.len()];
-        for (i, node) in nodes.iter().enumerate() {
-            for c in arr(node, "children") {
-                if let Some(c) = c.as_u64().map(|c| c as usize).filter(|&c| c < nodes.len()) {
-                    parent[c] = Some(i);
-                }
-            }
-        }
-        // How many nodes stand above each: a tree, so fewer than there are.
-        let mut depth = vec![0; nodes.len()];
-        for n in 0..nodes.len() {
-            let mut up = parent[n];
-            while let Some(p) = up {
-                if depth[n] == nodes.len() {
-                    return Err(format!("node {n} is its own ancestor"));
-                }
-                depth[n] += 1;
-                up = parent[p];
-            }
-        }
-        // World matrices, parents before children.
-        let mut order: Vec<usize> = (0..nodes.len()).collect();
-        order.sort_by_key(|&n| depth[n]);
-        let mut worlds: Vec<Mat4> = nodes.iter().map(local_matrix).collect();
-        for n in order {
-            if let Some(p) = parent[n] {
-                worlds[n] = mat_mul(&worlds[p], &worlds[n]);
-            }
-        }
-
-        // Joints: every node any skin names, ordered parents first.
-        let skins = arr(doc, "skins");
-        let mut joint_nodes: Vec<usize> = Vec::new();
-        for skin in skins {
-            for j in arr(skin, "joints") {
-                let j = j.as_u64().ok_or("bad skin joint")? as usize;
-                if j >= nodes.len() {
-                    return Err(format!("skin joint {j} is not a node"));
-                }
-                if !joint_nodes.contains(&j) {
-                    joint_nodes.push(j);
-                }
-            }
-        }
-        joint_nodes.sort_by_key(|&n| (depth[n], n));
-        let joint_of_node: HashMap<usize, usize> = joint_nodes.iter().enumerate().map(|(j, &n)| (n, j)).collect();
-        let mut joints = Vec::new();
-        for &n in &joint_nodes {
-            let name = nodes[n].get("name").and_then(Value::as_str).map_or(format!("joint{n}"), str::to_string);
-            let mut up = parent[n];
-            while let Some(p) = up {
-                if joint_of_node.contains_key(&p) {
-                    break;
-                }
-                up = parent[p];
-            }
-            let m = worlds[n];
-            joints.push(Joint { name, parent: up.map(|p| joint_of_node[&p]), at: V3::new(m[12], m[13], m[14]) });
-        }
-        let mut names = HashMap::new();
-        for j in &joints {
-            if names.insert(j.name.clone(), ()).is_some() {
-                return Err(format!("two joints are named `{}`", j.name));
-            }
-        }
-
-        // Images and materials.
-        let mut images = Vec::new();
-        for (i, image) in arr(doc, "images").iter().enumerate() {
-            let view = idx(image, "bufferView")
-                .ok_or(format!("image {i}: only images embedded in the .glb are supported (no external URIs)"))?;
-            let name = image.get("name").and_then(Value::as_str).map_or(format!("image{i}"), str::to_string);
-            images.push(EncodedImage { name, bytes: self.view(view)?.0.to_vec() });
-        }
-        let textures = arr(doc, "textures");
-        let texture = |info: Option<&Value>| -> Option<usize> {
-            let t = idx(info?, "index")?;
-            idx(textures.get(t)?, "source").filter(|&s| s < images.len())
+        let file = self.file;
+        let tree = file.tree()?;
+        let mut asset = MeshAsset {
+            primitives: Vec::new(),
+            joints: tree.joints.clone(),
+            materials: (0..file.materials.len()).map(|i| file.material(i)).collect(),
+            images: Vec::new(),
+            morphs: Vec::new(),
+            joint_morphs: Vec::new(),
+            groups: Vec::new(),
+            groom: None,
         };
-        let mut materials = Vec::new();
-        for (i, m) in arr(doc, "materials").iter().enumerate() {
-            let pbr = m.get("pbrMetallicRoughness");
-            let base = pbr.and_then(|p| floats(p, "baseColorFactor")).filter(|f| f.len() == 4).unwrap_or(vec![1.0; 4]);
-            let alpha_cutoff = match m.get("alphaMode").and_then(Value::as_str) {
-                Some("MASK") => Some(num(m, "alphaCutoff", 0.5)),
-                Some("BLEND") => Some(0.5),
-                _ => None,
-            };
-            materials.push(MeshMaterial {
-                name: m.get("name").and_then(Value::as_str).map_or(format!("material{i}"), str::to_string),
-                base_color: [base[0], base[1], base[2], base[3]],
-                base_color_texture: texture(pbr.and_then(|p| p.get("baseColorTexture"))),
-                metallic_roughness_texture: texture(pbr.and_then(|p| p.get("metallicRoughnessTexture"))),
-                normal_texture: texture(m.get("normalTexture")),
-                occlusion_texture: texture(m.get("occlusionTexture")),
-                metallic: pbr.map_or(1.0, |p| num(p, "metallicFactor", 1.0)),
-                roughness: pbr.map_or(1.0, |p| num(p, "roughnessFactor", 1.0)),
-                subsurface: m.get("extras").map_or(0.0, |e| num(e, "subsurface", 0.0)).clamp(0.0, 1.0),
-                coat: m.get("extras").map_or(0.0, |e| num(e, "coat", 0.0)).clamp(0.0, 1.0),
-                coat_roughness: m
-                    .get("extras")
-                    .map_or(crate::recipe::default_coat_roughness(), |e| {
-                        num(e, "coatRoughness", crate::recipe::default_coat_roughness())
-                    })
-                    .clamp(0.02, 1.0),
-                alpha_cutoff,
-                double_sided: m.get("doubleSided").and_then(Value::as_bool).unwrap_or(false),
-            });
+        for (i, image) in file.images.iter().enumerate() {
+            let view = image
+                .buffer_view
+                .ok_or(format!("image {i}: only images embedded in the .glb are supported (no external URIs)"))?;
+            let name = image.name.clone().unwrap_or_else(|| format!("image{i}"));
+            asset.images.push(EncodedImage { name, bytes: self.view(view)?.to_vec() });
         }
-
         // Meshes, through the nodes that place them.
-        let meshes = arr(doc, "meshes");
-        let mut morphs: Vec<String> = Vec::new();
-        let mut joint_morphs: Vec<Vec<V3>> = Vec::new();
-        let mut groom = None;
-        let mut primitives = Vec::new();
-        for (n, node) in nodes.iter().enumerate() {
-            let Some(mesh) = idx(node, "mesh").and_then(|m| meshes.get(m)) else { continue };
-            let names: Vec<String> = mesh
-                .get("extras")
-                .and_then(|e| e.get("targetNames"))
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
-                .unwrap_or_default();
+        for (n, node) in file.nodes.iter().enumerate() {
+            let Some(mesh) = node.mesh.and_then(|m| file.meshes.get(m)) else { continue };
             // The skin's joint list, mapped to ours.
-            let skin_joints: Vec<usize> = match idx(node, "skin").and_then(|s| skins.get(s)) {
-                Some(skin) => {
-                    arr(skin, "joints").iter().map(|j| joint_of_node[&(j.as_u64().unwrap_or(0) as usize)]).collect()
-                }
-                None => Vec::new(),
-            };
-            // A mesh without a skin follows the nearest joint above its node (or the first joint).
-            let rigid = {
-                let mut up = parent[n];
-                while let Some(p) = up {
-                    if joint_of_node.contains_key(&p) {
-                        break;
-                    }
-                    up = parent[p];
-                }
-                up.map_or(0, |p| joint_of_node[&p])
-            };
-            // With no joint at all (a static mesh: a scan), its vertices name joint 0 of none.
-            // Skinned meshes are in bind space already (glTF ignores the node transform for them).
-            let m = if skin_joints.is_empty() { worlds[n] } else { IDENTITY };
-            if let Some(extras) = mesh.get("extras").and_then(|e| e.get("jointTargets")) {
-                for name in &names {
-                    if let Some(offsets) = extras.get(name).and_then(Value::as_array) {
-                        let mut per_joint = vec![V3::ZERO; joints.len()];
-                        for (sj, o) in offsets.iter().enumerate() {
-                            let o: Vec<f32> = o
-                                .as_array()
-                                .map_or(vec![], |a| a.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect());
-                            if let (Some(&j), [x, y, z]) = (skin_joints.get(sj), o.as_slice()) {
-                                per_joint[j] = V3::new(*x, *y, *z);
-                            }
-                        }
-                        match morphs.iter().position(|m| m == name) {
-                            Some(k) => joint_morphs[k] = per_joint,
-                            None => {
-                                morphs.push(name.clone());
-                                joint_morphs.push(per_joint);
-                            }
-                        }
-                    }
+            let skin: Vec<usize> = node
+                .skin
+                .and_then(|s| file.skins.get(s))
+                .map_or(Vec::new(), |skin| skin.joints.iter().filter_map(|&j| tree.joint[j]).collect());
+            let extras = &mesh.extras;
+            for name in &extras.target_names {
+                let Some(offsets) = extras.joint_targets.get(name) else { continue };
+                let k = asset.ensure_morph(name);
+                asset.joint_morphs[k].fill(V3::ZERO);
+                for (&j, by) in skin.iter().zip(offsets) {
+                    asset.joint_morphs[k][j] = V3::from(narrow(*by));
                 }
             }
-            for name in &names {
-                if !morphs.contains(name) {
-                    morphs.push(name.clone());
-                    joint_morphs.push(vec![V3::ZERO; joints.len()]);
-                }
+            for name in &extras.target_names {
+                asset.ensure_morph(name);
             }
-            if let Some(spec) = mesh.get("extras").and_then(|e| e.get("groom")) {
-                if groom.is_some() {
+            if let Some(spec) = &extras.groom {
+                if asset.groom.is_some() {
                     return Err("two meshes carry a groom".into());
                 }
-                groom = Some(self.groom(spec, &skin_joints, materials.len()).map_err(|e| format!("mesh node {n}: groom: {e}"))?);
+                asset.groom = Some(self.groom(spec, &skin).map_err(|e| format!("mesh node {n}: groom: {e}"))?);
             }
-            for (pi, p) in arr(mesh, "primitives").iter().enumerate() {
-                let fail = |e: String| format!("mesh node {n}, primitive {pi}: {e}");
-                if idx(p, "mode").unwrap_or(4) != 4 {
-                    return Err(fail("only triangle lists are supported".into()));
-                }
-                let attrs = p.get("attributes").ok_or_else(|| fail("no attributes".into()))?;
-                let pos = idx(attrs, "POSITION").ok_or_else(|| fail("no POSITION".into()))?;
-                let positions: Vec<V3> =
-                    self.read_v3(pos).map_err(fail)?.into_iter().map(|v| transform_point(&m, v)).collect();
-                let count = positions.len();
-                let normals = match idx(attrs, "NORMAL") {
-                    Some(a) => Some(
-                        self.read_v3(a)
-                            .map_err(fail)?
-                            .into_iter()
-                            .map(|v| transform_vector(&m, v).normalize())
-                            .collect(),
-                    ),
-                    None => None,
-                };
-                let uvs = match idx(attrs, "TEXCOORD_0") {
-                    Some(a) => {
-                        let (v, k) = self.read(a).map_err(fail)?;
-                        if k != 2 {
-                            return Err(fail("TEXCOORD_0 must be VEC2".into()));
-                        }
-                        v.as_chunks::<2>().0.iter().map(|c| [c[0], c[1]]).collect()
-                    }
-                    None => vec![[0.0; 2]; count],
-                };
-                let (pj, pw) = match (idx(attrs, "JOINTS_0"), idx(attrs, "WEIGHTS_0"), skin_joints.is_empty()) {
-                    (Some(j), Some(w), false) => {
-                        let (jv, jn) = self.read_raw_integers(j).map_err(fail)?;
-                        let (wv, wn) = self.read(w).map_err(fail)?;
-                        if jn != 4 || wn != 4 {
-                            return Err(fail("JOINTS_0 / WEIGHTS_0 must be VEC4".into()));
-                        }
-                        let mut joints_out = Vec::with_capacity(count);
-                        let mut weights_out = Vec::with_capacity(count);
-                        for v in 0..count {
-                            let mut js = [0u16; 4];
-                            let mut ws = [0.0f32; 4];
-                            for k in 0..4 {
-                                let sj = jv[v * 4 + k] as usize;
-                                ws[k] = wv[v * 4 + k].max(0.0);
-                                js[k] = if ws[k] > 0.0 {
-                                    *skin_joints.get(sj).ok_or_else(|| fail(format!("joint {sj} outside the skin")))?
-                                        as u16
-                                } else {
-                                    0
-                                };
-                            }
-                            let total: f32 = ws.iter().sum();
-                            if total > 0.0 {
-                                ws.iter_mut().for_each(|w| *w /= total);
-                            } else {
-                                ws = [1.0, 0.0, 0.0, 0.0];
-                                js = [rigid as u16, 0, 0, 0];
-                            }
-                            joints_out.push(js);
-                            weights_out.push(ws);
-                        }
-                        (joints_out, weights_out)
-                    }
-                    _ => (vec![[rigid as u16, 0, 0, 0]; count], vec![[1.0, 0.0, 0.0, 0.0]; count]),
-                };
-                let indices: Vec<u32> = match idx(p, "indices") {
-                    Some(a) => self.read_raw_integers(a).map_err(fail)?.0.into_iter().collect(),
-                    None => (0..count as u32).collect(),
-                };
-                if !indices.len().is_multiple_of(3) || indices.iter().any(|&i| i as usize >= count) {
-                    return Err(fail("bad triangle indices".into()));
-                }
-                let mut prim_morphs = vec![Vec::new(); morphs.len()];
-                for (t, target) in arr(p, "targets").iter().enumerate() {
-                    let Some(a) = idx(target, "POSITION") else { continue };
-                    let name = names.get(t).cloned().unwrap_or_else(|| format!("target{t}"));
-                    let k = match morphs.iter().position(|m| *m == name) {
-                        Some(k) => k,
-                        None => {
-                            morphs.push(name);
-                            joint_morphs.push(vec![V3::ZERO; joints.len()]);
-                            prim_morphs.push(Vec::new());
-                            morphs.len() - 1
-                        }
-                    };
-                    let deltas = self.read_v3(a).map_err(fail)?;
-                    if deltas.len() != count {
-                        return Err(fail(format!("target {t} has {} deltas for {count} vertices", deltas.len())));
-                    }
-                    prim_morphs[k] = deltas
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(_, d)| *d != V3::ZERO)
-                        .map(|(i, d)| (i as u32, transform_vector(&m, d)))
-                        .collect();
-                }
-                let material = match idx(p, "material") {
-                    Some(mi) if mi < materials.len() => mi,
-                    Some(mi) => return Err(fail(format!("material {mi} missing"))),
-                    None => {
-                        if !materials.iter().any(|m| m.name == "default") {
-                            materials.push(MeshMaterial {
-                                name: "default".into(),
-                                base_color: [1.0; 4],
-                                base_color_texture: None,
-                                metallic_roughness_texture: None,
-                                normal_texture: None,
-                                occlusion_texture: None,
-                                metallic: 0.0,
-                                roughness: 1.0,
-                                subsurface: 0.0,
-                                coat: 0.0,
-                                coat_roughness: crate::recipe::default_coat_roughness(),
-                                alpha_cutoff: None,
-                                double_sided: false,
-                            });
-                        }
-                        materials.iter().position(|m| m.name == "default").unwrap()
-                    }
-                };
-                primitives.push(Primitive {
-                    material,
-                    positions,
-                    normals,
-                    uvs,
-                    joints: pj,
-                    weights: pw,
-                    indices,
-                    morphs: prim_morphs,
-                });
+            // A mesh without a skin follows the nearest joint above its node, or the first joint (with
+            // none at all, a scan, its vertices name joint 0 of none), and stands where its node does.
+            // Skinned meshes are in bind space already (glTF ignores the node transform for them).
+            let place = if skin.is_empty() { tree.world[n] } else { IDENTITY };
+            let rigid = tree.above[n].unwrap_or(0) as u16;
+            for (pi, p) in mesh.primitives.iter().enumerate() {
+                self.primitive(p, &extras.target_names, &skin, rigid, &place, &mut asset)
+                    .map_err(|e| format!("mesh node {n}, primitive {pi}: {e}"))?;
             }
         }
-        for p in &mut primitives {
-            p.morphs.resize(morphs.len(), Vec::new());
+        for p in &mut asset.primitives {
+            p.morphs.resize(asset.morphs.len(), Vec::new());
         }
-        if primitives.is_empty() {
+        if asset.primitives.is_empty() {
             return Err("no meshes".into());
         }
-        let groups = meshes
-            .iter()
-            .find_map(|m| m.get("extras").and_then(|e| e.get("targetGroups")).and_then(Value::as_object))
-            .map(|o| {
-                o.iter()
-                    .map(|(k, v)| {
-                        let names = v
-                            .as_array()
-                            .map_or(Vec::new(), |a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect());
-                        (k.clone(), names)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(MeshAsset { primitives, joints, materials, images, morphs, joint_morphs, groups, groom })
+        if let Some(mesh) = file.meshes.iter().find(|m| !m.extras.target_groups.is_empty()) {
+            asset.groups = mesh.extras.target_groups.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        }
+        Ok(asset)
     }
 
-    /// A mesh's groom (`extras.groom`, see [`MeshGroom`]); `skin_joints` maps its skin's joints to
-    /// ours.
-    fn groom(&self, spec: &Value, skin_joints: &[usize], materials: usize) -> Result<MeshGroom, String> {
-        let material = idx(spec, "material").filter(|&m| m < materials).ok_or("no `material` of the asset's")?;
-        let accessor = |key: &str| idx(spec, key).ok_or(format!("no `{key}` accessor"));
-        let read = |key: &str, n: usize| -> Result<Vec<f32>, String> {
-            let (v, k) = self.read(accessor(key)?)?;
-            if k != n {
-                return Err(format!("`{key}` has {k} components, not {n}"));
-            }
-            Ok(v)
-        };
-        let (counts, _) = self.read_raw_integers(accessor("counts")?)?;
-        let points = self.read_v3(accessor("points")?)?;
-        let (joints, jn) = self.read_raw_integers(accessor("joints")?)?;
-        let locks = counts.len();
-        let [normals, shape, spread, strands, root, tip, blend] =
-            [("normals", 3), ("shape", 4), ("spread", 2), ("strands", 1), ("root", 3), ("tip", 3), ("blend", 2)]
-                .map(|(key, n)| read(key, n));
-        let (normals, shape, spread, strands) = (normals?, shape?, spread?, strands?);
-        let (root, tip, blend) = (root?, tip?, blend?);
-        let per_lock = [normals.len() / 3, shape.len() / 4, spread.len() / 2, strands.len(), root.len() / 3];
-        if per_lock.iter().chain([tip.len() / 3, blend.len() / 2].iter()).any(|&n| n != locks) || jn != 2 {
-            return Err(format!("its per-lock accessors do not all have {locks} elements"));
+    /// Primitive `p`, of a mesh whose morph targets are `targets`: bound to `skin`'s joints or else to
+    /// `rigid`, standing at `place`.
+    fn primitive(
+        &self,
+        p: &StoredPrimitive,
+        targets: &[String],
+        skin: &[usize],
+        rigid: u16,
+        place: &Mat4,
+        asset: &mut MeshAsset,
+    ) -> Result<(), String> {
+        if p.mode.is_some_and(|mode| mode != 4) {
+            return Err("only triangle lists are supported".into());
         }
-        if counts.iter().map(|&c| c as usize).sum::<usize>() != points.len() {
+        let positions = self.floats(p.attributes.position, |v| transform_point(place, V3::from(v)))?;
+        let count = positions.len();
+        let per_vertex = |what: &str, has: usize| {
+            if has == count { Ok(()) } else { Err(format!("{has} {what} for {count} vertices")) }
+        };
+        let normals = match p.attributes.normal {
+            Some(a) => {
+                let read = self.floats(a, |v| transform_vector(place, V3::from(v)).normalize())?;
+                per_vertex("normals", read.len())?;
+                Some(read)
+            }
+            None => None,
+        };
+        let uvs = match p.attributes.uv {
+            Some(a) => self.floats(a, |v: [f32; 2]| v)?,
+            None => vec![[0.0; 2]; count],
+        };
+        per_vertex("TEXCOORD_0", uvs.len())?;
+        let mut joints = vec![[rigid, 0, 0, 0]; count];
+        let mut weights = vec![[1.0, 0.0, 0.0, 0.0]; count];
+        if let (Some(j), Some(w), false) = (p.attributes.joints, p.attributes.weights, skin.is_empty()) {
+            let bound = self.integers::<4>(j)?;
+            let held = self.floats(w, |v: [f32; 4]| v.map(|w| w.max(0.0)))?;
+            per_vertex("JOINTS_0", bound.len())?;
+            per_vertex("WEIGHTS_0", held.len())?;
+            for (((js, ws), bound), held) in joints.iter_mut().zip(&mut weights).zip(bound).zip(held) {
+                let total: f32 = held.iter().sum();
+                if total <= 0.0 {
+                    continue;
+                }
+                for k in 0..4 {
+                    ws[k] = held[k] / total;
+                    js[k] = if held[k] > 0.0 {
+                        let j = bound[k] as usize;
+                        *skin.get(j).ok_or_else(|| format!("joint {j} outside the skin"))? as u16
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
+        let indices: Vec<u32> = match p.indices {
+            Some(a) => self.integers::<1>(a)?.into_iter().map(|[i]| i).collect(),
+            None => (0..count as u32).collect(),
+        };
+        if !indices.len().is_multiple_of(3) || indices.iter().any(|&i| i as usize >= count) {
+            return Err("bad triangle indices".into());
+        }
+        let mut morphs = vec![Vec::new(); asset.morphs.len()];
+        for (t, target) in p.targets.iter().enumerate() {
+            let Some(a) = target.position else { continue };
+            let k = match targets.get(t) {
+                Some(name) => asset.ensure_morph(name),
+                None => asset.ensure_morph(&format!("target{t}")),
+            };
+            if morphs.len() <= k {
+                morphs.resize(k + 1, Vec::new());
+            }
+            let by = self.accessor(a, 3)?;
+            if by.count != count {
+                return Err(format!("target {t} has {} deltas for {count} vertices", by.count));
+            }
+            morphs[k] = self.moved(by, place)?;
+        }
+        let material = match p.material {
+            Some(m) if m < self.file.materials.len() => m,
+            Some(m) => return Err(format!("material {m} missing")),
+            None => asset.material("default").unwrap_or_else(|| {
+                asset.materials.push(MeshMaterial::plain("default"));
+                asset.materials.len() - 1
+            }),
+        };
+        asset.primitives.push(Primitive { material, positions, normals, uvs, joints, weights, indices, morphs });
+        Ok(())
+    }
+
+    /// A mesh's coat (`extras.groom`, see [`MeshGroom`]); `skin` maps its skin's joints to ours.
+    fn groom(&self, spec: &GroomSpec, skin: &[usize]) -> Result<MeshGroom, String> {
+        if spec.material >= self.file.materials.len() {
+            return Err("no `material` of the asset's".into());
+        }
+        let counts = self.integers::<1>(spec.counts)?;
+        let pairs = self.integers::<2>(spec.joints)?;
+        let points = self.points(spec.points)?;
+        let normals = self.floats(spec.normals, |v| V3::from(v).normalize())?;
+        let shape = self.floats(spec.shape, |v: [f32; 4]| v)?;
+        let spread = self.floats(spec.spread, |v: [f32; 2]| v)?;
+        let strands = self.floats(spec.strands, |[n]: [f32; 1]| n)?;
+        let root = self.floats(spec.root, |v: [f32; 3]| v)?;
+        let tip = self.floats(spec.tip, |v: [f32; 3]| v)?;
+        let blend = self.floats(spec.blend, |v: [f32; 2]| v)?;
+        let n = counts.len();
+        let per_lock =
+            [pairs.len(), normals.len(), shape.len(), spread.len(), strands.len(), root.len(), tip.len(), blend.len()];
+        if per_lock.iter().any(|&k| k != n) {
+            return Err(format!("its per-lock accessors do not all have {n} elements"));
+        }
+        let joint = |sj: u32| skin.get(sj as usize).copied().ok_or(format!("joint {sj} outside the skin"));
+        let mut locks = Vec::with_capacity(n);
+        let mut rest = &points[..];
+        for l in 0..n {
+            let count = counts[l][0] as usize;
+            if !(2..=MAX_LOCK_POINTS).contains(&count) {
+                return Err(format!("lock {l} has {count} points (2 to {MAX_LOCK_POINTS})"));
+            }
+            let (own, after) = rest.split_at_checked(count).ok_or("`counts` does not add up to the points")?;
+            rest = after;
+            let ([width, taper, clump, wave], [round, stagger]) = (shape[l], spread[l]);
+            locks.push(MeshLock {
+                points: own.to_vec(),
+                normal: normals[l],
+                width: width.max(0.0),
+                taper: taper.clamp(0.0, 1.0),
+                clump: clump.clamp(0.0, 1.0),
+                wave: wave.max(0.0),
+                round: round.clamp(0.0, 1.0),
+                stagger: stagger.clamp(0.0, 1.0),
+                strands: strands[l].clamp(1.0, 400.0) as u16,
+                root: root[l],
+                tip: tip[l],
+                joints: [joint(pairs[l][0])?, joint(pairs[l][1])?],
+                blend: blend[l].map(|b| b.clamp(0.0, 1.0)),
+            });
+        }
+        if !rest.is_empty() {
             return Err("`counts` does not add up to the points".into());
         }
-        let joint = |sj: u32| skin_joints.get(sj as usize).copied().ok_or(format!("joint {sj} outside the skin"));
-        let mut out = Vec::with_capacity(locks);
-        let mut at = 0;
-        for l in 0..locks {
-            let n = counts[l] as usize;
-            if !(2..=MAX_LOCK_POINTS).contains(&n) {
-                return Err(format!("lock {l} has {n} points (2 to {MAX_LOCK_POINTS})"));
-            }
-            let v3 = |a: &[f32]| [a[l * 3], a[l * 3 + 1], a[l * 3 + 2]];
-            out.push(MeshLock {
-                points: points[at..at + n].to_vec(),
-                normal: V3::from(v3(&normals)).normalize(),
-                width: shape[l * 4].max(0.0),
-                taper: shape[l * 4 + 1].clamp(0.0, 1.0),
-                clump: shape[l * 4 + 2].clamp(0.0, 1.0),
-                wave: shape[l * 4 + 3].max(0.0),
-                round: spread[l * 2].clamp(0.0, 1.0),
-                stagger: spread[l * 2 + 1].clamp(0.0, 1.0),
-                strands: strands[l].clamp(1.0, 400.0) as u16,
-                root: v3(&root),
-                tip: v3(&tip),
-                joints: [joint(joints[l * 2])?, joint(joints[l * 2 + 1])?],
-                blend: [blend[l * 2].clamp(0.0, 1.0), blend[l * 2 + 1].clamp(0.0, 1.0)],
-            });
-            at += n;
-        }
         Ok(MeshGroom {
-            material,
-            width: num(spec, "width", 0.0005),
-            detail: num(spec, "detail", crate::hair::HEAD_DETAIL).max(0.01),
-            segment: num(spec, "segment", 0.02).max(0.002),
-            locks: out,
+            material: spec.material,
+            width: spec.width.unwrap_or(0.0005) as f32,
+            detail: spec.detail.map_or(crate::hair::HEAD_DETAIL, |d| d as f32).max(0.01),
+            segment: (spec.segment.unwrap_or(0.02) as f32).max(0.002),
+            locks,
         })
     }
-
-    /// An integer accessor's values, not normalised (indices, joints).
-    fn read_raw_integers(&self, index: usize) -> Result<(Vec<u32>, usize), String> {
-        let a = arr(self.doc, "accessors").get(index).ok_or(format!("accessor {index} missing"))?;
-        let count = idx(a, "count").ok_or("accessor without count")?;
-        let n = match a.get("type").and_then(Value::as_str) {
-            Some("SCALAR") => 1,
-            Some("VEC2") => 2,
-            Some("VEC4") => 4,
-            other => return Err(format!("integer accessor type {other:?} unsupported")),
-        };
-        let ctype = idx(a, "componentType").ok_or("accessor without componentType")?;
-        if a.get("sparse").is_some() {
-            return Err("sparse integer accessors are unsupported".into());
-        }
-        let view = idx(a, "bufferView").ok_or("integer accessor without bufferView")?;
-        let (data, stride) = self.view(view)?;
-        let mut out = vec![0.0f32; count * n];
-        decode_components(data, idx(a, "byteOffset").unwrap_or(0), stride, ctype, false, count, n, &mut out)?;
-        Ok((out.into_iter().map(|v| v as u32).collect(), n))
-    }
 }
 
-fn component_size(ctype: usize) -> Result<usize, String> {
-    Ok(match ctype {
-        5120 | 5121 => 1,
-        5122 | 5123 => 2,
-        5125 | 5126 => 4,
-        other => return Err(format!("component type {other} unsupported")),
-    })
-}
+/// The most bytes a byte of deflate stands for: 258 for two bits.
+const MOST_INFLATED: usize = 1032;
+/// The most pixels a byte of a JPEG stands for: a block of 64 for each bit.
+const MOST_BLOCKS: usize = 512;
 
-fn decode_integers(data: &[u8], offset: usize, ctype: usize, count: usize, out: &mut [f32]) -> Result<(), String> {
-    decode_components(data, offset, 0, ctype, false, count, 1, out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn decode_components(
-    data: &[u8],
-    offset: usize,
-    stride: usize,
-    ctype: usize,
-    normalized: bool,
-    count: usize,
-    n: usize,
-    out: &mut [f32],
-) -> Result<(), String> {
-    let size = component_size(ctype)?;
-    let stride = if stride == 0 { size * n } else { stride };
-    if count > 0 && offset + (count - 1) * stride + size * n > data.len() {
-        return Err("accessor reaches past its bufferView".into());
-    }
-    for e in 0..count {
-        for c in 0..n {
-            let at = offset + e * stride + c * size;
-            let b = &data[at..at + size];
-            out[e * n + c] = match (ctype, normalized) {
-                (5126, _) => f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                (5121, false) => b[0] as f32,
-                (5121, true) => b[0] as f32 / 255.0,
-                (5120, false) => b[0] as i8 as f32,
-                (5120, true) => (b[0] as i8 as f32 / 127.0).max(-1.0),
-                (5123, false) => u16::from_le_bytes([b[0], b[1]]) as f32,
-                (5123, true) => u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0,
-                (5122, false) => i16::from_le_bytes([b[0], b[1]]) as f32,
-                (5122, true) => (i16::from_le_bytes([b[0], b[1]]) as f32 / 32767.0).max(-1.0),
-                (5125, _) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32,
-                _ => return Err(format!("component type {ctype} unsupported")),
-            };
-        }
-    }
-    Ok(())
-}
-
-/// Decode a PNG or JPEG into RGBA8.
+/// Decode a PNG or JPEG into RGBA8. One that says it is larger than its bytes can hold is refused
+/// before memory is taken for it.
 pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
         decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
         let mut reader = decoder.read_info().map_err(|e| format!("PNG: {e}"))?;
-        let mut buf = vec![0; reader.output_buffer_size().ok_or("PNG: image too large")?];
+        let size = reader.output_buffer_size().ok_or("PNG: image too large")?;
+        if reader.info().raw_bytes() / MOST_INFLATED > bytes.len() {
+            return Err("PNG: too few rows".into());
+        }
+        let mut buf = vec![0; size];
         let info = reader.next_frame(&mut buf).map_err(|e| format!("PNG: {e}"))?;
         let (w, h) = (info.width, info.height);
-        let px = (w * h) as usize;
+        let px = w as usize * h as usize;
         let rgba = match info.color_type {
             png::ColorType::Rgba => buf[..px * 4].to_vec(),
             png::ColorType::Rgb => {
@@ -865,8 +1125,12 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
         Ok(Image { width: w, height: h, rgba })
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         let mut decoder = jpeg_decoder::Decoder::new(bytes);
-        let pixels = decoder.decode().map_err(|e| format!("JPEG: {e}"))?;
+        decoder.read_info().map_err(|e| format!("JPEG: {e}"))?;
         let info = decoder.info().ok_or("JPEG: no header")?;
+        if info.width as usize * info.height as usize / MOST_BLOCKS > bytes.len() {
+            return Err("JPEG: too few blocks".into());
+        }
+        let pixels = decoder.decode().map_err(|e| format!("JPEG: {e}"))?;
         let rgba = match info.pixel_format {
             jpeg_decoder::PixelFormat::RGB24 => {
                 pixels.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect()
@@ -882,9 +1146,234 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, String> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
+
+    /// A `.glb` of `doc` and the binary chunk `bin`.
+    fn glb(doc: &Value, bin: &[u8]) -> Vec<u8> {
+        let mut text = doc.to_string().into_bytes();
+        text.resize(text.len().next_multiple_of(4), b' ');
+        let mut out = b"glTF".to_vec();
+        for word in [2, (28 + text.len() + bin.len()) as u32, text.len() as u32, 0x4E4F534A] {
+            out.extend(word.to_le_bytes());
+        }
+        out.extend(&text);
+        for word in [bin.len() as u32, 0x004E4942] {
+            out.extend(word.to_le_bytes());
+        }
+        out.extend(bin);
+        out
+    }
+
+    /// Everything the parser reads, in one mesh: two vertices short of a quad, skinned, morphed, coated,
+    /// its numbers in several component types, one accessor sparse and one with no bytes at all.
+    fn everything() -> (Value, Vec<u8>) {
+        let mut bin: Vec<u8> = Vec::new();
+        let (mut views, mut accessors) = (Vec::new(), Vec::new());
+        let mut add = |bytes: Vec<u8>, component: u32, kind: &str, count: usize, normalized: bool| {
+            views.push(json!({ "buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len() }));
+            bin.extend(&bytes);
+            bin.resize(bin.len().next_multiple_of(4), 0);
+            accessors.push(json!({ "bufferView": views.len() - 1, "componentType": component, "count": count,
+                                   "type": kind, "normalized": normalized }));
+            accessors.len() - 1
+        };
+        let f32s = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let u16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let position = add(f32s(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]), 5126, "VEC3", 4, false);
+        let normal = add([[0u8, 0, 127]; 4].concat(), 5120, "VEC3", 4, true);
+        let uv = add(u16s(&[0, 0, 65535, 0, 0, 65535, 65535, 65535]), 5123, "VEC2", 4, true);
+        let joints = add(vec![0, 1, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0], 5121, "VEC4", 4, false);
+        let weights = add([[200u8, 55, 0, 0]; 4].concat(), 5121, "VEC4", 4, true);
+        let indices =
+            add([0u32, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect(), 5125, "SCALAR", 6, false);
+        let which = add(u16s(&[1, 3]), 5123, "SCALAR", 2, false);
+        let by = add(f32s(&[0.0, 0.0, 0.5, 0.0, 0.0, -0.5]), 5126, "VEC3", 2, false);
+        let counts = add(vec![2], 5121, "SCALAR", 1, false);
+        let points = add(f32s(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.1]), 5126, "VEC3", 2, false);
+        let ones3 = add(f32s(&[0.0, 0.0, 1.0]), 5126, "VEC3", 1, false);
+        let ones4 = add(f32s(&[0.01, 0.5, 0.5, 0.01]), 5126, "VEC4", 1, false);
+        let ones2 = add(f32s(&[0.5, 0.5]), 5126, "VEC2", 1, false);
+        let strands = add(vec![9], 5121, "SCALAR", 1, false);
+        let pair = add(vec![0, 1], 5121, "VEC2", 1, false);
+        let image = add(vec![0xFF, 0xD8, 0xFF], 5121, "SCALAR", 3, false);
+        // A morph moving two of the four, and one its file gives no bytes: it moves nothing.
+        accessors.push(json!({ "componentType": 5126, "count": 4, "type": "VEC3",
+            "sparse": { "count": 2, "indices": { "bufferView": which, "componentType": 5123 }, "values": { "bufferView": by } } }));
+        let sparse = accessors.len() - 1;
+        accessors.push(json!({ "componentType": 5126, "count": 4, "type": "VEC3" }));
+        let still = accessors.len() - 1;
+        let doc = json!({
+            "nodes": [{ "name": "hips", "children": [1], "translation": [0, 1, 0], "rotation": [0, 0, 0, 1], "scale": [1, 1, 1] },
+                      { "name": "chest", "matrix": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0.5, 0, 1] },
+                      { "mesh": 0, "skin": 0 }],
+            "skins": [{ "joints": [0, 1] }],
+            "images": [{ "name": "skin", "bufferView": image }],
+            "textures": [{ "source": 0 }],
+            "materials": [{ "name": "skin", "alphaMode": "MASK", "alphaCutoff": 0.3, "doubleSided": true,
+                            "pbrMetallicRoughness": { "baseColorFactor": [1, 0.5, 0.25, 1], "baseColorTexture": { "index": 0 },
+                                                      "metallicFactor": 0.1, "roughnessFactor": 0.7 },
+                            "normalTexture": { "index": 0 }, "extras": { "subsurface": 0.5, "coat": 0.2, "coatRoughness": 0.4 } }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv,
+                                                          "JOINTS_0": joints, "WEIGHTS_0": weights },
+                                          "indices": indices, "material": 0, "targets": [{ "POSITION": sparse }, { "POSITION": still }] }],
+                         "extras": { "targetNames": ["tall", "still"], "jointTargets": { "tall": [[0, 0.1, 0], [0, 0.2, 0]] },
+                                     "targetGroups": { "body": ["tall"] },
+                                     "groom": { "material": 0, "width": 0.001, "counts": counts, "points": points,
+                                                "normals": ones3, "shape": ones4, "spread": ones2, "strands": strands,
+                                                "root": ones3, "tip": ones3, "joints": pair, "blend": ones2 } } }],
+            "bufferViews": views, "accessors": accessors
+        });
+        (doc, bin)
+    }
+
+    #[test]
+    fn everything_a_file_may_hold_is_read() {
+        let (doc, bin) = everything();
+        let read = parse_glb(&glb(&doc, &bin)).unwrap();
+        let p = &read.primitives[0];
+        assert_eq!(p.positions[3], V3::new(1.0, 1.0, 0.0));
+        assert_eq!(p.normals.as_ref().unwrap()[2], V3::Z);
+        assert_eq!(p.uvs, [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]]);
+        assert_eq!(p.joints[1], [1, 0, 0, 0]);
+        assert!((p.weights[0][0] - 200.0 / 255.0).abs() < 1e-6 && p.weights[0][2] == 0.0, "{:?}", p.weights[0]);
+        assert_eq!(p.indices, [0, 1, 2, 2, 1, 3]);
+        assert_eq!(read.morphs, ["tall", "still"]);
+        assert_eq!(p.morphs, [vec![(1, V3::Z * 0.5), (3, V3::Z * -0.5)], vec![]]);
+        assert_eq!(read.joint_positions(&[1.0, 1.0]), [V3::Y * 1.1, V3::Y * 1.7]);
+        let groom = read.groom.unwrap();
+        assert_eq!((groom.locks[0].strands, groom.locks[0].joints), (9, [0, 1]));
+        assert_eq!(read.groups, [("body".to_string(), vec!["tall".to_string()])]);
+        let skin = &read.materials[0];
+        assert_eq!((skin.base_color_texture, skin.alpha_cutoff, skin.coat_roughness), (Some(0), Some(0.3), 0.4));
+        assert_eq!(read.images[0].bytes, [0xFF, 0xD8, 0xFF]);
+    }
+
+    /// `extras` may be any JSON (the specification's words): what is not ours is passed over.
+    #[test]
+    fn extras_of_any_kind_are_passed_over() {
+        let (doc, bin) = everything();
+        for other in [
+            json!(null),
+            json!(true),
+            json!(-7),
+            json!(1.5),
+            json!("made by hand"),
+            json!([1, { "coat": 2 }]),
+            json!({ "id": 7 }),
+        ] {
+            let mut doc = doc.clone();
+            doc["materials"][0]["extras"] = other.clone();
+            doc["meshes"][0]["extras"] = other.clone();
+            let read = parse_glb(&glb(&doc, &bin)).unwrap_or_else(|e| panic!("{other}: {e}"));
+            assert_eq!((read.materials[0].coat, read.groom.is_none()), (0.0, true), "{other}");
+            assert_eq!(read.morphs, ["target0", "target1"]);
+        }
+    }
+
+    /// An index is a whole number to its last bit, past what a float holds.
+    #[test]
+    fn indices_past_two_to_the_24th_are_read_exactly() {
+        let bytes: Vec<u8> = [16_777_217u32, u32::MAX].iter().flat_map(|i| i.to_le_bytes()).collect();
+        let all = Elements { data: &bytes, stride: 4, count: 2, kind: 5125, normalized: false };
+        assert_eq!(all.integers::<1>(), [[16_777_217], [u32::MAX]]);
+    }
+
+    /// Accessors that disagree about how many vertices there are, say they hold more than any file
+    /// could, or point past their bytes are refused, whatever they are of.
+    #[test]
+    fn accessors_that_lie_are_refused() {
+        let (doc, bin) = everything();
+        let accessors = doc["accessors"].as_array().unwrap().len();
+        for a in 0..accessors {
+            // (The sparse accessor's own two and the image's: read as views, not by these.)
+            if [6, 7, 15].contains(&a) {
+                continue;
+            }
+            for count in [json!(3), json!(5), json!(1u64 << 40), json!(u64::MAX)] {
+                if doc["accessors"][a]["count"] == count {
+                    continue;
+                }
+                let mut doc = doc.clone();
+                doc["accessors"][a]["count"] = count.clone();
+                assert!(parse_glb(&glb(&doc, &bin)).is_err() || (a == 5 && count == json!(3)), "accessor {a}: {count}");
+            }
+        }
+        for v in 0..doc["bufferViews"].as_array().unwrap().len() {
+            for (key, value) in [
+                ("byteOffset", u64::MAX),
+                ("byteLength", u64::MAX),
+                ("byteStride", u64::MAX),
+                ("byteOffset", bin.len() as u64),
+            ] {
+                let mut doc = doc.clone();
+                doc["bufferViews"][v][key] = json!(value);
+                let refused = parse_glb(&glb(&doc, &bin)).is_err();
+                // One element, or none but its first, needs no stride; an image's view has none.
+                assert!(refused || key == "byteStride", "view {v}: {key} {value}");
+            }
+        }
+    }
+
+    /// A picture that says it is larger than its bytes can hold is refused before memory is taken for it.
+    #[test]
+    fn a_picture_larger_than_its_bytes_is_refused() {
+        let claims = |mut bytes: Vec<u8>, at: usize, side: &[u8]| {
+            assert!(decode_image(&bytes).is_ok());
+            bytes[at..at + side.len()].copy_from_slice(side);
+            bytes[at + side.len()..at + 2 * side.len()].copy_from_slice(side);
+            decode_image(&bytes).map(|i| (i.width, i.height))
+        };
+        let mut photo = Vec::new();
+        jpeg_encoder::Encoder::new(&mut photo, 90).encode(&[90; 48], 4, 4, jpeg_encoder::ColorType::Rgb).unwrap();
+        let frame = photo.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap() + 5;
+        assert_eq!(claims(photo, frame, &8192u16.to_be_bytes()), Err("JPEG: too few blocks".into()));
+
+        let mut drawn = Vec::new();
+        let mut encoder = png::Encoder::new(&mut drawn, 1, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&[1, 2, 3, 4]).unwrap();
+        for side in [9_000, 90_000, 1 << 30] {
+            // (Its checksum with it, or it is refused for that.)
+            let mut crc = u32::MAX;
+            let head = [&b"IHDR"[..], &u32::to_be_bytes(side), &u32::to_be_bytes(side), &drawn[24..29]].concat();
+            for b in &head {
+                crc = (0..8).fold(crc ^ *b as u32, |c, _| (c >> 1) ^ if c & 1 == 1 { 0xEDB8_8320 } else { 0 });
+            }
+            let mut bytes = drawn.clone();
+            bytes[12..29].copy_from_slice(&head);
+            bytes[29..33].copy_from_slice(&(!crc).to_be_bytes());
+            let said = decode_image(&bytes).map(|i| i.width).unwrap_err();
+            assert!(["PNG: too few rows", "PNG: limits are exceeded"].contains(&&*said), "{side}: {said}");
+        }
+    }
+
+    /// A file damaged anywhere is refused or read, and never a panic or gigabytes of memory.
+    #[test]
+    fn a_damaged_file_never_panics() {
+        let (doc, bin) = everything();
+        let whole = glb(&doc, &bin);
+        for end in 0..whole.len() {
+            assert!(parse_glb(&whole[..end]).is_err(), "cut at {end}");
+        }
+        let mut rng = integra_math::random::Rng::seeded(7);
+        let mut read = 0;
+        for _ in 0..30_000 {
+            let mut bytes = whole.clone();
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(bytes.len() as u32) as usize;
+                bytes[at] = match rng.below(4) {
+                    // A digit for a digit keeps the JSON whole and changes what it says.
+                    0 | 1 if bytes[at].is_ascii_digit() => b'0' + rng.below(10) as u8,
+                    2 => bytes[at] ^ (1 << rng.below(8)),
+                    _ => rng.below(256) as u8,
+                };
+            }
+            read += usize::from(parse_glb(&bytes).is_ok());
+        }
+        assert!(read > 1000, "most damage must reach past the JSON for this to test anything: {read}");
+    }
 
     /// A `.glb` of one triangle, placed by `nodes`, whose joints are those of a skin of `joints`.
     fn triangle(nodes: Value, joints: &[usize]) -> Vec<u8> {
@@ -899,18 +1388,7 @@ mod tests {
             "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
                           { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }]
         });
-        let mut text = doc.to_string().into_bytes();
-        text.resize(text.len().next_multiple_of(4), b' ');
-        let mut out = b"glTF".to_vec();
-        for word in [2, (28 + text.len() + bin.len()) as u32, text.len() as u32, 0x4E4F534A] {
-            out.extend(word.to_le_bytes());
-        }
-        out.extend(&text);
-        for word in [bin.len() as u32, 0x004E4942] {
-            out.extend(word.to_le_bytes());
-        }
-        out.extend(&bin);
-        out
+        glb(&doc, &bin)
     }
 
     /// Nodes that hold each other in a ring stand nowhere: the file is refused, whether or not the ring
@@ -926,6 +1404,14 @@ mod tests {
             let refused = parse_glb(&triangle(nodes.clone(), &joints)).expect_err("a ring of nodes");
             assert!(refused.contains("is its own ancestor"), "{nodes}: {refused}");
         }
+    }
+
+    /// A vertex names its joint in 16 bits, so a skeleton of more is refused, not wrapped round.
+    #[test]
+    fn more_joints_than_a_vertex_can_name_are_refused() {
+        let nodes: Vec<Value> = (0..65_536).map(|_| json!({})).chain([json!({ "mesh": 0 })]).collect();
+        let refused = parse_glb(&triangle(json!(nodes), &(0..65_536).collect::<Vec<_>>())).unwrap_err();
+        assert_eq!(refused, "65536 joints (at most 65535)");
     }
 
     /// Every node above one moves it, however many there are: the last of a chain of 1,000, listed

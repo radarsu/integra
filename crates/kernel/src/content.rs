@@ -22,13 +22,14 @@
 //! [`Game::content`]: crate::Game::content
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
-use xxhash_rust::xxh3::Xxh3;
+use xxhash_rust::xxh3::{Xxh3, xxh3_128};
 
 /// The name of a content node: a 128-bit hash of its children and bytes. All zeros is no node.
 #[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Pod, Zeroable, Serialize, Deserialize)]
@@ -68,18 +69,29 @@ impl fmt::Debug for ContentHash {
 /// it has, its children's hashes, then its bytes. Deterministic on every target. Not
 /// cryptographic: content is what the rules made, not what anyone chose.
 pub fn hash_of(children: &[ContentHash], bytes: &[u8]) -> ContentHash {
-    let mut h = Xxh3::new();
-    h.update(&(children.len() as u64).to_le_bytes());
-    h.update(&(bytes.len() as u64).to_le_bytes());
-    for c in children {
-        h.update(&c.0[0].to_le_bytes());
-        h.update(&c.0[1].to_le_bytes());
-    }
-    h.update(bytes);
-    let digest = h.digest128();
+    let counts = [children.len() as u64, bytes.len() as u64];
+    let parts: [&[u8]; 3] = [bytemuck::bytes_of(&counts), bytemuck::cast_slice(children), bytes];
+    let len: usize = parts.iter().map(|part| part.len()).sum();
+    let mut whole = [0; WHOLE];
+    let digest = if len <= WHOLE {
+        // Most nodes are small, and the hasher costs more to set up than their bytes to gather.
+        let mut at = 0;
+        for part in parts {
+            whole[at..at + part.len()].copy_from_slice(part);
+            at += part.len();
+        }
+        xxh3_128(&whole[..len])
+    } else {
+        let mut h = Xxh3::new();
+        parts.iter().for_each(|part| h.update(part));
+        h.digest128()
+    };
     let out = ContentHash([digest as u64, (digest >> 64) as u64]);
     if out.is_none() { ContentHash([1, 0]) } else { out }
 }
+
+/// The most bytes hashed all at once.
+const WHOLE: usize = 512;
 
 /// How many [`collect`]s a node no caller names survives.
 pub const RETAIN_EPOCHS: u64 = 240;
@@ -98,9 +110,23 @@ struct Entry {
     seen: u64,
 }
 
+/// Finds a node by its name, which is a hash already: the first half of it is as good as any made of it.
+#[derive(Default)]
+struct ByName(u64);
+
+impl Hasher for ByName {
+    fn write(&mut self, name: &[u8]) {
+        self.0 = u64::from_le_bytes(name[..8].try_into().expect("a content hash"));
+    }
+    fn write_usize(&mut self, _len: usize) {}
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Default)]
 struct Store {
-    nodes: BTreeMap<ContentHash, Entry>,
+    nodes: HashMap<ContentHash, Entry, BuildHasherDefault<ByName>>,
     epoch: u64,
     bytes: usize,
     /// The last collection, while nothing has been made, received or touched since.
@@ -129,10 +155,12 @@ fn store() -> MutexGuard<'static, Store> {
 }
 
 /// Keep a node made here; its name. Its children must already be kept.
-pub fn put(children: &[ContentHash], bytes: impl Into<Arc<[u8]>>) -> ContentHash {
-    let bytes = bytes.into();
-    let hash = hash_of(children, &bytes);
-    insert(hash, Node { bytes, children: children.into() });
+pub fn put(children: &[ContentHash], bytes: impl AsRef<[u8]> + Into<Arc<[u8]>>) -> ContentHash {
+    let hash = hash_of(children, bytes.as_ref());
+    // Made again, most of the time: it is only named.
+    if !touch(hash) {
+        insert(hash, Node { bytes: bytes.into(), children: children.into() });
+    }
     hash
 }
 
@@ -347,8 +375,27 @@ pub fn usage() -> (usize, usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
     use crate::Random;
+
+    /// The one definition of a node's name, whichever way its bytes are hashed.
+    #[test]
+    fn a_name_is_the_hash_of_the_counts_the_children_and_the_bytes() {
+        let mut rng = Random::seeded(8);
+        for (children, bytes) in [(0, 0), (0, 1), (3, 40), (0, 496), (0, 497), (31, 0), (32, 0), (1, 480), (1, 481), (40, 9000)] {
+            let children: Vec<ContentHash> = (0..children).map(|_| ContentHash([rng.next_u64(), rng.next_u64()])).collect();
+            let bytes: Vec<u8> = (0..bytes).map(|_| rng.next_u64() as u8).collect();
+            let mut whole = Vec::new();
+            whole.extend((children.len() as u64).to_le_bytes());
+            whole.extend((bytes.len() as u64).to_le_bytes());
+            whole.extend(children.iter().flat_map(|c| c.0).flat_map(u64::to_le_bytes));
+            whole.extend(&bytes);
+            let digest = xxh3_128(&whole);
+            assert_eq!(hash_of(&children, &bytes), ContentHash([digest as u64, (digest >> 64) as u64]));
+        }
+    }
 
     /// When `store` last saw each node it keeps, as naming every root at every collection would
     /// have left it (what the last collection named is seen now, if later ones only counted).

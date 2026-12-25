@@ -9,7 +9,7 @@ use integra_math::ease::smoothstep;
 use integra_math::polyline::{resample, simplify};
 use integra_terrain::num::{clamp, lerp, max, min, order_key, within};
 
-use crate::planner::{Claim, Planner};
+use crate::planner::{Claim, Frontier, Planner};
 use crate::recipe::{Anchor, Foundation, Place};
 use crate::{Road, Site, Way};
 
@@ -263,20 +263,29 @@ pub fn resources(p: &mut Planner) {
         } else {
             &[(resource.distance, true)]
         };
-        let mut found: Vec<u32> = Vec::new();
-        for &(band, sided) in passes {
-            let mut more = candidates(p, resource, band, sided);
-            if resource.overlook > 0.0 {
-                more = overlooks(p, resource, more);
-            }
-            let fresh: Vec<u32> = more.into_iter().filter(|n| !found.contains(n)).collect();
-            found.extend(fresh);
+        let seek = |p: &Planner, &(band, sided): &([f32; 2], bool)| {
+            let found = candidates(p, resource, band, sided);
+            if resource.overlook > 0.0 { overlooks(p, resource, found) } else { found }
+        };
+        // A later pass is sought once the ones before had no room. Lookouts are ranked by the land
+        // as it is before any of them is levelled into it: several of them all at once.
+        let mut ranked = if resource.overlook > 0.0 && resource.count > 1 {
+            passes.iter().map(|pass| seek(p, pass)).collect()
+        } else {
+            Vec::new()
         }
-        for n in found {
-            if placed.len() >= resource.count as usize {
-                break;
-            }
-            if !apart(p, resource, &placed, n)
+        .into_iter();
+        let mut passes = passes.iter();
+        let mut tried = vec![false; p.nodes.len()];
+        let mut found = Vec::new().into_iter();
+        while placed.len() < resource.count as usize {
+            let Some(n) = found.next() else {
+                let Some(pass) = passes.next() else { break };
+                found = ranked.next().unwrap_or_else(|| seek(p, pass)).into_iter();
+                continue;
+            };
+            if std::mem::replace(&mut tried[n as usize], true)
+                || !apart(p, resource, &placed, n)
                 || p.claim_of(n) != Claim::Free as u8
                 || (resource.grade && !open_yard(p, p.pos(n), resource.radius))
                 || (resource.open > 0.0 && !open_disc(p, p.pos(n), whole))
@@ -454,13 +463,13 @@ fn candidates(p: &Planner, resource: &crate::recipe::Resource, band: [f32; 2], s
 fn overlooks(p: &Planner, resource: &crate::recipe::Resource, mut found: Vec<u32>) -> Vec<u32> {
     found.sort_unstable_by_key(|&n| (order_key(-p.height(n)), n));
     found.truncate(SALIENT);
-    let views = crate::compose::salience_points(p);
+    let salience = crate::compose::Salience::of(p);
     let mut ranked: Vec<(u32, u32)> = found
         .into_iter()
         .map(|n| {
             let [x, z] = p.pos(n);
             let h = p.height(n);
-            let seen = crate::compose::seen_from(p, &views, [x, h + 1.7, z]);
+            let seen = salience.seen_from(p, [x, h + 1.7, z]);
             (order_key(-(h - p.core[1] + resource.overlook * seen)), n)
         })
         .collect();
@@ -707,13 +716,13 @@ pub fn landmark_sites(p: &mut Planner) {
         candidates.sort_unstable();
         if landmark.seen > 0.0 {
             // The highest ground first, then re-ranked by how much of the town sees a top there.
-            let views = crate::compose::salience_points(p);
+            let salience = crate::compose::Salience::of(p);
             let top = archetype.floors[1] as f32 * archetype.floor_height;
             candidates.truncate(SALIENT);
             for (key, n) in candidates.iter_mut() {
                 let [x, z] = p.pos(*n);
                 let h = p.height(*n);
-                let seen = crate::compose::seen_from(p, &views, [x, h + top, z]);
+                let seen = salience.seen_from(p, [x, h + top, z]);
                 *key = order_key(-(h + landmark.seen * seen));
             }
             candidates.sort_unstable();
@@ -874,17 +883,11 @@ fn dead_end(p: &Planner, road: u32, end: u32) -> bool {
 
 /// Metres from `from` to every road node along the roads, up to `limit` (`f32::MAX` beyond).
 fn along_roads(p: &Planner, from: u32, limit: f32) -> Vec<f32> {
-    use std::cmp::Reverse;
-    use std::collections::BinaryHeap;
     let mut cost = vec![f32::MAX; p.nodes.len()];
-    let mut heap = BinaryHeap::new();
+    let mut front = Frontier::default();
     cost[from as usize] = 0.0;
-    heap.push(Reverse((order_key(0.0), from)));
-    while let Some(Reverse((key, node))) = heap.pop() {
-        let c = cost[node as usize];
-        if order_key(c) != key || c > limit {
-            continue;
-        }
+    front.put(0.0, from);
+    while let Some((node, c)) = front.next(&cost).filter(|&(_, c)| c <= limit) {
         for (next, length) in p.neighbours(node) {
             if p.on_road[next as usize] == 0 {
                 continue;
@@ -892,7 +895,7 @@ fn along_roads(p: &Planner, from: u32, limit: f32) -> Vec<f32> {
             let d = p.nodes.cell * length;
             if c + d < cost[next as usize] {
                 cost[next as usize] = c + d;
-                heap.push(Reverse((order_key(c + d), next)));
+                front.put(c + d, next);
             }
         }
     }

@@ -139,7 +139,7 @@ impl Form {
     pub fn weighed(hull: &Hull, mass: f32, middle: Vec3, inertia: Vec3) -> Form {
         let block = Block::of(hull).placed(Turn::NONE, -middle);
         let mass = if mass > 1e-3 { mass } else { 1e-3 };
-        let radius = block.corners().iter().fold(0.0f32, |r, c| {
+        let radius = block.corners().fold(0.0f32, |r, c| {
             let l = c.length();
             if l > r { l } else { r }
         });
@@ -172,7 +172,7 @@ impl Form {
             }
         };
         let block = &self.block;
-        block.corners().iter().for_each(|c| add(*c));
+        block.corners().for_each(&mut add);
         for side in block.sides() {
             let around = side.around();
             let sum = around.iter().fold(Vec3::ZERO, |sum, k| sum + block.corner(*k));
@@ -292,6 +292,12 @@ pub fn wake(bodies: &mut [Body], region: &Aabb) {
     }
 }
 
+/// `x` as a number that is less the less `x` is (`f32::total_cmp`).
+fn ordered(x: f32) -> u64 {
+    let bits = x.to_bits();
+    u64::from(bits ^ if bits >> 31 == 0 { 1 << 31 } else { u32::MAX })
+}
+
 fn grown(b: &Aabb, by: f32) -> Aabb {
     Aabb { min: b.min - Vec3::ONE * by, max: b.max + Vec3::ONE * by }
 }
@@ -300,10 +306,11 @@ fn grown(b: &Aabb, by: f32) -> Aabb {
 #[derive(Default)]
 pub struct Rigids {
     blocks: Vec<Block>,
-    /// How far each could come this tick.
+    /// How far each could come this tick, and its box grown by that.
     reach: Vec<f32>,
-    /// Bodies by where their boxes begin along x.
-    order: Vec<(f32, u32)>,
+    boxes: Vec<Aabb>,
+    /// Bodies by where their boxes begin along x: that, in the order of numbers, over the body.
+    order: Vec<u64>,
     pairs: Vec<[u32; 2]>,
     movers: Vec<Mover>,
     contacts: Vec<Contact>,
@@ -340,6 +347,7 @@ impl Rigids {
     fn place(&mut self, bodies: &mut [Body], settings: &Settings) {
         self.blocks.clear();
         self.reach.clear();
+        self.boxes.clear();
         for body in bodies.iter_mut() {
             let s = &mut body.state;
             if !s.sound() {
@@ -349,14 +357,17 @@ impl Rigids {
             s.turn = s.turn.normalized();
             s.vel = shortened(s.vel, settings.terminal_speed);
             s.spin = shortened(s.spin, FASTEST_SPIN);
-            self.blocks.push(body.form.block.placed(s.turn, s.pos));
-            self.reach.push(if s.asleep() {
+            let block = body.form.block.placed(s.turn, s.pos);
+            let reach = if s.asleep() {
                 0.0
             } else {
                 let falls = settings.gravity.length() * settings.dt;
                 let fast = if integra_kernel::fault!("physics.reach_is_not_ahead") { 0.0 } else { s.vel.length() };
                 (fast + falls + s.spin.length() * body.form.radius) * settings.dt
-            });
+            };
+            self.boxes.push(grown(&block.bounds, reach + TOUCHING));
+            self.blocks.push(block);
+            self.reach.push(reach);
         }
     }
 
@@ -364,17 +375,18 @@ impl Rigids {
     fn pair(&mut self, bodies: &[Body]) {
         self.order.clear();
         self.pairs.clear();
-        let bounds = |k: usize| grown(&self.blocks[k].bounds, self.reach[k] + TOUCHING);
-        self.order.extend((0..bodies.len()).map(|k| (bounds(k).min.x, k as u32)));
-        self.order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        for (n, &(_, i)) in self.order.iter().enumerate() {
-            let mine = bounds(i as usize);
-            for &(begins, j) in &self.order[n + 1..] {
-                if begins > mine.max.x {
+        self.order.extend((0..).zip(&self.boxes).map(|(k, b): (u64, _)| ordered(b.min.x) << 32 | k));
+        self.order.sort_unstable();
+        for (n, &i) in self.order.iter().enumerate() {
+            let i = i as u32;
+            let (mine, asleep) = (&self.boxes[i as usize], bodies[i as usize].state.asleep());
+            for &j in &self.order[n + 1..] {
+                let j = j as u32;
+                let other = &self.boxes[j as usize];
+                if other.min.x > mine.max.x {
                     break;
                 }
-                let asleep = bodies[i as usize].state.asleep() && bodies[j as usize].state.asleep();
-                if !asleep && mine.overlaps(&bounds(j as usize)) {
+                if mine.overlaps(other) && !(asleep && bodies[j as usize].state.asleep()) {
                     self.pairs.push(if i < j { [i, j] } else { [j, i] });
                 }
             }
@@ -447,8 +459,7 @@ impl Rigids {
 
     fn meet_around(&mut self, bodies: &[Body], around: &dyn Around) {
         for (k, body) in bodies.iter().enumerate().filter(|(_, b)| !b.state.asleep()) {
-            let (block, reach) = (&self.blocks[k], self.reach[k] + TOUCHING);
-            let region = grown(&block.bounds, reach);
+            let (block, reach, region) = (&self.blocks[k], self.reach[k] + TOUCHING, self.boxes[k]);
             self.hulls.clear();
             around.solids(&region, &mut self.hulls);
             for hull in self.hulls.iter().filter(|h| h.bounds.overlaps(&region)) {

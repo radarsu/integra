@@ -6,11 +6,11 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use integra_kernel::content::{self, ContentHash};
 use integra_kernel::{
-    Component, ComponentInfo, EntityId, Owners, Ownership, Record, Redaction, Schedule, Schema, SectionMark, Sections,
-    SnapshotFilter, TickInput, View, ViewCache, World,
+    Component, EntityId, Owners, Ownership, Record, Redaction, Schedule, Schema, SectionMark, Sections, Shown, TickInput,
+    View, ViewCache, World,
 };
 use integra_math::random::Rng;
-use integra_protocol::{Cut, Head, ServerMsg, StateCompression, StateDecoder, StateEncoder, Weights, decode};
+use integra_protocol::{Cut, Head, ServerMsg, StateDecoder, StateEncoder, Weights, decode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -187,22 +187,9 @@ struct Seen {
     owners: Owners,
 }
 
-impl SnapshotFilter for Seen {
-    fn entity(&self, id: EntityId) -> bool {
-        self.hidden.binary_search(&id).is_err()
-    }
-    fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        (self.redaction.keeps(info, id) && self.owners.keeps(info, id)).then_some(bytes)
-    }
-    fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-        self.redaction.unchanged_column(info) && self.owners.unchanged_column(info)
-    }
-    fn hidden(&self) -> Option<&[EntityId]> {
-        Some(&self.hidden)
-    }
-    fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-        self.redaction.component_key(info, key);
-        self.owners.component_key(info, key);
+impl Seen {
+    fn shown(&self) -> Shown<'_> {
+        Shown { hidden: &self.hidden, redaction: &self.redaction, owners: Some(&self.owners), ..Shown::default() }
     }
 }
 
@@ -250,12 +237,12 @@ impl Workload for Views {
     fn run(&mut self) -> f64 {
         tick(&mut self.world);
         for (side, cache) in self.sides[self.round].iter().zip(&mut self.shared) {
-            self.world.view_sections(side, cache);
+            self.world.view_sections(&side.shown(), cache);
         }
         let mut bytes = 0;
         for (v, (seen, cache)) in self.own[self.round].iter().zip(&mut self.caches).enumerate() {
             let shared = (!self.shared.is_empty()).then(|| &self.shared[v % self.shared.len()]);
-            let cut = self.world.shared_snapshot(seen, shared, cache);
+            let cut = self.world.shared_snapshot(&seen.shown(), shared, cache);
             let cut = cut.as_bytes();
             bytes += cut.len() as u64 + u64::from(cut[cut.len() / 2]) + u64::from(cut[cut.len() / 3]);
         }
@@ -268,7 +255,7 @@ impl Workload for Views {
         let world = digest(self.world.snapshot().as_bytes());
         self.own[round].iter().zip(&mut self.caches).enumerate().fold(world, |sum, (v, (seen, cache))| {
             let shared = (!self.shared.is_empty()).then(|| &self.shared[v % self.shared.len()]);
-            mixed(sum, digest(self.world.shared_snapshot(seen, shared, cache).as_bytes()))
+            mixed(sum, digest(self.world.shared_snapshot(&seen.shown(), shared, cache).as_bytes()))
         })
     }
 }
@@ -368,10 +355,10 @@ impl DeltaWrite {
 
 impl Workload for DeltaWrite {
     fn run(&mut self) -> f64 {
-        let mut encoder = StateEncoder::new(StateCompression::Lz4);
+        let mut encoder = StateEncoder::default();
         let (last, before) = self.cuts.split_last().unwrap();
         let written = before.iter().filter(|c| !encoder.encode_cut(c, Head::default(), &[], None).is_empty()).count();
-        // What LZ4 makes of a payload depends on how wide `usize` is: the last is weighed before it.
+        // The first goes whole, and what LZ4 makes of that depends on how wide `usize` is: the last is weighed.
         let mut weights = Weights::default();
         encoder.encode_cut(last, Head::default(), &[], Some(&mut weights));
         (weights.payload * 100 + written) as f64
@@ -384,7 +371,7 @@ struct DeltaRead {
 
 impl DeltaRead {
     fn new() -> DeltaRead {
-        let mut encoder = StateEncoder::new(StateCompression::Lz4);
+        let mut encoder = StateEncoder::default();
         DeltaRead { messages: cuts().iter().map(|c| encoder.encode_cut(c, Head::default(), &[], None)).collect() }
     }
 }

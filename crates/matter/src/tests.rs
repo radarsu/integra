@@ -6,6 +6,7 @@ use integra_kernel::{Schema, World};
 use integra_terrain::{Land, Recipe};
 
 use super::*;
+use crate::query::Under;
 
 fn valley() -> Value {
     json!({
@@ -659,4 +660,80 @@ fn a_fill_tops_a_part_filled_voxel_up_with_its_own_matter() {
         }
     }
     assert!(topped > 10, "part-filled voxels topped up: {topped}");
+}
+
+/// Healing goes round the edited bricks: each gets its step before any gets a second.
+#[test]
+fn healing_comes_to_every_brick_before_it_comes_to_one_again() {
+    let (base, mut world) = setup(json!({}));
+    let dig = |x: f32, z: f32| Op::Carve {
+        shape: Shape::Sphere { center: Vec3::new(x, ground(x, z), z), radius: 1.5 },
+        strength: 20.0,
+    };
+    let ops: Vec<Op> = [-20.0, -9.0, 2.0, 13.0, 24.0].into_iter().flat_map(|x| [dig(x, -7.0), dig(-x, 9.0)]).collect();
+    Matter::apply(&mut world, &base, &ops, 1);
+    let mut due: Vec<[i32; 3]> = Matter::of(&world, base.clone()).edited().map(|(c, _)| c).collect();
+    let budget = 3;
+    let mut healed: Vec<[i32; 3]> =
+        (0..due.len().div_ceil(budget)).flat_map(|_| heal(&mut world, &base, 100, 10, 1, budget, |_| false)).collect();
+    healed.truncate(due.len());
+    due.sort_unstable();
+    healed.sort_unstable();
+    assert_eq!(healed, due);
+}
+
+/// A column read from far under the map, or to far over it, answers at once and as from its ends.
+#[test]
+fn a_column_is_read_from_as_far_off_as_one_likes() {
+    let (base, world) = setup(json!({ "stamps": [
+        { "name": "wall", "material": "stone", "shape": { "box": { "min": [1, 0, 1], "max": [3, 9, 3] } } }
+    ] }));
+    let matter = Matter::of(&world, base.clone());
+    let low = base.extent.min[1] as f32 * base.voxel_size();
+    for (x, z) in [(2.0, 2.0), (-7.0, 5.0)] {
+        let column = matter.column_at(x, z);
+        let top = |y: f32| match column.under(y) {
+            Under::Floor(top) | Under::Inside(top) => top,
+        };
+        let runs = |y0: f32, y1: f32| {
+            let mut out = Vec::new();
+            column.runs(y0, y1, &mut out);
+            out
+        };
+        let near = runs(low - 1.0, 30.0);
+        for far in [1e4, 1e9, f32::MAX] {
+            assert_eq!(top(-far), top(low - 1.0));
+            assert_eq!(top(far), top(30.0));
+            let deep = runs(-far, far);
+            assert_eq!(deep.len(), near.len());
+            assert_eq!(deep[0].1, near[0].1);
+            assert!(deep[0].0 <= low && runs(-far, -far / 2.0).len() == 1 && runs(far / 2.0, far).is_empty());
+        }
+    }
+}
+
+/// Stamps reach every corner of the map, bricks that lie partly off it among them.
+#[test]
+fn a_stamp_at_any_corner_of_the_map_is_in_its_matter() {
+    let post = |x: f32, z: f32| {
+        json!({ "name": "post", "material": "stone", "shape": { "box": { "min": [x - 1.0, 0, z - 1.0], "max": [x + 1.0, 19, z + 1.0] } } })
+    };
+    let corners = [(-31.0, -31.0), (-31.0, 31.0), (31.0, -31.0), (31.0, 31.0)];
+    // Bricks of 4.8 m: those at the map's edges, 32 m out, lie across them.
+    let (base, world) = setup(json!({ "voxel": 0.3, "stamps": corners.map(|(x, z)| post(x, z)) }));
+    let matter = Matter::of(&world, base);
+    for (x, z) in corners {
+        assert!(matter.column_at(x, z).solid_at(18.5), "at ({x}, {z})");
+    }
+}
+
+/// Sides whose product is more than 32 bits hold are no short lump's, on a target of 32 bits either.
+#[test]
+fn a_lump_s_sides_are_multiplied_out_in_full() {
+    let side = u16::MAX as u64;
+    let short = (side * side * side) as u32 as usize;
+    let mut bytes = vec![0u8; 12];
+    bytes.extend([u16::MAX.to_le_bytes(); 3].as_flattened());
+    bytes.resize(bytes.len() + short, 0);
+    assert_eq!(crate::Lump::decode(&bytes), None);
 }

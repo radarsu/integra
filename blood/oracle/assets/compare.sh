@@ -8,11 +8,11 @@
 # The block compressors are not each other's port, so of a BC7 or ASTC file only its texels and what it takes on the GPU
 # are compared; of gzip and brotli, what comes out of them.
 #
-# Needs the Rust built: ORACLE (default /tmp/oracle-target-assets/debug/integra-assets).
+# Needs the Rust built (`cargo build -p integra-assets`): ORACLE (default this checkout's target/debug/integra-assets).
 set -euo pipefail
 # The program plays the toy by its data, under the directory it runs in.
 here=$(cd "$(dirname "$0")/../.." && pwd)
-rust=${ORACLE:-/tmp/oracle-target-assets/debug/integra-assets}
+rust=${ORACLE:-$(cd "$(dirname "$0")/../../.." && pwd)/target/debug/integra-assets}
 blood=$(realpath "$1")
 shift
 cd "$here"

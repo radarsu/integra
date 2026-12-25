@@ -192,7 +192,44 @@ impl Bitmap {
 
 #[cfg(test)]
 mod tests {
+    use integra_math::random::Rng;
+
     use super::*;
+
+    /// Letters, marks, right-to-left, Indic and Thai clusters, jamo, syllables, joiners, flags, pictures
+    /// and control characters in any order and size are laid out.
+    #[test]
+    fn text_of_any_script_is_laid_out() {
+        let font = Font::load(include_bytes!("../fixtures/SasameSerif-Medium.ttf").to_vec()).unwrap();
+        let ranges = [
+            (0x20, 0x7f),
+            (0x300, 0x370),
+            (0x400, 0x500),
+            (0x590, 0x700),
+            (0x900, 0xe00),
+            (0x1100, 0x1200),
+            (0x2000, 0x2070),
+            (0x3040, 0x3100),
+            (0x4e00, 0x5000),
+            (0xac00, 0xb000),
+            (0xfe00, 0xfe10),
+            (0x1f1e6, 0x1f200),
+            (0x1f300, 0x1f700),
+            (0, 0x20),
+        ];
+        let r = &mut Rng::seeded(8);
+        for _ in 0..500 {
+            let text: String = (0..r.below(24))
+                .map(|_| {
+                    let (from, to) = ranges[r.below(14) as usize];
+                    char::from_u32(from + r.below(to - from)).unwrap()
+                })
+                .collect();
+            let wrap = (r.below(2) == 0).then(|| r.range(-5.0, 200.0));
+            let shaped = font.shape(&text, r.range(1.0, 60.0), r.range(0.0, 3.0), wrap);
+            assert!(shaped.width.is_finite() && shaped.height.is_finite(), "{text:?}");
+        }
+    }
 
     #[test]
     fn a_dilated_glyph_is_the_glyph_grown_all_round_never_more_than_covered() {

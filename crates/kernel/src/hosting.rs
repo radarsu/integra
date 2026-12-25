@@ -377,6 +377,7 @@ pub struct Message {
     /// The partition it goes to, by name.
     pub to: String,
     /// What it says: opaque to everything but the game, at most [`Message::MAX_LEN`] bytes.
+    #[serde(with = "crate::bytes")]
     pub body: Vec<u8>,
 }
 

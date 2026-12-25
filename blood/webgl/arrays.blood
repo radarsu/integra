@@ -4,6 +4,11 @@
 ///
 /// GL has no first instance, and WebGL no base vertex: a draw with one reads its buffers from further on,
 /// which is another vertex array.
+///
+/// What is culled anew every frame (the camera moves) is read from other places every frame. Its draws then take
+/// a vertex array of the same buffers that nothing has used of late and point it at theirs (`take_idle`), which is
+/// one call for each attribute read from elsewhere, where a new vertex array is described whole and the old one
+/// deleted.
 namespace ig.webgl
 
 @derive(Copy, Eq)
@@ -32,7 +37,7 @@ priv struct ArrayKey {
 }
 
 impl Hash for ArrayKey {
-    @inline
+    @inline(always)
     fn hash(key: Self) -> u64 {
         let hash = mixed(key.layout.to_u64() << 32 | key.index.to_u64(), 0)
         for i in 0..key.count.to_u64() {
@@ -42,73 +47,152 @@ impl Hash for ArrayKey {
     }
 }
 
-@inline
+@inline(always)
 priv fn mixed(word: u64, hash: u64) -> u64 { (hash.rotate_left(5) ^ word).wrapping_mul(0x9E37_79B9_7F4A_7C15) }
 
+/// The key of every vertex array of the same layout and buffers: this one with each start 0.
+@inline(always)
+priv fn shelf_of(key: ArrayKey) -> ArrayKey {
+    let shelf = key
+    shelf.starts = [0; 8]
+    shelf
+}
+
 @derive(Copy)
-priv struct VertexArray { raw: u32, used: u64 }
+priv struct VertexArray {
+    raw: u32
+    /// The submission that used it last.
+    used: u64
+}
+
+/// The vertex arrays of the same layout and buffers, which differ only in where they start.
+priv struct Shelf {
+    keys: Vec<ArrayKey>
+    /// Which of `keys` to look at next for an idle one: they come free in the order they were made.
+    hand: u64
+}
 
 /// The vertex arrays made so far, and the one used last.
 priv struct Arrays {
     made: Map<ArrayKey, VertexArray>
-    clock: u64
+    /// By `shelf_of`.
+    shelves: Map<ArrayKey, Shelf>
+    /// The submission being drawn.
+    now: u64
+    /// How many to hold before the idle ones go (`end_submission`).
+    sweep_at: u64
     last_key: ArrayKey
     /// 0 for none.
     last: u32
 }
 
-/// Vertex arrays kept; past it the one unused for longest goes.
-priv const MOST_ARRAYS: u64 = 1024
+/// The fewest vertex arrays held before the idle ones are deleted.
+priv const SWEEP_AT: u64 = 1024
+
+/// The most vertex arrays of a shelf asked in turn whether they are idle.
+priv const ASKED: u64 = 4
 
 priv fn no_arrays() -> Arrays {
     let nothing = ArrayKey { layout: 0, count: 0, index: 0, buffers: [0; 8], starts: [0; 8] }
-    Arrays { made: Map.new(), clock: 0, last_key: nothing, last: 0 }
+    Arrays { made: Map.new(), shelves: Map.new(), now: 0, sweep_at: SWEEP_AT, last_key: nothing, last: 0 }
 }
 
-/// The vertex array for `key`, 0 if it is not made yet.
-@inline
+/// Whether a vertex array is free for another draw: the submission before may have drawn a frame whose next,
+/// being drawn, uses it again later on.
+@inline(always)
+priv fn is_idle(array: VertexArray, now: u64) -> bool { array.used + 1 < now }
+
+/// The vertex array for `key`, 0 if there is none.
+@inline(always)
 priv fn array_of(mut arrays: Arrays, key: ArrayKey) -> u32 {
     if arrays.last != 0 && arrays.last_key == key { return arrays.last }
     let .Some(at) = arrays.made.index_of_opt(key) else { return 0 }
-    arrays.clock += 1
     let raw = arrays.made.values_view()[at].raw
-    let clock = arrays.clock
-    arrays.made.with_value_mut(at) { mut array => array.used = clock }
+    let now = arrays.now
+    arrays.made.with_value_mut(at) { mut array => array.used = now }
     arrays.last_key = key
     arrays.last = raw
     raw
 }
 
-/// Keeps a vertex array just made; returns one to delete, 0 for none.
-priv fn keep_array(mut arrays: Arrays, key: ArrayKey, raw: u32) -> u32 {
-    let evicted: u32 = 0
-    if arrays.made.len() >= MOST_ARRAYS {
-        let values = arrays.made.values_view()
-        let oldest: u64 = 0
-        for i in 1..values.len() { if values[i].used < values[oldest].used { oldest = i } }
-        let old_key = arrays.made.keys_view()[oldest]
-        if arrays.made.remove(old_key) is .Some(array) { evicted = array.raw }
+/// An idle vertex array of `key`'s buffers, kept for `key` from now on, and the key it still reads as; 0 if there
+/// is none.
+priv fn take_idle(mut arrays: Arrays, key: ArrayKey) -> (u32, ArrayKey) {
+    let .Some(shelf) = arrays.shelves.index_of_opt(shelf_of(key)) else { return (0, key) }
+    let count = arrays.shelves.values_view()[shelf].keys.len()
+    let hand = arrays.shelves.values_view()[shelf].hand
+    let taken = (0u32, key)
+    let asked = if count < ASKED { count } else { ASKED }
+    for _ in 0..asked {
+        let at = hand % count
+        hand = at + 1
+        let old = arrays.shelves.values_view()[shelf].keys[at]
+        let array = arrays.made.lookup(old) ?? { continue }
+        if is_idle(array, arrays.now) {
+            let _ = arrays.made.remove(old)
+            arrays.made.insert(key, VertexArray { raw: array.raw, used: arrays.now })
+            arrays.shelves.with_value_mut(shelf) { mut held => held.keys[at] = key }
+            arrays.last_key = key
+            arrays.last = array.raw
+            taken = (array.raw, old)
+            break
+        }
     }
-    arrays.clock += 1
-    arrays.made.insert(key, VertexArray { raw, used: arrays.clock })
+    arrays.shelves.with_value_mut(shelf) { mut held => held.hand = hand }
+    taken
+}
+
+/// Keeps a vertex array just made.
+priv fn keep_array(mut arrays: Arrays, key: ArrayKey, raw: u32) {
+    arrays.made.insert(key, VertexArray { raw, used: arrays.now })
+    let shelf = arrays.shelves.ensure(shelf_of(key), Shelf { keys: [], hand: 0 })
+    arrays.shelves.with_value_mut(shelf) { mut held => held.keys.push(key) }
     arrays.last_key = key
     arrays.last = raw
-    evicted
+}
+
+/// After a submission: once more vertex arrays are held than draws of late can have used, the idle ones go.
+priv fn end_submission(mut arrays: Arrays, mut state: GlState) needs { Gl } {
+    if arrays.made.len() >= arrays.sweep_at {
+        let now = arrays.now
+        delete_arrays(mut arrays, mut state) { _, array => is_idle(array, now) }
+        let twice = 2 * arrays.made.len()
+        arrays.sweep_at = if twice > SWEEP_AT { twice } else { SWEEP_AT }
+    }
+    arrays.now += 1
+    arrays.last = 0
 }
 
 /// Deletes the vertex arrays that read a buffer that is being deleted.
 priv fn forget_arrays_of(mut arrays: Arrays, mut state: GlState, buffer: u32) needs { Gl } {
-    let gone: Vec<ArrayKey> = []
-    for key in arrays.made.keys_view() {
+    delete_arrays(mut arrays, mut state) { key, _ =>
         let uses = key.index == buffer
         for i in 0..key.count.to_u64() { uses = uses || key.buffers[i] == buffer }
-        if uses { gone.push(key) }
+        uses
+    }
+}
+
+priv fn delete_arrays(mut arrays: Arrays, mut state: GlState, goes: |ArrayKey, VertexArray| -> bool) needs { Gl } {
+    let gone: Vec<ArrayKey> = []
+    for i in 0..arrays.made.len() {
+        let key = arrays.made.keys_view()[i]
+        if goes(key, arrays.made.values_view()[i]) { gone.push(key) }
     }
     for key in gone {
         if arrays.made.remove(key) is .Some(array) {
             forget_vertex_array(mut state, array.raw)
             Gl.delete(.VertexArray, array.raw)
         }
+        let shelf = arrays.shelves.index_of_opt(shelf_of(key)) ?? { continue }
+        arrays.shelves.with_value_mut(shelf) { mut held =>
+            for at in 0..held.keys.len() {
+                if held.keys[at] == key {
+                    let _ = held.keys.swap_remove(at) ?? { return }
+                    return
+                }
+            }
+        }
+        if arrays.shelves.values_view()[shelf].keys.is_empty() { let _ = arrays.shelves.remove(shelf_of(key)) }
     }
     if gone.len() > 0 { arrays.last = 0 }
 }
@@ -119,10 +203,7 @@ priv fn make_array(mut state: GlState, layout: VertexLayout, key: ArrayKey) -> u
     set_vertex_array(mut state, raw)
     for attribute in layout.attributes {
         let slot = attribute.buffer.to_u64()
-        if state.array_buffer != key.buffers[slot] {
-            state.array_buffer = key.buffers[slot]
-            Gl.bind_buffer(ARRAY_BUFFER, key.buffers[slot])
-        }
+        bind_array_buffer(mut state, key.buffers[slot])
         let format = attribute.format
         let by_instance = layout.by_instance >> attribute.buffer & 1 == 1
         Gl.attribute(
@@ -132,4 +213,27 @@ priv fn make_array(mut state: GlState, layout: VertexLayout, key: ArrayKey) -> u
     }
     if key.index != 0 { Gl.bind_buffer(ELEMENT_ARRAY_BUFFER, key.index) }
     raw
+}
+
+/// Points a vertex array, which reads as `old` says, at the same buffers from where `key` does, and leaves it bound.
+priv fn move_array(mut state: GlState, layout: VertexLayout, raw: u32, old: ArrayKey, key: ArrayKey) needs { Gl } {
+    set_vertex_array(mut state, raw)
+    for attribute in layout.attributes {
+        let slot = attribute.buffer.to_u64()
+        if old.starts[slot] == key.starts[slot] { continue }
+        bind_array_buffer(mut state, key.buffers[slot])
+        let format = attribute.format
+        Gl.move_attribute(
+            attribute.location, format.count, format.kind, format.integer, layout.strides[slot],
+            key.starts[slot] + attribute.offset,
+        )
+    }
+}
+
+@inline(always)
+priv fn bind_array_buffer(mut state: GlState, buffer: u32) needs { Gl } {
+    if state.array_buffer != buffer {
+        state.array_buffer = buffer
+        Gl.bind_buffer(ARRAY_BUFFER, buffer)
+    }
 }

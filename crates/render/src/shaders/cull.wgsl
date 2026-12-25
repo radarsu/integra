@@ -122,7 +122,7 @@ fn in_view(slot: u32, s: vec4<f32>) -> bool {
         }
     }
     // A local light's view: only what it reaches, and large enough seen from it (the radius
-    // without the sway margin): lights.rs's `too_small`, as the CPU's views (visibility.rs
+    // without the sway margin): lights.rs's `HERO_LEAST`, as the CPU's views (visibility.rs
     // `MeshView::sees`) test it too; visibility.rs's tests hold the two to the same answer.
     let light = views.lights[slot];
     if (light.w > 0.0) {

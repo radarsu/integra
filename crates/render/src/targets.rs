@@ -3,6 +3,10 @@
 
 use super::*;
 
+/// What the tests read back besides what is shown (`regression/occlusion.rs`).
+const READ_BY_TESTS: wgpu::TextureUsages =
+    if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() };
+
 /// Everything sized to the output. A feature switched off has none of its targets here.
 pub(crate) struct Targets {
     pub(crate) msaa: Option<wgpu::TextureView>,
@@ -12,7 +16,7 @@ pub(crate) struct Targets {
     /// something reads them (ambient occlusion, contact shadows, occlusion culling, depth of
     /// field).
     pub(crate) prepass: Option<(Tex, wgpu::TextureView)>,
-    /// Ambient occlusion (and contact shadows): SAO's raw result and its blur, with their groups.
+    /// Ambient occlusion (and contact shadows): each pixel's own slice of it and the blur over them, with their groups.
     pub(crate) ao: Option<AoTargets>,
     pub(crate) bloom_down: Vec<Tex>,
     pub(crate) bloom_up: Vec<Tex>,
@@ -216,7 +220,7 @@ pub(crate) fn create_targets(
     });
     let ao_texs = key
         .ao
-        .then(|| (Tex::new(device, "ao raw", half, post_format, 1), Tex::new(device, "ao", half, post_format, 1)));
+        .then(|| ["ao raw", "ao"].map(|label| Tex::with_usage(device, label, half, post_format, READ_BY_TESTS)));
     // What the scene's bindings name for a feature that is off: nothing samples it.
     let stand_in = Tex::new(device, "stand-in", (1, 1), wgpu::TextureFormat::Rgba8Unorm, 1);
 
@@ -269,7 +273,7 @@ pub(crate) fn create_targets(
             grid,
         )
     });
-    let ao_view = ao_texs.as_ref().map_or(&stand_in.view, |(_, ao)| &ao.view).clone();
+    let ao_view = ao_texs.as_ref().map_or(&stand_in.view, |[_, ao]| &ao.view).clone();
     let view_b = scene_group(device, &inputs, &ao_view, air.as_ref(), inputs.view_buffer, "view and lighting");
     let bloom_down_groups = (0..bloom_down.len())
         .map(|i| {
@@ -310,9 +314,9 @@ pub(crate) fn create_targets(
         }
     });
     let ao = match (ao_texs, &prepass) {
-        (Some((raw, ao)), Some((pre_color, _))) => Some(AoTargets {
+        (Some([raw, ao]), Some((pre_color, _))) => Some(AoTargets {
             ssao_group: post_group(&pre_color.view, &pre_color.view),
-            blur_group: post_group(&raw.view, &raw.view),
+            blur_group: post_group(&raw.view, &pre_color.view),
             raw,
             ao,
         }),

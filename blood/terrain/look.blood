@@ -17,7 +17,7 @@ pub struct Appearance {
 @inline pub fn ground_params(m: ig.math.Vec4) -> ig.math.Vec3 { ig.math.vec3(m.x - m.w, m.y, m.z) }
 
 /// A grid at a place in a cell, its four samples weighted by how near they are.
-@inline
+@inline(always)
 priv fn mixed_at<T: std.Copy + ig.math.Point + std.Storable>(g: Grid<T>, at: Spot) -> T {
     let k = g.index(at.i, at.j)
     let near = ig.math.Point.weigh(
@@ -31,24 +31,42 @@ priv fn mixed_at<T: std.Copy + ig.math.Point + std.Storable>(g: Grid<T>, at: Spo
 /// on the map (weight 1 each), a sum divided by its weights with `over`.
 priv fn softened<T: std.Copy + ig.math.Point + std.Storable>(g: Grid<T>, over: (T, f32) -> T) -> Grid<T> {
     let nx = g.nx
-    let d = g.data
-    let soft: Vec<T> = Vec.with_capacity(d.len())
+    let soft: Vec<T> = Vec.with_capacity(g.data.len())
+    let nothing = ig.math.Point.weigh(g.data[0].clone(), 0.0, g.data[0].clone(), 0.0)
     for j in 0..g.nz {
+        let inner = j > 0 && j + 1 < g.nz
         for i in 0..nx {
             let k = j * nx + i
-            let sum = ig.math.Point.weigh(d[k].clone(), 0.0, d[k].clone(), 0.0)
-            let count: f32 = 0.0
-            for b in (if j > 0 { j - 1 } else { 0 })..std.num.min(j + 2, g.nz) {
-                for a in (if i > 0 { i - 1 } else { 0 })..std.num.min(i + 2, nx) {
-                    let w = if a == i && b == j { 2.0 } else { 1.0 }
-                    sum = ig.math.Point.weigh(sum, 1.0, d[b * nx + a].clone(), w)
-                    count += w
+            let sum = nothing.clone()
+            let count: f32 = 10.0
+            if inner && i > 0 && i + 1 < nx {
+                // The same sum, all nine on the grid.
+                sum = with_three(sum, g.data, k - nx, 1.0)
+                sum = with_three(sum, g.data, k, 2.0)
+                sum = with_three(sum, g.data, k + nx, 1.0)
+            } else {
+                count = 0.0
+                for b in (if j > 0 { j - 1 } else { 0 })..std.num.min(j + 2, g.nz) {
+                    for a in (if i > 0 { i - 1 } else { 0 })..std.num.min(i + 2, nx) {
+                        let w = if a == i && b == j { 2.0 } else { 1.0 }
+                        sum = ig.math.Point.weigh(sum, 1.0, g.data[b * nx + a].clone(), w)
+                        count += w
+                    }
                 }
             }
             soft.push(over(sum, count))
         }
     }
     Grid { nx, nz: g.nz, data: soft }
+}
+
+/// `sum` and the samples about the `k`-th, that one by `weight`.
+@inline(always)
+priv fn with_three<T: std.Copy + ig.math.Point + std.Storable>(sum: T, d: [T], k: u64, weight: f32) -> T {
+    let three = d[k - 1..k + 2]
+    let west = ig.math.Point.weigh(sum, 1.0, three[0].clone(), 1.0)
+    let here = ig.math.Point.weigh(west, 1.0, three[1].clone(), weight)
+    ig.math.Point.weigh(here, 1.0, three[2].clone(), 1.0)
 }
 
 /// A zone's two colours (one of them twice, where it has one), mixed in patches.
@@ -123,7 +141,7 @@ pub fn Land.appearance(land: Land, props: Props) -> Appearance {
     }
     let look = Appearance { colors, materials, occlusion }
     if props.layers.any({ l => l.canopy > 0.0 }) { look.shade_under(land.ground.frame, props) }
-    if !land.recipe.pigments.is_empty() { look.paint(land, Shade.of(land, props)) }
+    if !land.recipe.pigments.is_empty() { look.paint(land, props) }
     look
 }
 
@@ -156,8 +174,18 @@ priv fn Appearance.shade_under(mut look: Appearance, frame: Frame, props: Props)
 
 /// The recipe's pigments, in order, painted over the ground's colours (see [[Pigment]]): each sample's hue drawn towards
 /// the pigment's where its zone, site, material and patches agree.
-priv fn Appearance.paint(mut look: Appearance, land: Land, shade: Shade) {
+priv fn Appearance.paint(mut look: Appearance, land: Land, props: Props) {
     let frame = land.ground.frame
+    let nx = frame.nx
+    // The trees are gone through only for a pigment that asks after them.
+    let asked = land.recipe.pigments.any({ p => p.ecology.asks_trees() })
+    let shade: Option<Shade> = if asked { .Some(Shade.of(land, props)) } else { .None }
+    // A row's samples where a pigment goes on, how much of it but for its patches, and where those are looked up.
+    let on_row: Vec<u64> = Vec.with_capacity(nx)
+    let much: Vec<f32> = Vec.with_capacity(nx)
+    let us: Vec<f32> = Vec.with_capacity(nx)
+    let vs: Vec<f32> = Vec.with_capacity(nx)
+    let patches: Vec<f32> = Vec.filled(nx, 0.0)
     for index in 0..land.recipe.pigments.len() {
         let pigment = land.recipe.pigments[index]
         let tone = color_or_missing(pigment.color)
@@ -168,29 +196,61 @@ priv fn Appearance.paint(mut look: Appearance, land: Land, shade: Shade) {
         // Along the streaks' length the noise is stretched out.
         let angle: f32 = if pigment.patches is .Some(p) { p.angle } else { 0.0 }
         let (sin, cos) = ig.math.sin_cos(angle * ONE_DEGREE)
-        for k in 0..look.colors.len() {
-            let zone = zones[land.zones.data[k].to_u64()]
-            if zone <= 0.0 { continue }
-            let m = look.materials.data[k]
-            let on = if pigment.materials is .Some(w) { clamp01(m.x * w.x + m.y * w.y + m.z * w.z) } else { 1.0 }
-            if on <= 0.0 { continue }
-            let (i, j) = look.colors.coords(k)
-            let suit = pigment.ecology.suit(shade.offer_at_sample(land, i, j))
-            if suit <= 0.0 { continue }
-            let patch: f32 = 1.0
-            if pigment.patches is .Some(p) {
-                let at = frame.position(i, j)
-                let u = at.x * cos + at.y * sin
-                let v = -at.x * sin + at.y * cos
-                patch = ig.math.smoothstep(p.cover.low, p.cover.high, noise.sample(u / (p.scale * p.stretch), v / p.scale))
+        for j in 0..frame.nz {
+            on_row.clear()
+            much.clear()
+            us.clear()
+            vs.clear()
+            for i in 0..nx {
+                let k = j * nx + i
+                let zone = zones[land.zones.data[k].to_u64()]
+                if zone <= 0.0 { continue }
+                let m = look.materials.data[k]
+                let on = if pigment.materials is .Some(w) { clamp01(m.x * w.x + m.y * w.y + m.z * w.z) } else { 1.0 }
+                if on <= 0.0 { continue }
+                let suit = pigment.ecology.suit(land.unlit_offer(shade, i, j))
+                if suit <= 0.0 { continue }
+                on_row.push(k)
+                much.push(pigment.amount * zone * on * suit)
+                if pigment.patches is .Some(p) {
+                    let at = frame.position(i, j)
+                    us.push((at.x * cos + at.y * sin) / (p.scale * p.stretch))
+                    vs.push((-at.x * sin + at.y * cos) / p.scale)
+                }
             }
-            let t = pigment.amount * zone * on * suit * patch * land.ramp_weight(pigment.ramp, k)
-            if t <= 0.0 { continue }
-            let c = look.colors.data[k]
-            let keep = luma(c) / luma(tone)
-            look.colors.data[k] = c.lerp(tone.scale(keep + (1.0 - keep) * pigment.value), t)
+            // The noise of the whole row at once.
+            if pigment.patches.is_some() { noise.sample_many(us, vs, mut patches.slice_mut(0, on_row.len())) }
+            for n in 0..on_row.len() {
+                let k = on_row[n]
+                let patch: f32 = 1.0
+                if pigment.patches is .Some(p) { patch = ig.math.smoothstep(p.cover.low, p.cover.high, patches[n]) }
+                let t = much[n] * patch * land.ramp_weight(pigment.ramp, k)
+                if t <= 0.0 { continue }
+                let c = look.colors.data[k]
+                let keep = luma(c) / luma(tone)
+                look.colors.data[k] = c.lerp(tone.scale(keep + (1.0 - keep) * pigment.value), t)
+            }
         }
     }
+}
+
+/// Whether it asks for anything a [[Shade]] knows.
+priv fn Ecology.asks_trees(e: Ecology) -> bool { e.trees.is_some() || e.canopy.is_some() }
+
+/// What the land offers at a sample of its own grid, for what is painted before a sun is known: neither sun (0.5: open and
+/// flat) nor normal, and no trees without a `shade`.
+priv fn Land.unlit_offer(land: Land, shade: Option<Shade>, i: u64, j: u64) -> Offer {
+    let k = land.moisture.index(i, j)
+    let offer = Offer {
+        moisture: land.moisture.data[k], slope: land.slope.data[k], sun: 0.5, shore: land.hydrology.shore.data[k],
+        trees: TREE_REACH, canopy: 0.0, height: land.ground.heights.data[k], normal: ig.math.Vec3.UP,
+    }
+    if shade is .Some(s) {
+        let p = land.ground.frame.position(i, j)
+        offer.trees = s.trees_at(p.x, p.y)
+        offer.canopy = s.canopy_at(p.x, p.y)
+    }
+    offer
 }
 
 /// In radians.
@@ -200,7 +260,7 @@ priv const ONE_DEGREE: f32 = 0.017453292519943295
 priv const WAYS: [(i64, i64); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
 
 /// `k + step` kept to a line of `n` samples.
-@inline
+@inline(always)
 priv fn step_within(k: u64, step: i64, n: u64) -> u64 { std.num.clamp(k.to_i64() + step, 0i64, n.to_i64() - 1).to_u64() }
 
 /// How far each sample stands above (positive: ridges, spurs, knolls) or below (gullies, hollows) the land around it,
@@ -365,7 +425,7 @@ pub fn GroundLook.chunk_mesh(look: GroundLook, land: Land, index: u64, hole: (f3
 }
 
 /// The ground as drawn at a sample.
-@inline
+@inline(always)
 pub fn GroundLook.vertex(look: GroundLook, land: Land, i: u64, j: u64) -> Vertex {
     let a = look.appearance
     let p = look.frame.position(i, j)

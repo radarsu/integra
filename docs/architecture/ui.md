@@ -91,7 +91,15 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   (so UI colours are never lit, graded or tone mapped), on the same device and target, antialiased
   in the shader (rounded rectangles, rings and clock sweeps are distance fields); glyphs (ab_glyph)
   and icons (resvg) share one atlas with the program's images, uploaded when it changes (only the
-  part that changed: a minimap redrawn in place uploads its own texels). `integra_ui::raster` is
+  part that changed: a minimap redrawn in place uploads its own texels). Full, it lets go
+  what was drawn least lately, and when what is on screen does not fit it grows (up to 4,096
+  texels a side).
+  `integra_ui::raster` is
   that shader's CPU twin, for tools that must not touch a GPU: the same maths, blended the same
   way into an sRGB image, so the two change together.
+- **What stands still is not drawn again.** A document is painted in pieces of a couple of dozen
+  nodes (`ui/kept.rs`), and a piece whose values, places, pictures and animations are what they
+  were a frame ago stands as it was painted, in its row of the frame's quads. Only what changed is
+  laid out and painted, and only the changed range of quads is written, so an eased value comes to
+  rest exactly (within a ten-thousandth of where it is going it is there).
 - **Presentation only.** Like models, UI never enters the simulation.

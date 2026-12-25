@@ -3,13 +3,12 @@
 //! matched against the entity rules, the materials it stands in touch it every tick, and its
 //! statuses tick down (see `react`).
 
-use std::collections::VecDeque;
-
 use bytemuck::{Pod, Zeroable};
 use integra_kernel::{Component, EntityId, World};
 use serde::{Deserialize, Serialize};
 
-use crate::rules::{Defs, Effects, Rule, on, scope};
+use crate::index::Index;
+use crate::rules::{Defs, Effects, Rule, on};
 
 /// The most statuses one entity holds at once.
 pub const MAX_STATUSES: usize = 6;
@@ -107,16 +106,24 @@ impl Statuses {
         self.slots = [Affliction::default(); MAX_STATUSES];
     }
 
-    /// A stimulus reaching its bearer (as `chain`: it, then its fallbacks, [`Defs::chain`]), caused
-    /// by `source`: the stimulus's entity rules in order, until one stops them; its fallback's only
-    /// if none of its own applied. Each that applies takes a status off (`remove`) and puts one on
-    /// (`add`, for the rule's `duration_ticks` or the status's own; not one it is immune to, nor
-    /// past [`MAX_STATUSES`]: [`Statuses::add`]). Returns the rules that applied, in order: what
-    /// they `emit` and `signal` is the caller's.
-    pub(crate) fn react(&mut self, defs: &Defs, chain: &[usize], source: EntityId) -> Vec<Rule> {
-        let mut applied = Vec::new();
-        for &stimulus in chain {
-            for rule in defs.rules.iter().filter(|r| r.scope == scope::ENTITY && r.when as usize == stimulus) {
+    /// `stimulus` reaching its bearer, caused by `source`: the stimulus's entity rules in order, until
+    /// one stops them; its fallback's only if none of its own applied. Each that applies takes a status
+    /// off (`remove`) and puts one on (`add`, for the rule's `duration_ticks` or the status's own; not
+    /// one it is immune to, nor past [`MAX_STATUSES`]: [`Statuses::add`]), and goes onto `applied`, in order:
+    /// what they `emit` and `signal` is the caller's.
+    pub(crate) fn react(
+        &mut self,
+        defs: &Defs,
+        index: &Index,
+        stimulus: usize,
+        source: EntityId,
+        applied: &mut Vec<u32>,
+    ) {
+        let mut link = stimulus;
+        // An edit can make the fallbacks a circle: no chain has more links than there are stimuli.
+        for _ in 0..=defs.stimuli.len() {
+            for &i in index.entity(link) {
+                let rule = &defs.rules[i as usize];
                 let applies = match rule.on_kind {
                     on::NOTHING => self.is_empty(),
                     on::ANYTHING => true,
@@ -136,17 +143,21 @@ impl Statuses {
                     };
                     self.add(s, ticks, source);
                 }
-                applied.push(*rule);
+                applied.push(i);
                 if rule.stop != 0 {
                     break;
                 }
             }
             if !applied.is_empty() && !integra_kernel::fault!("reactions.fallback_rules_apply_too") {
-                break;
+                return;
+            }
+            match defs.stimuli.get(link).and_then(|s| s.fallback.get()) {
+                Some(next) => link = next,
+                None => return,
             }
         }
-        applied
     }
+
 
     /// Its statuses' effects combined, and their tags.
     pub fn effects(&self, defs: &Defs) -> (Effects, u32) {
@@ -175,12 +186,13 @@ impl Defs {
     /// run. The field is left out (what the stimuli do to the ground, and the ground back): what
     /// they would put on someone in the open, without a world (a game's primer of a skill).
     pub fn statuses_from(&self, stimuli: &[usize], mut statuses: Statuses) -> Statuses {
-        let mut queue: VecDeque<usize> = stimuli.iter().copied().collect();
-        let mut chained = 0;
-        while let Some(stimulus) = queue.pop_front() {
-            for rule in statuses.react(self, &self.chain(stimulus), EntityId::NONE) {
-                queue.extend(self.emitted(&rule, &mut chained));
-            }
+        let index = Index::new(self);
+        let (mut queue, mut next) = (stimuli.to_vec(), 0);
+        let (mut chained, mut applied) = (0, Vec::new());
+        while let Some(&stimulus) = queue.get(next) {
+            next += 1;
+            statuses.react(self, &index, stimulus, EntityId::NONE, &mut applied);
+            queue.extend(applied.drain(..).filter_map(|i| self.emitted(&self.rules[i as usize], &mut chained)));
         }
         statuses
     }

@@ -359,13 +359,6 @@ impl GlState {
         self.vertex_array(gl, scratch);
     }
 
-    /// A vertex array was just made and left bound (`vertex::create`), which also rebound the
-    /// array buffer.
-    pub(crate) fn created_vertex_array(&mut self, vao: glow::VertexArray) {
-        self.vao.set(Some(vao));
-        self.array_buffer.forget();
-    }
-
     /// Bind `buffer` to its own target for an upload. Index buffers are bound on the scratch
     /// vertex array, so the one a draw uses keeps its own.
     pub(crate) fn buffer(&mut self, gl: &impl Calls, target: u32, buffer: glow::Buffer) {

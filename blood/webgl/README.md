@@ -36,8 +36,10 @@ command. It is slow: use it to find a mistake.
 
 - **State** (`state.blood`): the context is only told what it does not know. A second draw with the same pipeline
   and other uniforms is two calls.
-- **Vertex arrays** (`arrays.blood`): one for each set of buffers and offsets drawn with, the 1024 used last. A base
-  vertex or first instance, which WebGL2 lacks, reads the buffers from further on: another vertex array.
+- **Vertex arrays** (`arrays.blood`): one for each set of buffers and offsets drawn with. A base vertex or first
+  instance, which WebGL2 lacks, reads the buffers from further on: another vertex array. What is culled anew every
+  frame reads from other offsets every frame, so its draws take one of the same buffers that nothing has used of late
+  and point it at theirs. Past 1024 of them the idle ones go.
 - **Programs** (`programs.blood`): texts, translations, shaders and programs are shared by what is in them, and
   live as long as a pipeline does. They link beside the frame where the browser can.
 - **Bind groups** are lists of what they bind; a pipeline layout gives each binding its slot (`draws.blood`).

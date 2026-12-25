@@ -388,3 +388,45 @@ fn a_fire_on_a_ledge_spreads_along_it_and_not_over_its_edge() {
         assert_eq!(field.get((i, below)).ground, oil, "over its edge it does not, at {i}");
     }
 }
+
+/// Elements act as far off as one likes, and at no place at all: nothing overflows, nobody is missed.
+#[test]
+fn elements_act_as_far_off_as_one_likes() {
+    /// Flat ground at 0, of nothing.
+    struct Flat;
+    impl Host for Flat {
+        fn ground(&self, _: f32, _: f32, top: f32) -> Option<Ground> {
+            (top >= 0.0).then(|| Ground::new(0.0, None))
+        }
+    }
+
+    let mut lab = Lab::new();
+    let places = [0.0, 1e6, -3e9, 1e30, f32::NEG_INFINITY, f32::NAN].map(|x| Vec3::new(x, 0.9, -x));
+    let reactors = places.map(|at| {
+        let entity = lab.world.spawn();
+        lab.world.insert(entity, Statuses::default());
+        Reactor { entity, bounds: Aabb::from_center(at, Vec3::new(0.3, 0.9, 0.3)) }
+    });
+    for name in ["oil", "smoke", "fire", "poison", "flame", "water", "lightning", "current"] {
+        let stimulus = lab.rules.stimulus(name).unwrap();
+        for at in places {
+            let at = Vec3::new(at.x, 0.0, at.z);
+            apply(&mut lab.world, &Flat, &reactors, &[Application::new(stimulus, at, 1.0, EntityId::NONE)]);
+        }
+        for _ in 0..12 {
+            step(&mut lab.world, &Flat, &reactors);
+        }
+        // Lines from anywhere to anywhere, over clouds spread as far apart as there are.
+        let (field, defs) = (lab.field(), Defs::of(&lab.world));
+        let Some(veil) = field.veil(&defs, lab.rules.tag("opaque")) else { continue };
+        for (a, b) in places.iter().flat_map(|&a| places.map(|b| (a, b))) {
+            // (A line of millions of metres is that many samples.)
+            if (b - a).length() < 1e7 || !a.x.is_finite() {
+                veil.blocks_line(a, b, 0.5, 1.0, field.now());
+            }
+        }
+    }
+    for r in reactors {
+        assert_ne!(lab.world.get::<Statuses>(r.entity), Some(&Statuses::default()), "{:?}", r.bounds);
+    }
+}

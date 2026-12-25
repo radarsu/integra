@@ -22,127 +22,381 @@ pub fn Erosion.gullies(e: Erosion, mut field: Heightfield, seed: u64) {
 /// Fastest a droplet may go, in cells per step squared terms (keeps capacity bounded).
 priv const MAX_SPEED: f32 = 12.0
 
-/// A run of cells along a row, near a droplet, and the share of its bite each takes.
-priv struct BrushRow {
-    /// Row offset, and the column offset of the run's first cell.
-    dj: i32
-    di: i32
-    weights: Vec<f32>
-}
-
-/// The cells a droplet erodes around itself and their weights (`radius - distance`, summing to 1): the disc of cells
-/// closer than `radius`, as runs along rows, in row order.
-priv fn brush(radius: i32) -> Vec<BrushRow> {
-    let rows: Vec<BrushRow> = []
-    let total: f32 = 0.0
-    for dj in -radius..=radius {
-        let row = BrushRow { dj, di: 0, weights: [] }
-        for di in -radius..=radius {
-            let d = (di * di + dj * dj).to_f32().sqrt()
-            if d < radius.to_f32() {
-                if row.weights.is_empty() { row.di = di }
-                row.weights.push(radius.to_f32() - d)
-                total += radius.to_f32() - d
-            }
-        }
-        if !row.weights.is_empty() { rows.push(row) }
-    }
-    for row in mut rows { for w in mut row.weights { w /= total } }
-    rows
-}
-
-/// Run the droplets over the ground.
+/// Run the droplets over the ground, as if one ran after the other.
+///
+/// A step waits on the one before it for nearly all of its time: what a droplet carries is a sum over the cells of its
+/// brush, one after another, and the next bite depends on it. So [[LANES]] droplets take their steps together. A droplet
+/// takes a step only where none that started before it, wherever that may still run, can come to read or change what the
+/// step reads or changes ([[Flight.spare8]]): so every step finds and leaves the ground as it would one droplet
+/// at a time, to the bit.
 pub fn Droplets.wear(d: Droplets, mut field: Heightfield, seed: u64) {
     let nx = field.heights.nx
     let nz = field.heights.nz
     // Nothing is cut deeper than `max_cut` below where it started: without a floor, droplets funnelled into one
-    // gully (where water leaves the map, above all) cut it without end.
-    let floor = field.heights.data.map({ h => h - d.max_cut })
-    let rows = brush(std.num.max(d.radius, 1).to_i32())
-    let rng = ig.math.Rng.seeded(seed)
-    let limit_x = (nx - 1).to_f32()
-    let limit_z = (nz - 1).to_f32()
-    for _ in 0..(d.per_sample * (nx * nz).to_f32()).to_u64() {
-        let px = rng.range(0.0, limit_x)
-        let pz = rng.range(0.0, limit_z)
-        let dx: f32 = 0.0
-        let dz: f32 = 0.0
-        let speed: f32 = 1.0
-        let water: f32 = 1.0
-        let sediment: f32 = 0.0
-        for _ in 0..d.lifetime {
-            let ci = px.to_u64()
-            let cj = pz.to_u64()
-            let u = px - ci.to_f32()
-            let v = pz - cj.to_f32()
-            let c = cj * nx + ci
-            let h00 = field.heights.data[c]
-            let h10 = field.heights.data[c + 1]
-            let h01 = field.heights.data[c + nx]
-            let h11 = field.heights.data[c + nx + 1]
-            let gx = (h10 - h00) * (1.0 - v) + (h11 - h01) * v
-            let gz = (h01 - h00) * (1.0 - u) + (h11 - h10) * u
-            dx = dx * d.inertia - gx * (1.0 - d.inertia)
-            dz = dz * d.inertia - gz * (1.0 - d.inertia)
-            let length = (dx * dx + dz * dz).sqrt()
-            // A perfectly flat spot: the droplet soaks in.
-            if length < 1e-6 { break }
-            dx /= length
-            dz /= length
-            px += dx
-            pz += dz
-            // Off the map, with whatever it carries.
-            if !(px >= 0.0 && px < limit_x && pz >= 0.0 && pz < limit_z) { break }
-
-            let dh = field.heights.bilinear_at(px, pz) - bilinear(h00, h10, h01, h11, u, v)
-            let capacity = max(-dh * speed * water * d.capacity, d.min_capacity)
-            if sediment > capacity || dh > 0.0 {
-                // Uphill, it fills the hollow it left (at most what it carries); otherwise it drops part of what it
-                // cannot hold.
-                let amount = if dh > 0.0 { min(dh, sediment) } else { (sediment - capacity) * d.deposit }
-                sediment -= amount
-                field.heights.data[c] = h00 + amount * (1.0 - u) * (1.0 - v)
-                field.heights.data[c + 1] = h10 + amount * u * (1.0 - v)
-                field.heights.data[c + nx] = h01 + amount * (1.0 - u) * v
-                field.heights.data[c + nx + 1] = h11 + amount * u * v
-            } else {
-                // Never dig deeper than the drop it just made, or it would carve pits.
-                let amount = min((capacity - sediment) * d.erode, -dh)
-                for row in rows {
-                    let j = cj.to_i64() + row.dj.to_i64()
-                    if j < 0 || j >= nz.to_i64() { continue }
-                    // The run's cells on the map.
-                    let start = ci.to_i64() + row.di.to_i64()
-                    let skip = if start < 0 { (-start).to_u64() } else { 0 }
-                    let end = std.num.min((start + row.weights.len().to_i64()).to_u64(), nx)
-                    let first = j.to_u64() * nx + (start + skip.to_i64()).to_u64()
-                    for m in 0..end - (start + skip.to_i64()).to_u64() {
-                        let cell = field.heights.data[first + m]
-                        let take = min(amount * row.weights[skip + m], max(0.0, cell - floor[first + m]))
-                        field.heights.data[first + m] = cell - take
-                        sediment += take
-                    }
-                }
-            }
-            speed = min(max(0.0, speed * speed - dh * d.gravity).sqrt(), MAX_SPEED)
-            water *= 1.0 - d.evaporate
+    // gully (where water leaves the map, above all) cut it without end. Round the map lies ground no droplet finds
+    // anything on, so a brush may hang over the edge.
+    let radius = std.num.max(d.radius, 1).to_u64()
+    let margin = radius + LANES
+    let wide = nx + 2 * margin
+    let brush = Brush.of(radius, wide)
+    let origin = margin * wide + margin
+    let ground: Vec<f32> = Vec.filled(wide * (nz + 2 * margin), 0.0)
+    let floor: Vec<f32> = Vec.filled(ground.len(), std.f32.INFINITY)
+    for j in 0..nz {
+        for i in 0..nx {
+            let h = field.heights.data[j * nx + i]
+            ground[origin + j * wide + i] = h
+            floor[origin + j * wide + i] = h - d.max_cut
         }
     }
+    let rain = Rain {
+        d: d.clone(), far_x: (nx - 1).to_f32(), far_z: (nz - 1).to_f32(), origin: origin.to_u32(), wide: wide.to_u32(),
+    }
+    let sky = Sky {
+        rng: ig.math.Rng.seeded(seed), far_x: (nx - 1).to_f32(), far_z: (nz - 1).to_f32(), lifetime: d.lifetime,
+        left: if d.lifetime == 0 { 0 } else { (d.per_sample * (nx * nz).to_f32()).to_u64() }, fallen: 0,
+        stride: 1.0 + (std.num.max(nx, nz) + 8).to_f32() * std.f32.EPSILON, apart: (brush.runs * LANES + 1).to_f32(),
+    }
+    let flight = Flight {}
+    for k in 0..UNDER_WAY { flight.start(k, mut sky) }
+    while flight.board(mut sky) {
+        // Together until two lanes more have come to stand still.
+        let patience = std.num.min(flight.still() + 2, 8)
+        loop {
+            let bite = rain.look(mut flight, ground)
+            brush.wear(mut flight, bite, wide, floor, mut ground)
+            if flight.still() >= patience { break }
+        }
+    }
+    for j in 0..nz { for i in 0..nx { field.heights.data[j * nx + i] = ground[origin + j * wide + i] } }
 }
 
-/// The height between four corners, `u` across and `v` down.
-@inline(always)
-priv fn bilinear(h00: f32, h10: f32, h01: f32, h11: f32, u: f32, v: f32) -> f32 {
-    h00 * (1.0 - u) * (1.0 - v) + h10 * u * (1.0 - v) + h01 * (1.0 - u) * v + h11 * u * v
+/// Droplets under way at once: those that take their steps together, one to a lane, then as many that wait for room.
+priv const UNDER_WAY: u64 = 16
+
+/// Where droplets fall from.
+@derive(Copy)
+priv struct Sky {
+    rng: ig.math.Rng
+    /// Where the map ends.
+    far_x: f32
+    far_z: f32
+    lifetime: u32
+    /// Droplets still to fall, and how many have.
+    left: u64
+    fallen: i32
+    /// The most cells a step goes along either axis: its direction and the place it leads to are rounded.
+    stride: f32
+    /// How far apart two droplets are when neither step reads or changes a cell the other changes: it changes whole runs of
+    /// a row and reads from the second before its own cell to the third after.
+    apart: f32
 }
 
-/// [[bilinear]] at grid coordinates inside the grid.
+/// The droplets under way, a number of each after another: a lane each, then those that wait.
+priv struct Flight {
+    x: [f32; 16] = [0.0; 16]
+    z: [f32; 16] = [0.0; 16]
+    dx: [f32; 16] = [0.0; 16]
+    dz: [f32; 16] = [0.0; 16]
+    speed: [f32; 16] = [0.0; 16]
+    water: [f32; 16] = [0.0; 16]
+    sediment: [f32; 16] = [0.0; 16]
+    /// Steps each may still take (0: there is none).
+    steps: [f32; 16] = [0.0; 16]
+    /// Which it was to fall.
+    born: [i32; 16] = [0; 16]
+    /// The steps the one in each lane has room for (0: it stands still).
+    room: [f32; 8] = [0.0; 8]
+}
+
+/// The next droplet of the sky, if there is one, under way as the `k`-th.
+priv fn Flight.start(mut f: Flight, k: u64, mut sky: Sky) {
+    if sky.left == 0 { return }
+    sky.left -= 1
+    f.x[k] = sky.rng.range(0.0, sky.far_x)
+    f.z[k] = sky.rng.range(0.0, sky.far_z)
+    f.dx[k] = 0.0
+    f.dz[k] = 0.0
+    f.speed[k] = 1.0
+    f.water[k] = 1.0
+    f.sediment[k] = 0.0
+    f.steps[k] = sky.lifetime.to_f32()
+    f.born[k] = sky.fallen
+    sky.fallen += 1
+}
+
+/// How many lanes stand still.
 @inline(always)
-priv fn Grid.bilinear_at(g: Grid<f32>, px: f32, pz: f32) -> f32 {
-    let i = px.to_u64()
-    let j = pz.to_u64()
-    let c = j * g.nx + i
-    bilinear(g.data[c], g.data[c + 1], g.data[c + g.nx], g.data[c + g.nx + 1], px - i.to_f32(), pz - j.to_f32())
+priv fn Flight.still(f: Flight) -> u32 { (load8(f.room, 0) <= all(0.0)).bitmask().popcount() }
+
+/// How far each of the eight from the `at`-th on is from getting nearer than `apart` along both axes to any that started
+/// before it, however that runs on: how far it may go.
+priv fn Flight.spare8(f: Flight, at: u64, apart: f32, stride: f32) -> [f32; 8] {
+    let (x, z, born) = (load8(f.x, at), load8(f.z, at), std.simd.i32x8.load_slice(f.born, at))
+    let nearest = all(std.f32.INFINITY)
+    for k in 0..16 {
+        if f.steps[k] == 0.0 { continue }
+        let away = max8(std.simd.f32x8.abs(x - all(f.x[k])), std.simd.f32x8.abs(z - all(f.z[k])))
+            - all((f.steps[k] - 1.0) * stride)
+        nearest = std.simd.f32x8.select((std.simd.i32x8.splat(f.born[k]) < born) & (away < nearest), away, nearest)
+    }
+    std.simd.f32x8.to_array(nearest - all(apart))
+}
+
+/// The steps one that may take `steps` can take in `spare`, each `stride` at most.
+@inline(always)
+priv fn steps_in(spare: f32, steps: f32, stride: f32) -> f32 {
+    if spare <= 0.0 { 0.0 } else { min(steps, 1.0 + (spare / stride).floor()) }
+}
+
+/// Droplets with room for a few steps into the lanes that have none that may go on, and whether any goes on.
+priv fn Flight.board(mut f: Flight, mut sky: Sky) -> bool {
+    for lane in 0..8 { if f.steps[lane] == 0.0 { f.start(lane, mut sky) } }
+    let own = f.spare8(0, sky.apart, sky.stride)
+    let waiting = f.spare8(8, sky.apart, sky.stride)
+    let going = false
+    for lane in 0..8 {
+        if f.room[lane] <= 0.0 {
+            // The one there if it can, else the first to fall of those waiting that can.
+            let room = steps_in(own[lane], f.steps[lane], sky.stride)
+            if room < min(f.steps[lane], 4.0) || room == 0.0 {
+                room = 0.0
+                let best: u64 = 0
+                for w in 0..8 {
+                    let k = 8 + w
+                    if f.steps[k] == 0.0 || (room > 0.0 && f.born[k] > f.born[best]) { continue }
+                    let steps = steps_in(waiting[w], f.steps[k], sky.stride)
+                    if steps >= min(f.steps[k], 4.0) {
+                        best = k
+                        room = steps
+                    }
+                }
+                if room > 0.0 {
+                    f.swap(lane, best)
+                    waiting[best - 8] = own[lane]
+                }
+            }
+            f.room[lane] = room
+        }
+        going = going || f.room[lane] > 0.0
+    }
+    going
+}
+
+priv fn Flight.swap(mut f: Flight, a: u64, b: u64) {
+    std.slice.swap(mut f.x, a, b)
+    std.slice.swap(mut f.z, a, b)
+    std.slice.swap(mut f.dx, a, b)
+    std.slice.swap(mut f.dz, a, b)
+    std.slice.swap(mut f.speed, a, b)
+    std.slice.swap(mut f.water, a, b)
+    std.slice.swap(mut f.sediment, a, b)
+    std.slice.swap(mut f.steps, a, b)
+    std.slice.swap(mut f.born, a, b)
+}
+
+/// What a step of each droplet does to the ground ([[Rain.look]]).
+@derive(Copy)
+priv struct Bite {
+    /// The cell each left.
+    cells: [u64; 8]
+    /// What it digs out round that.
+    dug: simd<f32, 8>
+    /// What it drops into that cell's corners: at the cell, the next, and the two below them.
+    here: simd<f32, 8>
+    right: simd<f32, 8>
+    under: simd<f32, 8>
+    across: simd<f32, 8>
+}
+
+/// What every droplet of a map falls by.
+priv struct Rain {
+    d: Droplets
+    /// Where the map ends.
+    far_x: f32
+    far_z: f32
+    /// The map's first cell in the wider ground, and that ground's cells in a row.
+    origin: u32
+    wide: u32
+}
+
+/// Eight cells' corners: at each, to its right, below it and below that.
+@derive(Copy)
+priv struct Corners { h00: simd<f32, 8>, h10: simd<f32, 8>, h01: simd<f32, 8>, h11: simd<f32, 8> }
+
+@inline(always) @overflow(wrap)
+priv fn corners8(h: [f32], cells: [u64; 8], wide: u64) -> Corners {
+    let at: [f32; 32] = [0.0; 32]
+    for l in 0..8 {
+        let top = h[cells[l]..cells[l] + 2]
+        let bottom = h[cells[l] + wide..cells[l] + wide + 2]
+        at[l] = top[0]
+        at[8 + l] = top[1]
+        at[16 + l] = bottom[0]
+        at[24 + l] = bottom[1]
+    }
+    Corners { h00: load8(at, 0), h10: load8(at, 8), h01: load8(at, 16), h11: load8(at, 24) }
+}
+
+/// The first half of a step of the droplet in every lane: where it goes over the ground `h`, and what it will do there.
+priv fn Rain.look(rain: Rain, mut f: Flight, h: [f32]) -> Bite {
+    let d = rain.d
+    let one = all(1.0)
+    let none = all(0.0)
+    let (x, z, carried) = (load8(f.x, 0), load8(f.z, 0), load8(f.sediment, 0))
+    let (speed, water) = (load8(f.speed, 0), load8(f.water, 0))
+    let (old_dx, old_dz) = (load8(f.dx, 0), load8(f.dz, 0))
+    let (steps, room) = (load8(f.steps, 0), load8(f.room, 0))
+    let still = room <= none
+    let (cells, u, v) = rain.under(x, z)
+    let c = corners8(h, cells, rain.wide.to_u64())
+    let nu = one - u
+    let nv = one - v
+    let gx = (c.h10 - c.h00) * nv + (c.h11 - c.h01) * v
+    let gz = (c.h01 - c.h00) * nu + (c.h11 - c.h10) * u
+    let height = c.blend(u, nu, v, nv)
+    let turn = all(1.0 - d.inertia)
+    let dx = old_dx * all(d.inertia) - gx * turn
+    let dz = old_dz * all(d.inertia) - gz * turn
+    let length = std.simd.f32x8.sqrt(dx * dx + dz * dz)
+    dx = dx / length
+    dz = dz / length
+    let to_x = x + dx
+    let to_z = z + dz
+    // On a perfectly flat spot a droplet soaks in; off the map it is gone, with whatever it carries. One that has ended
+    // does nothing to the ground, and one that stands still stays as it is.
+    let off_map = (to_x < none) | (to_x >= all(rain.far_x)) | (to_z < none) | (to_z >= all(rain.far_z))
+    let ended = still | (length < all(1e-6)) | off_map
+    to_x = std.simd.f32x8.select(ended, x, to_x)
+    to_z = std.simd.f32x8.select(ended, z, to_z)
+    let (next, in_x, in_z) = rain.under(to_x, to_z)
+    let below = corners8(h, next, rain.wide.to_u64()).blend(in_x, one - in_x, in_z, one - in_z)
+    let dh = below - height
+    let capacity = max8(-dh * speed * water * all(d.capacity), all(d.min_capacity))
+    // Uphill, it fills the hollow it left (at most what it carries); carrying more than it can hold, it drops part of the
+    // rest; else it digs, never deeper than the drop it just made, or it would carve pits. What gives nothing gives -0,
+    // which leaves a zero its sign.
+    let uphill = dh > none
+    let heavy = carried > capacity
+    let excess = std.simd.f32x8.select(heavy, (carried - capacity) * all(d.deposit), all(-0.0))
+    let left = std.simd.f32x8.select(ended, all(-0.0), std.simd.f32x8.select(uphill, min8(dh, carried), excess))
+    let most = min8((capacity - carried) * all(d.erode), -dh)
+    let dug = std.simd.f32x8.select(ended | uphill | heavy, none, most)
+    let faster = min8(std.simd.f32x8.sqrt(max8(none, speed * speed - dh * all(d.gravity))), all(MAX_SPEED))
+    store8(to_x, mut f.x, 0)
+    store8(to_z, mut f.z, 0)
+    store8(std.simd.f32x8.select(still, old_dx, dx), mut f.dx, 0)
+    store8(std.simd.f32x8.select(still, old_dz, dz), mut f.dz, 0)
+    store8(carried - left, mut f.sediment, 0)
+    store8(std.simd.f32x8.select(still, speed, faster), mut f.speed, 0)
+    store8(std.simd.f32x8.select(still, water, water * all(1.0 - d.evaporate)), mut f.water, 0)
+    // One that has ended, or taken all its steps, takes no more.
+    store8(std.simd.f32x8.select(still, steps, std.simd.f32x8.select(ended, none, steps - one)), mut f.steps, 0)
+    store8(std.simd.f32x8.select(ended, none, room - one), mut f.room, 0)
+    let near = left * nu
+    let far = left * u
+    Bite { cells, dug, here: near * nv, right: far * nv, under: near * v, across: far * v }
+}
+
+/// The cells at the points `(x, z)` of the map, and how far into them those are.
+@inline(always) @overflow(wrap)
+priv fn Rain.under(rain: Rain, x: simd<f32, 8>, z: simd<f32, 8>) -> ([u64; 8], simd<f32, 8>, simd<f32, 8>) {
+    let (i, u) = cell8(x)
+    let (j, v) = cell8(z)
+    let at = std.simd.i32x8.to_array(bits(rain.origin) + j * bits(rain.wide) + i)
+    let cells: [u64; 8] = [0; 8]
+    for l in 0..8 { cells[l] = at[l].to_u64() }
+    (cells, u, v)
+}
+
+/// The height at `u` and `v` of a cell in, `nu` and `nv` short of the next.
+@inline(always)
+priv fn Corners.blend(
+    c: Corners, u: simd<f32, 8>, nu: simd<f32, 8>, v: simd<f32, 8>, nv: simd<f32, 8>,
+) -> simd<f32, 8> { c.h00 * nu * nv + c.h10 * u * nv + c.h01 * nu * v + c.h11 * u * v }
+
+/// The cells a droplet erodes around itself and their weights (`radius - distance`, summing to 1): the disc of cells
+/// closer than `radius`, in rows of whole runs of [[LANES]], nothing past the disc.
+priv struct Brush {
+    /// Runs in a row.
+    runs: u64
+    /// Where each run starts, from the cell a droplet is in; how many of its cells have any weight; and their weights.
+    starts: Vec<u64>
+    cells: Vec<u64>
+    weights: Vec<f32>
+}
+
+/// The brush over ground of `wide` cells a row.
+@overflow(wrap)
+priv fn Brush.of(radius: u64, wide: u64) -> Brush {
+    let reach = radius - 1
+    let side = 2 * reach + 1
+    let runs = whole_lanes(side) / LANES
+    let weights: Vec<f32> = Vec.filled(side * runs * LANES, 0.0)
+    let starts: Vec<u64> = []
+    let cells: Vec<u64> = []
+    let total: f32 = 0.0
+    for j in 0..side {
+        for run in 0..runs {
+            starts.push((j - reach) * wide + run * LANES - reach)
+            cells.push(std.num.min(side - run * LANES, LANES))
+        }
+        for i in 0..side {
+            let di = i.to_i32() - reach.to_i32()
+            let dj = j.to_i32() - reach.to_i32()
+            let w = max(0.0, radius.to_f32() - (di * di + dj * dj).to_f32().sqrt())
+            weights[j * runs * LANES + i] = w
+            total += w
+        }
+    }
+    for w in mut weights { w /= total }
+    Brush { runs, starts, cells, weights }
+}
+
+/// The second half of a step: the ground `h` changed as [[Rain.look]] found, no two droplets at the same cells.
+///
+/// What a droplet digs is shared out over the brush, and what the cells give (none below its `floor`) is added to what it
+/// carries in the brush's order.
+@overflow(wrap)
+priv fn Brush.wear(b: Brush, mut f: Flight, bite: Bite, wide: u64, floor: [f32], mut h: [f32])
+    requires floor.len() == h.len()
+{
+    let dug = std.simd.f32x8.to_array(bite.dug)
+    let carried = std.simd.f32x8.to_array(load8(f.sediment, 0))
+    let low = std.simd.f32x4.from_array([carried[0], carried[1], carried[2], carried[3]])
+    let high = std.simd.f32x4.from_array([carried[4], carried[5], carried[6], carried[7]])
+    let takes: [f32; 64] = [0.0; 64]
+    for k in 0..b.starts.len() {
+        let start = b.starts[k]
+        let weights = load8(b.weights, k * LANES)
+        for l in 0..8 {
+            let at = bite.cells[l] + start
+            let ground = load8(h, at)
+            let take = min8(all(dug[l]) * weights, max8(all(0.0), ground - load8(floor, at)))
+            store8(ground - take, mut h, at)
+            store8(take, mut takes, l * LANES)
+        }
+        let cells = b.cells[k]
+        for i in 0..8 {
+            if i >= cells { break }
+            low = low + std.simd.f32x4.from_array([takes[i], takes[8 + i], takes[16 + i], takes[24 + i]])
+            high = high + std.simd.f32x4.from_array([takes[32 + i], takes[40 + i], takes[48 + i], takes[56 + i]])
+        }
+    }
+    let (first, others) = (std.simd.f32x4.to_array(low), std.simd.f32x4.to_array(high))
+    let sum = std.simd.f32x8.from_array([
+        first[0], first[1], first[2], first[3], others[0], others[1], others[2], others[3],
+    ])
+    store8(sum, mut f.sediment, 0)
+    let (here, right) = (std.simd.f32x8.to_array(bite.here), std.simd.f32x8.to_array(bite.right))
+    let (under, across) = (std.simd.f32x8.to_array(bite.under), std.simd.f32x8.to_array(bite.across))
+    for l in 0..8 {
+        let at = bite.cells[l]
+        h[at] += here[l]
+        h[at + 1] += right[l]
+        h[at + wide] += under[l]
+        h[at + wide + 1] += across[l]
+    }
 }
 
 /// Thermal erosion, where the recipe has a talus slope and passes: material slides from every sample to lower

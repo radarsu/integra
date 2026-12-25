@@ -172,11 +172,20 @@ impl Writer<'_> {
         if outer > 0 {
             self.name.push('.');
         }
-        write!(self.name, "{index}").expect("a string takes it");
+        push_index(&mut self.name, index);
         let done = value.serialize(&mut *self);
         self.name.truncate(outer);
         done
     }
+}
+
+/// Write `index` at the end of `name`: a list names every item of it every frame, and formatting costs several times
+/// what the leaf does.
+fn push_index(name: &mut String, index: u32) {
+    if index >= 10 {
+        push_index(name, index / 10);
+    }
+    name.push((b'0' + (index % 10) as u8) as char);
 }
 
 /// Why a value could not be written: a shape no value takes.

@@ -264,8 +264,11 @@ fn volume_shadow(world: vec3<f32>, depth: f32) -> f32 {
     if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || p.z >= 1.0) {
         return 1.0;
     }
-    let tile = vec2<f32>(f32(c % 2), f32(c / 2)) * 0.5;
-    let lit = textureSampleCompareLevel(shadow_map, shadow_sampler, tile + uv * 0.5, p.z);
+    let tile = vec2<f32>(f32(c % 2), f32(c / 2));
+    // Half a texel off the tile's edge: the comparison is filtered, and past it lies another cascade.
+    let half_texel = vec2<f32>(scene.shadow.x);
+    let at = (tile + clamp(uv, half_texel, 1.0 - half_texel)) * 0.5;
+    let lit = textureSampleCompareLevel(shadow_map, shadow_sampler, at, p.z);
     return mix(lit, 1.0, smoothstep(scene.shadow.z, scene.shadow.w, depth));
 }
 
@@ -325,6 +328,12 @@ fn fog_share(b: AirFogBlob, p: vec3<f32>) -> f32 {
     return share;
 }
 
+// Places along a column the key light's shadow is looked up at, whatever slices share them: a post's
+// shaft is narrower than a far slice is deep.
+const SHAFT_LOOKUPS: i32 = 128;
+// A slice that hides less than this of what is behind it is looked up once: no shaft shows in it.
+const SHAFT_LEAST: f32 = 0.002;
+
 // The volumetric light: the mist (`scene.fog`) and the ground haze within `scene.air.y` of the
 // camera, by view depth, slice `k` of `n` ending at reach · ((k + 1) / n)². Lit by the key light
 // where the shadow map and the clouds let it through, by the sky, and by the local lights (their
@@ -371,6 +380,7 @@ fn air_volume(@builtin(global_invocation_id) id: vec3<u32>) {
         let z = 0.5 * (z0 + z1);
         let p = eye + d * (z / along);
         let dt = (z1 - z0) / along;
+        let front = z0;
         z0 = z1;
         let mist = scene.fog.x * exp(clamp(-scene.fog.z * (p.y - scene.fog.y), -40.0, 10.0));
         let low = haze * exp(clamp(-p.y * HAZE_FALLOFF, -40.0, 10.0));
@@ -390,7 +400,13 @@ fn air_volume(@builtin(global_invocation_id) id: vec3<u32>) {
             textureStore(out_3d, vec3<u32>(id.xy, k), vec4<f32>(light, kept));
             continue;
         }
-        let shade = volume_shadow(p, z) * mix(cloud_near, cloud_far, f);
+        let lookups = select(1, max(SHAFT_LOOKUPS / i32(size.z), 1), extinction * dt > SHAFT_LEAST);
+        var shade = 0.0;
+        for (var s = 0; s < lookups; s = s + 1) {
+            let at = mix(front, z1, (f32(s) + 0.5) / f32(lookups));
+            shade = shade + volume_shadow(eye + d * (at / along), at) / f32(lookups);
+        }
+        shade = shade * mix(cloud_near, cloud_far, f);
         var source = sun * (phase * shade) + ambient;
         source = source + point_glow(p);
         let step = exp(-extinction * dt);

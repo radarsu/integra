@@ -51,7 +51,8 @@ from pathlib import Path
 BLOOD = Path(__file__).resolve().parent.parent
 INTEGRA = BLOOD.parent
 BENCH = BLOOD / "bench"
-TARGET = Path(os.environ.get("CARGO_TARGET_DIR", "/tmp/oracle-target-bench"))
+# In this checkout: one shared by checkouts mounted at the same path would mix their engines.
+TARGET = Path(os.environ.get("CARGO_TARGET_DIR", INTEGRA / "target" / "oracle-bench"))
 OUT = BENCH / "out"
 GUARDS = BENCH / "guards.json"
 ALGORITHMS = BENCH / "algorithms.json"

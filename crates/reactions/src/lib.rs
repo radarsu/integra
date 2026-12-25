@@ -131,12 +131,15 @@
 
 #![forbid(unsafe_code)]
 
+mod chunks;
 mod field;
+mod index;
 mod react;
 mod rules;
 mod statuses;
+mod veil;
 
-pub use field::{CHUNK, Cell, Chunk, Clock, Coord, Field, Flood, Veil, centimetres, culprit, resolve};
+pub use field::{CHUNK, Cell, Chunk, Clock, Coord, Field, Flood, centimetres, culprit, resolve};
 pub use react::{
     Application, CONTACT_ABOVE, CONTACT_BELOW, FLOOD_LIMIT, Ground, Host, Influence, Lying, Reactor, Signal, apply,
     influence, merge, step, touched,
@@ -146,6 +149,7 @@ pub use rules::{
     scope,
 };
 pub use statuses::{Affliction, MAX_STATUSES, Statuses, has};
+pub use veil::Veil;
 
 use integra_kernel::SchemaBuilder;
 use integra_kernel::View;

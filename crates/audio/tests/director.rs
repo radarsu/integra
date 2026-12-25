@@ -46,9 +46,9 @@ fn plays(words: &[u32]) -> Vec<Play> {
                     offset: f32::from_bits(words[at + 5]),
                     params: Params::read(&words[at + 7..]).unwrap(),
                 });
-                15
+                7 + command::PARAMS
             }
-            command::SET => 10,
+            command::SET => 2 + command::PARAMS,
             command::STOP | command::WORLD | command::UNLOAD => 3,
             command::BUS | command::REVERB => 4,
             command::MASTER | command::HUSH => 2,
@@ -205,7 +205,7 @@ fn first_occlusion_checks_obey_the_budget_and_preserve_pending_attacks() {
         let started = plays(audio.take_commands());
         for start in &started {
             assert_eq!(start.offset, 0.0);
-            assert!(start.params.cutoff[0] < 5000.0, "a voice must not start clear through a wall");
+            assert!(start.params.cutoff < 5000.0, "a voice must not start clear through a wall");
         }
         starts += started.len();
     }
@@ -266,8 +266,8 @@ fn unloads(words: &[u32]) -> Vec<u32> {
             unloads.push(words[at + 1]);
         }
         at += match words[at] {
-            command::PLAY => 15,
-            command::SET => 10,
+            command::PLAY => 7 + command::PARAMS,
+            command::SET => 2 + command::PARAMS,
             command::STOP | command::WORLD | command::UNLOAD => 3,
             command::BUS | command::REVERB => 4,
             command::MASTER | command::HUSH => 2,
@@ -355,7 +355,7 @@ fn the_mixer_drops_a_sample_let_go_once_its_last_voice_has_faded() {
     let pcm = Pcm { channels: 1, rate: RATE, data: vec![0.5; 4_800] };
     mixer.load(3, pcm.clone());
     let mut start = command::Commands::default();
-    let params = Params { rate: 1.0, gain: [1.0, 1.0], cutoff: [20_000.0; 2], ..Params::default() };
+    let params = Params::default();
     start.play(0, 3, 0, command::LOOP, 0.0, 0.0, &params);
     mixer.apply(&start.words);
     assert!(heard(&mut mixer, 1024)[1023] > 0.1);
@@ -388,7 +388,7 @@ fn what_rang_when_the_space_closed_is_not_heard_when_it_opens_again() {
     };
     space(&mut mixer, 0.5);
     let mut words = command::Commands::default();
-    words.play(0, 0, 0, 0, 0.0, 0.0, &Params { rate: 1.0, send: 1.0, cutoff: [20_000.0; 2], ..Params::default() });
+    words.play(0, 0, 0, 0, 0.0, 0.0, &Params { send: 1.0, ..Params::default() });
     mixer.apply(&words.words);
     let rings = |heard: &[f32]| heard.iter().any(|s| s.abs() > 1e-4);
     assert!(rings(&heard(&mut mixer, 9_600)[4_800 + 600..]), "it rings on after the sound");

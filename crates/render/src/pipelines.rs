@@ -72,12 +72,13 @@ pub(crate) struct Layouts {
     pub(crate) vfx_compute: Option<VfxComputeLayouts>,
 }
 
-/// What the VFX's compute passes bind: the emitters' expansion (vfx_emit.rs), and the
-/// simulation's step and the looks its draw reads besides (vfx_sim.rs).
+/// What the VFX's compute passes bind: the emitters' expansion (vfx_emit.rs), and what the
+/// simulation's step and draw both do, the step's counters and the looks its draw reads (vfx_sim.rs).
 #[derive(Clone)]
 pub(crate) struct VfxComputeLayouts {
     pub(crate) emit: wgpu::BindGroupLayout,
     pub(crate) sim: wgpu::BindGroupLayout,
+    pub(crate) counters: wgpu::BindGroupLayout,
     pub(crate) looks: wgpu::BindGroupLayout,
 }
 
@@ -382,7 +383,7 @@ pub(crate) struct Want {
     /// The half-resolution prepass (ambient occlusion, contact shadows, occlusion culling, depth
     /// of field).
     pub(crate) prepass: bool,
-    /// Ambient occlusion's SAO and blur (also what contact shadows are drawn by).
+    /// Ambient occlusion and its blur (also what contact shadows are drawn by).
     pub(crate) ao: bool,
     pub(crate) bloom: bool,
     /// Image renderers: the accumulation of jittered samples, their copies, depth of field.

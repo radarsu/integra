@@ -209,7 +209,7 @@ bit for bit the same before and after):
 | a predicted tick of a client's view | 1.11–1.15 ms | 0.65–0.66 ms |
 | restore + fork + replay 6 ticks, mean / p95 | 6.6–7.6 / 10.7–14.1 ms | 4.1 / 6.7–7.1 ms |
 | restore + fork + replay 30 ticks, mean / p95 | 32.6–37.2 / 54–86 ms | 19.4 / 34.7–34.9 ms |
-| state per client (section references + LZ4) | 1230 B/update, p95 1620 (72 KB/s) | the same |
+| state per client (section references + LZ4, before fields were coded: about half since) | 1230 B/update, p95 1620 (72 KB/s) | the same |
 | content per client | 16.8 KB/s, worst second 44 KB | the same |
 | a late joiner's content at the end | 476 nodes, 289 KB (1.8 MB raw) | the same |
 | content store at the end | 12.1 MB (3731 nodes) | the same, collected or not |

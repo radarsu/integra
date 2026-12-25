@@ -53,7 +53,7 @@ use crate::tiers::{BlockFormat, Blocks};
 
 pub const MAGIC: &[u8; 8] = b"INTEGRAM";
 /// Bump whenever the layout of a section, the [`Vertex`] or how baking works changes.
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 18;
 /// The file extension of model assets.
 pub const EXTENSION: &str = "imodel";
 

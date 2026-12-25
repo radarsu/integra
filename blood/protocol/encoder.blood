@@ -9,6 +9,9 @@
 /// copy, reads only the sections not known to be the same ([[Cut]]), and writes the message from its parts as
 /// they lie, all in storage it keeps: once warm, encoding a state allocates nothing.
 ///
+/// A delta is coded by what the states before it taught ([[Learned]]), which each state is kept with, as with
+/// its snapshot.
+///
 /// Encode a state only once nothing newer will replace it, and decode before any is dropped: a state left out
 /// on either side after that breaks the baseline of those after it.
 namespace ig.protocol
@@ -33,13 +36,15 @@ pub const BASELINES: u64 = 32
 pub struct StateUpdate {
     /// One more than the encoder's last, across resets.
     pub id: u64
-    /// The state the payload is a delta against. None: the payload is the snapshot.
+    /// The state whose fields the payload tells those of this one from ([[Delta]]). None: the payload is the whole
+    /// snapshot.
     pub base: Option<u64>
     pub ack: u32
     pub asked: u32
     pub queued: u16
     pub buffered_ms: f32
     pub travel: Travel
+    /// Of a whole snapshot: a delta is as short as it gets.
     pub compression: StateCompression
     pub payload: Bytes
     /// [[StateMsg]]'s signals, each part with the state it was first sent with: the decoder hands on only what
@@ -64,12 +69,11 @@ pub struct Head {
     pub travel: Travel = Travel {}
 }
 
-/// A state encoded, and the signals first sent with it.
-priv struct SentState { id: u64, cut: Cut, signals: Vec<u8> }
+/// A state encoded, what the states up to it taught, and the signals first sent with it.
+priv struct SentState { id: u64 = 0, cut: Cut = Cut {}, learned: Learned = Learned {}, signals: Vec<u8> = [] }
 
 pub struct StateEncoder {
     priv baseline: Baseline
-    priv compression: StateCompression
     /// The states that may be referenced, the oldest first.
     priv kept: Vec<SentState>
     /// One let go, whose storage the next takes.
@@ -77,18 +81,17 @@ pub struct StateEncoder {
     /// The last state's number, and the newest the client acknowledged.
     priv id: u64
     priv acknowledged: u64
-    priv instructions: Instructions
+    priv delta: Delta
     priv packer: Packer
 }
 
-pub fn StateEncoder.new(baseline: Baseline, compression: StateCompression = .Lz4) -> StateEncoder {
-    let (instructions, packer) = (Instructions {}, Packer {})
-    StateEncoder { baseline, compression, kept: [], spare: [], id: 0, acknowledged: 0, instructions, packer }
+pub fn StateEncoder.new(baseline: Baseline) -> StateEncoder {
+    StateEncoder { baseline, kept: [], spare: [], id: 0, acknowledged: 0, delta: Delta {}, packer: Packer {} }
 }
 
 /// Start again from a whole state: the client lost its baseline, or the states that follow are of another
 /// world. The signals of states not acknowledged yet are not sent again.
-pub fn StateEncoder.reset(mut e: StateEncoder) { e.kept.clear() }
+pub fn StateEncoder.reset(mut e: StateEncoder) { while e.kept.try_pop() is .Some(old) { e.let_go(old) } }
 
 /// The client holds state `id`. The states before it are never referenced again. One older than the one
 /// acknowledged, or not kept, is ignored.
@@ -103,7 +106,10 @@ priv fn StateEncoder.place_of(e: StateEncoder, id: u64) -> Option<u64> {
     .None
 }
 
-priv fn StateEncoder.let_go(mut e: StateEncoder, move old: SentState) { if e.spare.len() == 0 { e.spare.push(old) } }
+priv fn StateEncoder.let_go(mut e: StateEncoder, move old: SentState) {
+    e.delta.taught.forget(mut old.learned)
+    if e.spare.len() == 0 { e.spare.push(old) }
+}
 
 /// The newest state acknowledged (0: none).
 pub fn StateEncoder.acknowledged_id(e: StateEncoder) -> u64 { e.acknowledged }
@@ -135,11 +141,11 @@ pub fn StateEncoder.encode_weighed(
     mut e: StateEncoder, mut cut: Cut, head: Head, signals: [u8], mut out: Vec<u8>, mut weights: Weights,
 ) {
     let start = out.len()
-    std.mem.swap(mut weights, mut e.instructions.weights)
-    e.instructions.weighs = true
+    std.mem.swap(mut weights, mut e.delta.weights)
+    e.delta.weighs = true
     let (full, payload) = write_state(mut e, cut, head, signals, mut out)
-    e.instructions.weighs = false
-    std.mem.swap(mut weights, mut e.instructions.weights)
+    e.delta.weighs = false
+    std.mem.swap(mut weights, mut e.delta.weights)
     if full { weigh_whole(mut weights, cut) }
     weigh_end(mut weights)
     weights.full = full
@@ -161,13 +167,20 @@ priv fn StateEncoder.reference(e: StateEncoder) -> Option<u64> {
 priv fn write_state(mut e: StateEncoder, cut: Cut, head: Head, signals: [u8], mut out: Vec<u8>) -> (bool, u64) {
     let base: Option<u64> = .None
     if e.reference() is .Some(at) {
-        write_delta(mut e.instructions, e.kept[at].cut, cut)
+        match e.baseline {
+            // No other state is coded against it.
+            .Sent => std.mem.swap(mut e.delta.learned, mut e.kept[at].learned),
+            .Acknowledged => e.delta.taught.share(e.kept[at].learned, mut e.delta.learned),
+        }
         // A delta that saves nothing would only cost the client's work.
-        if e.instructions.out.len() + 10 < cut.snapshot.len() { base = .Some(e.kept[at].id) }
+        if e.delta.write(e.kept[at].cut, cut) && e.delta.code.out.len() + 10 < cut.snapshot.len() {
+            base = .Some(e.kept[at].id)
+        }
     }
-    let payload: [u8] = if base is .None { cut.snapshot } else { e.instructions.out }
+    if base is .None { e.delta.taught.forget(mut e.delta.learned) }
+    let payload: [u8] = if base is .None { cut.snapshot } else { e.delta.code.out }
     e.id += 1
-    let packed = pack(mut e.packer, payload, e.compression)
+    let packed: Option<u64> = if base is .None { pack(mut e.packer, payload, .Lz4) } else { .None }
 
     out.push(UPDATE)
     ig.kernel.put_varint(mut out, e.id)
@@ -208,7 +221,8 @@ priv fn StateEncoder.keep(mut e: StateEncoder, mut cut: Cut, signals: [u8]) {
         let oldest: u64 = if e.baseline == .Acknowledged && e.kept[0].id == e.acknowledged { 1 } else { 0 }
         if e.kept.try_remove(oldest) is .Some(old) { e.let_go(old) }
     }
-    let state = e.spare.try_pop() ?? SentState { id: 0, cut: Cut {}, signals: [] }
+    let state = e.spare.try_pop() ?? SentState {}
+    std.mem.swap(mut state.learned, mut e.delta.learned)
     std.mem.swap(mut state.cut, mut cut)
     cut.snapshot.clear()
     cut.marks.clear()
@@ -216,6 +230,6 @@ priv fn StateEncoder.keep(mut e: StateEncoder, mut cut: Cut, signals: [u8]) {
     state.signals.clear()
     if e.baseline == .Acknowledged { state.signals.push_bytes(signals) }
     e.kept.push(state)
-    if e.instructions.out.len() > SCRATCH { e.instructions.out = [] }
+    if e.delta.code.out.len() > SCRATCH { e.delta.code.out = [] }
     if e.packer.packed.len() > SCRATCH { e.packer.packed = [] }
 }

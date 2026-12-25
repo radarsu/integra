@@ -10,6 +10,7 @@ use integra_model::anim::procedural::{Procedural, ProceduralSpec, Surround};
 use integra_model::anim::ragdoll::{Around, FollowSpec, Ragdoll, RagdollSpec, Start, Tie, Wall};
 use integra_model::anim::react::{ChainReact, ChainReactSpec, ChainReaction, ReactSpec, Reaction};
 use integra_model::anim::rig::Rig;
+use integra_model::anim::action::Weighted;
 use integra_model::anim::{accent, bend, critic, secondary, tumble, whip};
 use integra_model::anim::{ActionLayer, ActionSet, Air, Body, Clip, ClipFile, Fit, KeyframeFile, Lie, Sample, Track, Tumble};
 use integra_model::math::{Quat, Rigid, V3};
@@ -112,7 +113,7 @@ pub fn actions(kind: &str) {
     let mut h = Fnv64::default();
     let r = &mut Rng::seeded(51);
     let mut layer = ActionLayer::default();
-    let mut s = Sample::default();
+    let (mut s, mut scratch) = (Sample::default(), Weighted::default());
     for i in 0..12_000 {
         let any = (r.unit() * set.actions.len() as f32) as usize;
         let fit = Fit {
@@ -132,11 +133,11 @@ pub fn actions(kind: &str) {
         s.rotations.iter_mut().for_each(|q| *q = Quat::IDENTITY);
         s.rotations[i % 25] = Quat::from_scaled_axis(vector(r));
         (s.root, s.contact) = (vector(r) * 0.1, [r.unit(), 1.0]);
-        layer.apply(&set, &mut s);
+        layer.apply(&set, &mut s, &mut scratch);
         s.rotations.iter().for_each(|q| h.q(*q));
         h.v(s.root);
         s.contact.iter().for_each(|c| h.f(*c));
-        (0..BONE_COUNT).for_each(|b| h.f(layer.weight(b, &set)));
+        layer.weights(&set).iter().for_each(|w| h.f(*w));
         h.f(layer.playing().map_or(-1.0, |p| p.1));
         h.write_u64(layer.held().map_or(0, |id| id as u64 + 1));
     }

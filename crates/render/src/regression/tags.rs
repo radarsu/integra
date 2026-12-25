@@ -231,7 +231,7 @@ fn tags_and_layers_add_only_their_own() {
     let off = renderer.footprint();
     let passes = |renderer: &mut Renderer| {
         renderer.draw(&frame(&[])).expect("draws");
-        renderer.frame_stats().passes.iter().map(|p| p.pass).collect::<Vec<_>>()
+        passes_but_the_air(renderer)
     };
     assert!(matches!(renderer.read_tags(), Err(RenderError::Off("tags"))));
     assert!(matches!(renderer.read_world(), Err(RenderError::Off("layers"))));

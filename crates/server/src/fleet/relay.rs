@@ -331,6 +331,7 @@ fn chunks(items: Vec<Screened>) -> Vec<Vec<Screened>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::tests::still_world;
     use integra_protocol::{Cut, Head};
 
     /// What a watching session's connection is sent, and its watch's gate.
@@ -411,10 +412,8 @@ mod tests {
         let (sinks, session) = watching();
         let Session { states: received, mut signals, mut messages, gate, .. } = session;
         let mut encoder = StateEncoder::default();
-        let mut snapshot = vec![0; 1024];
         let mut send_state = |n: u8| {
-            snapshot[0] = n;
-            let cut = Arc::new(Cut::new(snapshot.clone()));
+            let cut = Arc::new(Cut::new(still_world(n)));
             let head = Head { ack: n.into(), ..Head::default() };
             let bytes = encoder.encode_cut(&cut, head, &[], None);
             let ServerMsg::Update(update) = decode(&bytes).unwrap() else { panic!("expected update") };
@@ -434,7 +433,7 @@ mod tests {
             let current = received.borrow();
             let outgoing = current.as_ref().unwrap();
             assert_eq!(outgoing.head.ack, u32::from(n));
-            assert_eq!(outgoing.cut.snapshot()[0], n);
+            assert_eq!(outgoing.cut.snapshot(), still_world(n));
         };
         check(4);
         assert!(sinks.screened(1, vec![send_state(5)]).is_none());

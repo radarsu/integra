@@ -263,21 +263,25 @@ impl Rig {
     /// Model-space rotations (canonical bones, canonical rest) → the skeleton's local rotations.
     pub fn local_rotations(&self, global: &[Quat; BONE_COUNT], out: &mut Vec<Quat>) {
         out.clear();
-        // Recover a parent's world rotation from its nearest canonical ancestor; extra
-        // bones inherit it. No per-frame intermediate Vec (rigs have at most 48 bones).
-        for i in 0..self.parents.len() {
-            let mut parent = self.parents[i];
-            let mut parent_world = Quat::IDENTITY;
-            while let Some(p) = parent {
-                if let Some(c) = self.canonical[p] {
-                    parent_world = global[c] * self.align[c];
-                    break;
-                }
-                parent = self.parents[p];
+        // Most bones hang from the one before them: its turn is kept at hand, not worked out again.
+        let mut last = Quat::IDENTITY;
+        out.extend(self.parents.iter().zip(&self.canonical).enumerate().map(|(i, (&parent, &canonical))| {
+            let above = if parent.is_some_and(|p| p + 1 == i) { last } else { self.turned(global, parent) };
+            last = canonical.map_or(above, |c| global[c] * self.align[c]);
+            above.conjugate() * last
+        }));
+    }
+
+    /// The model-space turn of skeleton bone `from`: its nearest canonical bone's up the chain (an
+    /// extra bone turns with it), none above the root.
+    fn turned(&self, global: &[Quat; BONE_COUNT], mut from: Option<usize>) -> Quat {
+        while let Some(b) = from {
+            if let Some(c) = self.canonical[b] {
+                return global[c] * self.align[c];
             }
-            let world = self.canonical[i].map_or(parent_world, |c| global[c] * self.align[c]);
-            out.push(parent_world.conjugate() * world);
+            from = self.parents[b];
         }
+        Quat::IDENTITY
     }
 
     /// From canonical bone `from`'s joint to canonical bone `to`'s (one further out on the same
@@ -289,17 +293,7 @@ impl Rig {
         let mut span = V3::ZERO;
         while at != from {
             let parent = self.parents[at]?;
-            // A bone the rig does not name turns with its nearest named ancestor.
-            let mut named = Some(parent);
-            let mut turned = Quat::IDENTITY;
-            while let Some(b) = named {
-                if let Some(c) = self.canonical[b] {
-                    turned = global[c] * self.align[c];
-                    break;
-                }
-                named = self.parents[b];
-            }
-            span += turned.rotate(self.rest[at] - self.rest[parent]);
+            span += self.turned(global, Some(parent)).rotate(self.rest[at] - self.rest[parent]);
             at = parent;
         }
         Some(span)
@@ -309,12 +303,16 @@ impl Rig {
     /// [`crate::pose::Pose::bone_transforms`] computes, without needing the skeleton).
     pub fn transforms(&self, rotations: &[Quat], root_offset: V3, out: &mut Vec<Rigid>) {
         out.clear();
-        for (i, parent) in self.parents.iter().enumerate() {
-            let t = match parent {
-                Some(p) => out[*p].then(&Rigid::new(rotations[i], self.rest[i] - self.rest[*p])),
-                None => Rigid::new(rotations[i], self.rest[i] + root_offset),
+        // Most bones hang from the one before them: it is kept at hand, not read back.
+        let mut last = Rigid::IDENTITY;
+        for (i, (parent, &rotation)) in self.parents.iter().zip(rotations).enumerate() {
+            last = match *parent {
+                Some(p) => {
+                    (if p + 1 == i { last } else { out[p] }).then(&Rigid::new(rotation, self.rest[i] - self.rest[p]))
+                }
+                None => Rigid::new(rotation, self.rest[i] + root_offset),
             };
-            out.push(t);
+            out.push(last);
         }
     }
 }

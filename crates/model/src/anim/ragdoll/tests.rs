@@ -46,6 +46,8 @@ fn it_binds_by_the_names_it_declares_mirroring_left_to_right() {
     assert_eq!(ragdoll.bodies(), 18, "12 named, the 6 `.l` ones mirrored to `.r`");
     let error = Ragdoll::parse(&BEAST.replace("\"tail\"", "\"tails\""), &skeleton).unwrap_err();
     assert!(error.contains("tails"), "{error}");
+    let flat = Ragdoll::parse(&BEAST.replace("0.03, \"cone\": 50", "0"), &skeleton).unwrap_err();
+    assert_eq!(flat, "tail: its `radius` must be above 0");
     let optional = Ragdoll::parse(&BEAST.replace("\"tail\"", "\"tails?\""), &skeleton).unwrap();
     assert_eq!(optional.bodies(), 17);
     let broken = BEAST.replace("\"spine\": {", "\"scapula.l\": { \"radius\": 0.03 }, \"spine_x?\": {");

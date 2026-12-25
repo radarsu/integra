@@ -137,7 +137,7 @@ fn rest(under: &Block, base: &Side, other: &Block, margin: f32) -> Option<Patch>
     match other.sides().get(facing.1) {
         Some(face) => face.around().iter().for_each(|k| points.push(other.corner(*k))),
         // A sliver without a face lies on it by its corners.
-        None => other.corners().iter().for_each(|p| points.push(*p)),
+        None => other.corners().for_each(|p| points.push(p)),
     }
     let around = base.around();
     for k in 0..around.len() {
@@ -155,7 +155,7 @@ fn rest(under: &Block, base: &Side, other: &Block, margin: f32) -> Option<Patch>
     }
     if count == 0 {
         // Beside the face, not over it: held by the corner that is deepest, if any is.
-        let deepest = other.corners().iter().copied().reduce(|a, b| if b.dot(n) < a.dot(n) { b } else { a })?;
+        let deepest = other.corners().reduce(|a, b| if b.dot(n) < a.dot(n) { b } else { a })?;
         let apart = deepest.dot(n) - base.offset;
         return (apart <= 0.0 && !integra_kernel::fault!("physics.beside_a_face_is_free"))
             .then(|| Patch::one(n, deepest - n * (apart * 0.5), apart));

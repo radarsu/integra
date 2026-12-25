@@ -1,18 +1,21 @@
 //! Hearing a sound where it is: from the listener and the source (where each is, how each
 //! moves) and how the sound spreads ([`Shape`]) to what each ear gets ([`Heard`]): a gain, a
-//! delay and a low-pass cutoff per ear, and a pitch.
+//! delay and its share of the highs per ear, a low-pass cutoff and a pitch.
 //!
 //! - **Distance** ([`attenuation`]): full volume within `near`, then an inverse (`near / d`, as
 //!   sound pressure falls in open air) or a linear rolloff, eased to silence by `far`. Beyond
 //!   `far` a sound is not heard at all, which is what lets the director retire it.
-//! - **Direction**: equal-power panning by how far to the side the source is (the sine of its
-//!   azimuth), at most [`PAN_WIDTH`] of the way, so a source at your side is louder in the near
-//!   ear but still in both, as heads hear. The far ear also hears it later, by up to
-//!   [`MAX_ITD`] (the interaural time difference the brain localizes low sounds by), and duller,
-//!   by up to [`SHADOW_OCTAVES`] (the head's shadow, how highs are localized). A source behind is a
-//!   little duller in both ears ([`BEHIND_OCTAVES`]): the outer ear's cue for front and back.
-//!   Within a source's `size` the direction fades out: close to a burning tree the fire is all
-//!   around you, not a point at its centre.
+//! - **Direction**, as a head hears it (the structural model of Brown and Duda, "A structural
+//!   model for binaural sound synthesis", 1998): the far ear hears a sound to the side later, by up
+//!   to [`MAX_ITD`] (lows are placed by it), and a head shades what is shorter than itself: above
+//!   about [`HEAD_HZ`] the near ear gets up to [`NEAR_HIGHS`] more and the far ear [`FAR_HIGHS`]
+//!   less, while lows go round the head and reach both alike. On top, equal-power panning by how far
+//!   to the side the source is (the sine of its azimuth), [`PAN_WIDTH`] of the way: loudspeakers
+//!   place a sound by its level alone. Each ear is then within 2 dB of the sound pressure on a rigid
+//!   sphere the size of a head (Duda and Martens 1998), averaged over 125 Hz to 12 kHz and the
+//!   directions. A source behind is a little duller in both ears ([`BEHIND_OCTAVES`]): the outer
+//!   ear's cue for front and back. Within a source's `size` the direction fades out: close to a
+//!   burning tree the fire is all around you, not a point at its centre.
 //! - **Air** dulls a sound by an octave every [`AIR_METRES`] (times the shape's `air`): a far
 //!   blast is a rumble.
 //! - **Its way** ([`Way`]: straight, through walls, round corners) muffles by up to
@@ -34,9 +37,13 @@ pub const SPEED_OF_SOUND: f32 = 343.0;
 /// The most the far ear hears a sound later than the near one, seconds (a head 17.5 cm across).
 pub const MAX_ITD: f32 = 0.00066;
 /// How far towards one ear a sound fully to the side is panned (1 would be that ear alone).
-pub const PAN_WIDTH: f32 = 0.8;
-/// Octaves the far ear's cutoff drops for a sound fully to the side.
-pub const SHADOW_OCTAVES: f32 = 2.2;
+pub const PAN_WIDTH: f32 = 0.3;
+/// Where a head begins to shade a sound (Hz): the speed of sound over its circumference, doubled.
+pub const HEAD_HZ: f32 = 1250.0;
+/// The share more of the highs the near ear gets of a sound fully to the side, and the share of
+/// them the head takes from the far one.
+pub const NEAR_HIGHS: f32 = 0.8;
+pub const FAR_HIGHS: f32 = 0.75;
 /// Octaves both ears' cutoff drops for a sound right behind.
 pub const BEHIND_OCTAVES: f32 = 0.7;
 /// Metres of air that take an octave off the top (at `air` 1).
@@ -117,8 +124,10 @@ pub struct Heard {
     pub gain: [f32; 2],
     /// Seconds each ear hears it late (only ever one of them, by the interaural difference).
     pub delay: [f32; 2],
-    /// Each ear's low-pass cutoff, Hz.
-    pub cutoff: [f32; 2],
+    /// Its low-pass cutoff, Hz.
+    pub cutoff: f32,
+    /// What the head leaves of its highs (above [`HEAD_HZ`]) in each ear: a gain.
+    pub highs: [f32; 2],
     /// Its pitch, as motion bends it (1: as made).
     pub pitch: f32,
     /// Metres away, and the distance's share of its loudness alone (0..1).
@@ -131,7 +140,8 @@ impl Heard {
     pub const FLAT: Heard = Heard {
         gain: [1.0, 1.0],
         delay: [0.0, 0.0],
-        cutoff: [OPEN, OPEN],
+        cutoff: OPEN,
+        highs: [1.0, 1.0],
         pitch: 1.0,
         distance: 0.0,
         attenuation: 1.0,
@@ -175,13 +185,13 @@ pub fn hear(listener: &Listener, at: [f32; 3], velocity: [f32; 3], shape: &Shape
     let level = attenuation * (1.0 - OCCLUSION_LOSS * occlusion) * std::f32::consts::SQRT_2;
     let gain = [theta.cos() * level, theta.sin() * level];
 
-    // The far ear: later and duller.
-    let itd = MAX_ITD * side.abs();
-    let delay = if side > 0.0 { [itd, 0.0] } else { [0.0, itd] };
-    let common = distance * shape.air.max(0.0) / AIR_METRES + BEHIND_OCTAVES * behind + OCCLUSION_OCTAVES * occlusion;
-    let shadow = SHADOW_OCTAVES * side.abs();
-    let (left, right) = if side > 0.0 { (common + shadow, common) } else { (common, common + shadow) };
-    let cutoff = [octaves_down(left), octaves_down(right)];
+    // The far ear: later, and in the head's shadow, which deepens fast as a sound leaves the front.
+    let aside = side.abs();
+    let (near, far) = (1.0 + NEAR_HIGHS * aside, 1.0 - FAR_HIGHS * aside * (1.6 - 0.6 * aside));
+    let (delay, highs) =
+        if side > 0.0 { ([MAX_ITD * aside, 0.0], [far, near]) } else { ([0.0, MAX_ITD * aside], [near, far]) };
+    let dulled = distance * shape.air.max(0.0) / AIR_METRES + BEHIND_OCTAVES * behind + OCCLUSION_OCTAVES * occlusion;
+    let cutoff = (OPEN * (-dulled).exp2()).max(DULLEST);
 
     // Doppler along its way: the listener's speed towards where it comes from, the source's away
     // from there.
@@ -194,10 +204,5 @@ pub fn hear(listener: &Listener, at: [f32; 3], velocity: [f32; 3], shape: &Shape
     } else {
         1.0
     };
-    Heard { gain, delay, cutoff, pitch, distance, attenuation }
-}
-
-/// [`OPEN`] lowered by `octaves`, never under [`DULLEST`].
-fn octaves_down(octaves: f32) -> f32 {
-    (OPEN * (-octaves.max(0.0)).exp2()).max(DULLEST)
+    Heard { gain, delay, cutoff, highs, pitch, distance, attenuation }
 }

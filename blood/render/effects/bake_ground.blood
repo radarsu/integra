@@ -1,0 +1,185 @@
+/// The ground light meets: its samples, and over them the highest of every cell, of every four, of every sixteen and
+/// so on, so that a ray passes at one step over whatever it is above (Tevs, Ihrke and Seidel, *Maximum Mipmaps for
+/// Fast, Accurate, and Scalable Dynamic Height Field Rendering*, 2008). In a cell the ground is two triangles, split
+/// from its first corner to its last, as a terrain's mesh has it, and a ray meets them where they are. It ends with its
+/// samples: past them there is none.
+namespace ig.render
+
+/// Below this a direction does not move along an axis.
+priv const GROUND_STILL: f32 = 1e-9
+/// How far a ray may go under the ground it starts under and still get out, metres: a surface sunk a little into it is
+/// lit as if it stood on it.
+priv const GROUND_SUNK: f32 = 0.5
+
+/// The highest sample round each square of 2^level cells a side, `across` squares a row.
+pub struct GroundPeaks { across: u64, highest: Vec<f32> }
+
+pub struct BakeGround { heights: Heights, samples: Vec<f32>, peaks: Vec<GroundPeaks> }
+
+/// Where a ray goes under the ground, and the ground's slope there.
+@derive(Copy)
+pub struct Crossing { t: f32, slope: ig.math.Vec2 }
+
+/// One of a cell's two triangles: its height at the cell's first corner, and what it rises a cell across and along.
+@derive(Copy)
+pub struct GroundPlane { base: f32, across: f32, along: f32 }
+
+pub fn BakeGround.of(heights: Heights, sample: |u64, u64| -> f32) -> BakeGround {
+    let nx = heights.nx
+    let samples: Vec<f32> = Vec.with_capacity(nx * heights.nz)
+    for j in 0..heights.nz { for i in 0..nx { samples.push(sample(i, j)) } }
+    let across = nx - 1
+    let along = heights.nz - 1
+    let level: Vec<f32> = Vec.with_capacity(across * along)
+    for j in 0..along {
+        for i in 0..across {
+            let at = j * nx + i
+            level.push(samples[at].max(samples[at + 1]).max(samples[at + nx]).max(samples[at + nx + 1]))
+        }
+    }
+    let peaks: Vec<GroundPeaks> = []
+    while level.len() > 1 {
+        let wide = (across + 1) / 2
+        let high = (along + 1) / 2
+        let over: Vec<f32> = Vec.filled(wide * high, -std.f32.MAX)
+        for k in 0..level.len() {
+            let to = k / across / 2 * wide + k % across / 2
+            over[to] = over[to].max(level[k])
+        }
+        peaks.push(GroundPeaks { across, highest: level })
+        level = over
+        across = wide
+        along = high
+    }
+    peaks.push(GroundPeaks { across, highest: level })
+    BakeGround { heights, samples, peaks }
+}
+
+/// How high the ground is at `(x, z)`, cells across and along (neither negative).
+pub fn BakeGround.height(g: BakeGround, x: f32, z: f32) -> f32 {
+    let i = std.num.min(x.max(0.0).to_u64(), g.heights.nx - 2)
+    let j = std.num.min(z.max(0.0).to_u64(), g.heights.nz - 2)
+    let within_x = x - i.to_f32()
+    let within_z = z - j.to_f32()
+    let plane = g.plane(i, j, within_x >= within_z)
+    plane.base + plane.across * within_x + plane.along * within_z
+}
+
+/// One of a cell's two triangles (`first`: on the side across).
+@inline(always)
+pub fn BakeGround.plane(g: BakeGround, i: u64, j: u64, first: bool) -> GroundPlane {
+    let nx = g.heights.nx
+    let at = j * nx + i
+    let near = g.samples[at]
+    let far = g.samples[at + nx + 1]
+    let corner = g.samples[if first { at + 1 } else { at + nx }]
+    if first {
+        GroundPlane { base: near, across: corner - near, along: far - corner }
+    } else {
+        GroundPlane { base: near, across: far - corner, along: corner - near }
+    }
+}
+
+/// `v` as a cell of `first..=last`.
+@inline(always)
+priv fn ground_cell(v: f32, first: u64, last: u64) -> u64 { std.num.min(std.num.max(v.max(0.0).to_u64(), first), last) }
+
+/// Where the ray leaves the square `square` of 2^`level` cells along one axis.
+@inline(always)
+priv fn ground_side(square: u64, level: u64, from: f32, to: f32) -> f32 {
+    if to.abs() < GROUND_STILL { return std.f32.INFINITY }
+    let edge = (square + (if to > 0.0 { 1 } else { 0 })) << level
+    (edge.to_f32() - from) / to
+}
+
+/// Where the ray from `o` along `d` first goes under the ground within `reach`. One that starts under it goes on if it
+/// is out within [[GROUND_SUNK]], and else meets it at once.
+pub fn BakeGround.cross(g: BakeGround, o: ig.math.Vec3, d: ig.math.Vec3, reach: f32) -> Option<Crossing> {
+    let cell = g.heights.cell
+    // In cells across and along; along the ray it stays in metres.
+    let from: [f32; 2] = [(o.x - g.heights.origin.x) / cell, (o.z - g.heights.origin.y) / cell]
+    let to: [f32; 2] = [d.x / cell, d.z / cell]
+    let count: [u64; 2] = [g.heights.nx - 1, g.heights.nz - 1]
+    let t: f32 = 0.0
+    let end = reach
+    for k in 0..2 {
+        let last = count[k].to_f32()
+        if to[k].abs() < GROUND_STILL {
+            if !(from[k] >= 0.0 && from[k] <= last) { return .None }
+        } else {
+            let a = -from[k] / to[k]
+            let b = (last - from[k]) / to[k]
+            t = t.max(a.min(b))
+            end = end.min(a.max(b))
+        }
+    }
+    if !(t < end) { return .None }
+    if t == 0.0 && g.is_under(from, to, o.y, d.y, 0.0) {
+        t = GROUND_SUNK.min(end)
+        if g.is_under(from, to, o.y, d.y, t) { return .Some(Crossing { t: 0.0, slope: ig.math.Vec2.ZERO }) }
+    }
+    let at: [u64; 2] = [ground_cell(from[0] + to[0] * t, 0, count[0] - 1), ground_cell(from[1] + to[1] * t, 0, count[1] - 1)]
+    let level: u64 = 0
+    let top = g.peaks.len() - 1
+    loop {
+        // Where the ray leaves the square it is in, and by which side.
+        let square: [u64; 2] = [at[0] >> level, at[1] >> level]
+        let across = ground_side(square[0], level, from[0], to[0])
+        let along = ground_side(square[1], level, from[1], to[1])
+        let leave = across.min(along).min(end).max(t)
+        if (o.y + d.y * t).min(o.y + d.y * leave) <= g.peaks[level].highest[square[1] * g.peaks[level].across + square[0]] {
+            if level > 0 {
+                level -= 1
+                continue
+            }
+            let start = ig.math.vec3(from[0] - at[0].to_f32(), o.y, from[1] - at[1].to_f32())
+            let met = g.cross_cell(at, start, ig.math.vec3(to[0], d.y, to[1]), t, leave)
+            if met is .Some(_) { return met }
+        }
+        if leave >= end { return .None }
+        // On into the square past that side.
+        t = leave
+        let k: u64 = if across <= along { 0 } else { 1 }
+        let other = 1 - k
+        let first = square[other] << level
+        at[other] = ground_cell(from[other] + to[other] * t, first, std.num.min(first + (1u64 << level) - 1, count[other] - 1))
+        if to[k] <= 0.0 && square[k] == 0 { return .None }
+        let next = if to[k] > 0.0 { square[k] + 1 } else { square[k] - 1 }
+        at[k] = if to[k] > 0.0 { next << level } else { (square[k] << level) - 1 }
+        if at[k] >= count[k] { return .None }
+        // Out of the four it was one of, whose peak it is not over: over what is next it may be.
+        if level < top && next >> 1 != square[k] >> 1 { level += 1 }
+    }
+}
+
+pub fn BakeGround.is_under(g: BakeGround, from: [f32; 2], to: [f32; 2], y: f32, down: f32, t: f32) -> bool {
+    y + down * t < g.height((from[0] + to[0] * t).max(0.0), (from[1] + to[1] * t).max(0.0))
+}
+
+/// Where between `t` and `leave` the ray (from `from` along `to`, in cells from this one's first corner) goes under one
+/// of the cell's triangles.
+pub fn BakeGround.cross_cell(
+    g: BakeGround, at: [u64; 2], from: ig.math.Vec3, to: ig.math.Vec3, t: f32, leave: f32,
+) -> Option<Crossing> {
+    // Where it passes from one to the other.
+    let over = (from.z - from.x) / (to.x - to.z)
+    if !(over > t && over < leave) { over = leave }
+    for half in 0..2 {
+        let a = if half == 0 { t } else { over }
+        let b = if half == 0 { over } else { leave }
+        if a >= b && a != t { continue }
+        let middle = 0.5 * (a + b)
+        let plane = g.plane(at[0], at[1], from.x + to.x * middle >= from.z + to.z * middle)
+        // How far over it the ray is: `high + sinks * t`.
+        let high = from.y - plane.base - plane.across * from.x - plane.along * from.z
+        let sinks = to.y - plane.across * to.x - plane.along * to.z
+        let met = a
+        if !(high + sinks * a < 0.0) {
+            if !(high + sinks * b < 0.0) { continue }
+            met = (-high / sinks).max(a).min(b)
+        }
+        let cell = g.heights.cell
+        return .Some(Crossing { t: met, slope: ig.math.vec2(plane.across / cell, plane.along / cell) })
+    }
+    .None
+}

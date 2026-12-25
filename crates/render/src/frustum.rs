@@ -10,15 +10,28 @@
 //! The planes are stored negated. Negation commutes with every rounding step, so
 //! `((-a x + -b y) + -c z) + -d` is exactly `-(((a x + b y) + c z) + d)` for every input, NaN
 //! and infinities included, and `d >= -r` is tested as `-d <= r` without negating each radius.
-//! A list ([`Frustum::cull_spheres`]) is tested four spheres a packet, one sphere a lane, against
+//! A list is tested four spheres a packet ([`Spheres`]), one sphere a lane, against
 //! each plane's coefficients kept broadcast to four lanes: an aligned row each, read as an operand,
 //! where a broadcast from the packed planes took a load and a shuffle per coefficient and packet.
 //! Benchmarks and the rejected schedules: `bench/src/bin/frustum_sphere.rs`.
 
-/// Lists from this many spheres are tested four at a time ([`Frustum::intersects_spheres4`]);
-/// shorter ones, sphere by sphere ([`Frustum::intersects_sphere`]). Packets lead from four
-/// spheres on every distribution: `bench/frustum_sphere`.
-const PACKETS_FROM: usize = 4;
+// By its path: the benchmarks take this file in from where they are.
+#[path = "frustum/four.rs"]
+mod four;
+
+pub(crate) use four::Four;
+
+/// Four world-space spheres as a packet is tested, one a lane: x, y, z and radius.
+#[derive(Clone, Copy)]
+pub struct Spheres(pub(crate) [Four; 4]);
+
+impl Spheres {
+    /// Of four [x, y, z, radius].
+    #[inline(always)]
+    pub fn of(rows: [[f32; 4]; 4]) -> Spheres {
+        Spheres(Four::columns(rows.map(Four::of)))
+    }
+}
 
 /// Six inward-facing, normalized planes, packed for repeated sphere tests. Prepare once for
 /// each view; [`Self::planes`] returns the original plane order for GPU uniforms and masking.
@@ -33,6 +46,8 @@ pub struct Frustum {
     /// Per plane, its negated x coefficient, y, z and offset, each in all four lanes: what a
     /// packet of four spheres multiplies its lanes by.
     broadcast: [[[f32; 4]; 4]; 6],
+    /// The planes that bound anything (a bit each): those with a normal.
+    bounding: u8,
 }
 
 impl Frustum {
@@ -44,26 +59,57 @@ impl Frustum {
                 })
             }),
             broadcast: planes.map(|plane| plane.map(|c| [-c; 4])),
+            bounding: (0..6).fold(0, |bits, i| bits | u8::from(planes[i][..3] != [0.0; 3]) << i),
         }
     }
 
     /// The original six planes (a, b, c, d), inside where a·x + b·y + c·z + d ≥ 0.
     pub fn planes(&self) -> [[f32; 4]; 6] {
-        std::array::from_fn(|i| self.plane(i))
+        std::array::from_fn(|i| std::array::from_fn(|component| -self.negated[i / 4][component][i % 4]))
     }
 
-    pub(crate) fn plane(&self, i: usize) -> [f32; 4] {
-        std::array::from_fn(|component| -self.negated[i / 4][component][i % 4])
+    /// How far four centres are behind plane `i` (their distances to it, negated).
+    #[inline(always)]
+    fn behind(&self, i: usize, &Spheres([x, y, z, _]): &Spheres) -> Four {
+        let [a, b, c, d] = self.broadcast[i].map(Four::of);
+        x.times(a).plus(y.times(b)).plus(z.times(c)).plus(d)
+    }
+
+    /// Whether a sphere reaches inside each of the four planes of packet `at`.
+    #[inline(always)]
+    fn packet(&self, at: usize, c: [f32; 3], r: f32) -> bool {
+        let [x, y, z, d] = self.negated[at].map(Four::of);
+        let [cx, cy, cz] = c.map(Four::splat);
+        x.times(cx).plus(y.times(cy)).plus(z.times(cz)).plus(d).at_most(Four::splat(r)).bits() == 15
     }
 
     /// Test four world-space spheres [x, y, z, radius] together. Bit i of the returned mask is
     /// set exactly when sphere i intersects. Transposes the four loads in registers (no SoA
-    /// scratch or allocation) and multiplies them by the broadcast coefficient rows, read as
-    /// operands. Once no sphere is left inside the first plane, or the first two
-    /// (left and right: what rejects off-screen and behind-camera spheres), it skips the rest.
+    /// scratch or allocation).
     #[inline]
     pub fn intersects_spheres4(&self, spheres: &[[f32; 4]; 4]) -> u8 {
-        spheres4(self, spheres)
+        self.sees4(&Spheres::of(*spheres)) as u8
+    }
+
+    /// [`Self::intersects_spheres4`] of a packet: its lanes multiplied by the broadcast
+    /// coefficient rows, read as operands. Once no sphere is left inside the first plane, or the
+    /// first two (left and right: what rejects off-screen and behind-camera spheres), it skips
+    /// the rest.
+    #[inline(always)]
+    pub(crate) fn sees4(&self, s: &Spheres) -> u32 {
+        let within = |i| self.behind(i, s).at_most(s.0[3]);
+        let mut seen = within(0);
+        if seen.bits() == 0 {
+            return 0;
+        }
+        seen = seen.and(within(1));
+        if seen.bits() == 0 {
+            return 0;
+        }
+        for i in 2..6 {
+            seen = seen.and(within(i));
+        }
+        seen.bits()
     }
 
     /// Whether a sphere reaches inside every plane. Tangency is visible; an unordered
@@ -71,168 +117,62 @@ impl Frustum {
     /// Multiplication/addition order is unchanged, without fused multiply-add rounding.
     #[inline]
     pub fn intersects_sphere(&self, center: [f32; 3], radius: f32) -> bool {
-        if packet(&self.negated[0], center, radius) != 15 {
-            return false;
-        }
-        packet(&self.negated[1], center, radius) == 15
+        self.packet(0, center, radius) && self.packet(1, center, radius)
     }
 
-    /// Call `mark(&mut out[i], visible)` for each of `spheres` ([x, y, z, radius]; `out` holds a
-    /// slot for each) with [`Self::intersects_sphere`]'s decision. From [`PACKETS_FROM`] spheres
-    /// the list is tested four at a time; a last sphere left over is tested alone, two or three in
-    /// a last packet overlapping the one before it, so the spheres they share are marked a second
-    /// time with the same decision: `mark` sets a bit or a flag. Shorter lists are tested sphere
-    /// by sphere. Inlined into its caller's loop over lists.
-    #[inline(always)]
-    pub fn cull_spheres<T>(&self, spheres: &[[f32; 4]], out: &mut [T], mark: impl Fn(&mut T, bool)) {
-        let n = spheres.len().min(out.len());
-        if n < PACKETS_FROM {
-            for (s, o) in spheres.iter().zip(out) {
-                mark(o, self.intersects_sphere([s[0], s[1], s[2]], s[3]));
-            }
-            return;
+    /// Where four spheres that each hold others lie: a bit for each that is wholly outside a
+    /// plane, and a byte for each of the planes it crosses (none of either: it is wholly inside,
+    /// and so is all it holds). A plane without a normal bounds nothing.
+    #[inline]
+    pub(crate) fn holders4(&self, spheres: &[[f32; 4]; 4]) -> (u32, u32) {
+        let s = Spheres::of(*spheres);
+        let radius = s.0[3];
+        let inward = radius.times(Four::splat(-1.0));
+        let (mut outside, mut crossed) = (0, 0);
+        let mut planes = self.bounding;
+        while planes != 0 && outside != 15 {
+            let i = planes.trailing_zeros();
+            planes &= planes - 1;
+            let behind = self.behind(i as usize, &s);
+            outside |= radius.under(behind).bits();
+            // Lane k's bit to byte k.
+            crossed |= (inward.under(behind).bits() * 0x0020_4081 & 0x0101_0101) << i;
         }
-        let spread = |visible: u8, marks: &mut [T; 4]| {
-            for (i, o) in marks.iter_mut().enumerate() {
-                mark(o, visible >> i & 1 != 0);
+        (outside, crossed)
+    }
+
+    /// Which of `spheres` (at most 32) reach inside every one of `planes` (a bit each), a bit
+    /// each.
+    #[inline]
+    pub(crate) fn inside(&self, spheres: &[[f32; 4]], planes: u8) -> u32 {
+        in_fours(spheres, |s| {
+            let mut seen = Four::splat(0.0).at_most(Four::splat(0.0));
+            let mut left = planes;
+            while left != 0 {
+                seen = seen.and(self.behind(left.trailing_zeros() as usize, s).at_most(s.0[3]));
+                left &= left - 1;
             }
-        };
-        let (packets, _) = spheres[..n].as_chunks::<4>();
-        let (marks, _) = out[..n].as_chunks_mut::<4>();
-        for (s, m) in packets.iter().zip(marks) {
-            spread(self.intersects_spheres4(s), m);
-        }
-        match n % 4 {
-            0 => {}
-            1 => {
-                let s = &spheres[n - 1];
-                mark(&mut out[n - 1], self.intersects_sphere([s[0], s[1], s[2]], s[3]));
-            }
-            _ => {
-                let last: &[[f32; 4]; 4] = spheres[n - 4..n].try_into().unwrap();
-                spread(self.intersects_spheres4(last), (&mut out[n - 4..n]).try_into().unwrap());
-            }
-        }
+            seen.bits()
+        })
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+/// What `tell` says of each of `spheres` (at most 32) in fours, a bit each.
 #[inline(always)]
-fn lanes(row: [f32; 4]) -> std::arch::x86_64::__m128 {
-    // SAFETY: both are 16 plain bytes; a by-value move, not a pointer read, so it carries no
-    // debug-build pointer checks and an aligned row folds into the arithmetic that uses it.
-    unsafe { std::mem::transmute::<[f32; 4], std::arch::x86_64::__m128>(row) }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn packet(planes: &[[f32; 4]; 4], c: [f32; 3], r: f32) -> u32 {
-    use std::arch::x86_64::*;
-    // SAFETY: SSE is baseline on x86-64.
-    unsafe {
-        let x = _mm_mul_ps(lanes(planes[0]), _mm_set1_ps(c[0]));
-        let y = _mm_mul_ps(lanes(planes[1]), _mm_set1_ps(c[1]));
-        let z = _mm_mul_ps(lanes(planes[2]), _mm_set1_ps(c[2]));
-        let d = _mm_add_ps(_mm_add_ps(_mm_add_ps(x, y), z), lanes(planes[3]));
-        _mm_movemask_ps(_mm_cmple_ps(d, _mm_set1_ps(r))) as u32
+pub(crate) fn in_fours(spheres: &[[f32; 4]], tell: impl Fn(&Spheres) -> u32) -> u32 {
+    let (fours, rest) = spheres.as_chunks::<4>();
+    let told = fours.iter().enumerate().fold(0, |told, (k, four)| told | tell(&Spheres::of(*four)) << (4 * k));
+    match padded(rest) {
+        Some(four) => told | (tell(&Spheres::of(four.map(|s| *s))) & ((1 << rest.len()) - 1)) << (4 * fours.len()),
+        None => told,
     }
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn lanes(row: [f32; 4]) -> std::arch::wasm32::v128 {
-    // SAFETY: both are 16 plain bytes; a by-value move, not a pointer read.
-    unsafe { std::mem::transmute::<[f32; 4], std::arch::wasm32::v128>(row) }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline]
-fn packet(planes: &[[f32; 4]; 4], c: [f32; 3], r: f32) -> u32 {
-    use std::arch::wasm32::*;
-    let x = f32x4_mul(lanes(planes[0]), f32x4_splat(c[0]));
-    let y = f32x4_mul(lanes(planes[1]), f32x4_splat(c[1]));
-    let z = f32x4_mul(lanes(planes[2]), f32x4_splat(c[2]));
-    let d = f32x4_add(f32x4_add(f32x4_add(x, y), z), lanes(planes[3]));
-    u32::from(i32x4_bitmask(f32x4_le(d, f32x4_splat(r))))
-}
-
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
-#[inline]
-fn packet(planes: &[[f32; 4]; 4], c: [f32; 3], r: f32) -> u32 {
-    (0..4).fold(0, |mask, i| {
-        let d = ((planes[0][i] * c[0] + planes[1][i] * c[1]) + planes[2][i] * c[2]) + planes[3][i];
-        mask | (u32::from(d <= r) << i)
-    })
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn spheres4(frustum: &Frustum, spheres: &[[f32; 4]; 4]) -> u8 {
-    use std::arch::x86_64::*;
-    // SAFETY: SSE is baseline on x86-64.
-    unsafe {
-        let [mut x, mut y, mut z, mut r] = spheres.map(lanes);
-        _MM_TRANSPOSE4_PS(&mut x, &mut y, &mut z, &mut r);
-        let test = |i: usize| {
-            let p = |c: usize| lanes(frustum.broadcast[i][c]);
-            let d =
-                _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(x, p(0)), _mm_mul_ps(y, p(1))), _mm_mul_ps(z, p(2))), p(3));
-            _mm_cmple_ps(d, r)
-        };
-        let mut mask = test(0);
-        if _mm_movemask_ps(mask) == 0 {
-            return 0;
-        }
-        mask = _mm_and_ps(mask, test(1));
-        if _mm_movemask_ps(mask) == 0 {
-            return 0;
-        }
-        for i in 2..6 {
-            mask = _mm_and_ps(mask, test(i));
-        }
-        _mm_movemask_ps(mask) as u8
-    }
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline]
-fn spheres4(frustum: &Frustum, spheres: &[[f32; 4]; 4]) -> u8 {
-    use std::arch::wasm32::*;
-    let [a, b, c, d] = spheres.map(lanes);
-    let ab0 = i32x4_shuffle::<0, 4, 1, 5>(a, b);
-    let ab1 = i32x4_shuffle::<2, 6, 3, 7>(a, b);
-    let cd0 = i32x4_shuffle::<0, 4, 1, 5>(c, d);
-    let cd1 = i32x4_shuffle::<2, 6, 3, 7>(c, d);
-    let x = i32x4_shuffle::<0, 1, 4, 5>(ab0, cd0);
-    let y = i32x4_shuffle::<2, 3, 6, 7>(ab0, cd0);
-    let z = i32x4_shuffle::<0, 1, 4, 5>(ab1, cd1);
-    let r = i32x4_shuffle::<2, 3, 6, 7>(ab1, cd1);
-    let test = |i: usize| {
-        let p = |c: usize| lanes(frustum.broadcast[i][c]);
-        let d = f32x4_add(f32x4_add(f32x4_add(f32x4_mul(x, p(0)), f32x4_mul(y, p(1))), f32x4_mul(z, p(2))), p(3));
-        f32x4_le(d, r)
-    };
-    let mut mask = test(0);
-    if i32x4_bitmask(mask) == 0 {
-        return 0;
-    }
-    mask = v128_and(mask, test(1));
-    if i32x4_bitmask(mask) == 0 {
-        return 0;
-    }
-    for i in 2..6 {
-        mask = v128_and(mask, test(i));
-    }
-    i32x4_bitmask(mask)
-}
-
-#[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
-#[inline]
-fn spheres4(frustum: &Frustum, spheres: &[[f32; 4]; 4]) -> u8 {
-    spheres
-        .iter()
-        .enumerate()
-        .fold(0, |mask, (i, s)| mask | (u8::from(frustum.intersects_sphere([s[0], s[1], s[2]], s[3])) << i))
+/// The one to three items left over from a list told four at a time, as a packet of four: the last
+/// again in the lanes to spare, whose answers are none.
+pub(crate) fn padded<T>(rest: &[T]) -> Option<[&T; 4]> {
+    let last = rest.last()?;
+    Some(std::array::from_fn(|k| rest.get(k).unwrap_or(last)))
 }
 
 #[cfg(test)]
@@ -413,73 +353,45 @@ mod tests {
     }
 
     #[test]
-    fn lists_mark_each_sphere_once_with_its_own_decision() {
-        // cull_spheres: sphere by sphere below four, then packets, a last sphere left over alone
-        // and two or three in a last packet overlapping the one before. Every length from 0 to 70
-        // (each packet boundary), started at many places in a pool of ordinary, tangent,
-        // arbitrary-bit and non-finite spheres, under a camera frustum and arbitrary-bit planes:
-        // each sphere marked with the single-sphere decision, once, or twice with the same
-        // decision where the last packet overlaps.
-        let mut seed = 0x51ed_270bu32;
+    fn holders_and_what_they_hold_are_told_as_one_by_one() {
+        // Clusters four at a time against every plane, and the members of one that crosses some of
+        // them against those alone: ordinary boxes and arbitrary bits, some planes without a normal.
+        let mut seed = 0x2f0a_91c3u32;
         let mut bits = || {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
             seed
         };
-        let camera = [
-            [0.8, 0.0, -0.6, 0.0],
-            [-0.8, 0.0, -0.6, 0.0],
-            [0.0, 0.8, -0.6, 0.0],
-            [0.0, -0.8, -0.6, 0.0],
-            [0.0, 0.0, -1.0, -0.1],
-            [0.0, 0.0, 1.0, 1000.0],
-        ];
-        let arbitrary: [[f32; 4]; 6] = std::array::from_fn(|_| std::array::from_fn(|_| f32::from_bits(bits())));
-        let mut pool: Vec<[f32; 4]> = (0..600)
-            .map(|k| {
-                let u = |b: u32| (b >> 8) as f32 / 16_777_216.0 * 2.0 - 1.0;
-                match k % 4 {
-                    0 => std::array::from_fn(|_| f32::from_bits(bits())),
-                    1 => [u(bits()) * 120.0, u(bits()) * 120.0, u(bits()) * 120.0, (u(bits()) + 1.0) * 4.0],
-                    2 => [200.0 + u(bits()) * 10.0, u(bits()) * 10.0, -100.0, 1.0],
-                    _ => [u(bits()) * 10.0, u(bits()) * 10.0, 100.0, 1.0],
-                }
-            })
-            .collect();
-        pool.extend([
-            [0.0, 0.0, -0.1, 0.0],
-            [0.0, 0.0, -1000.0, 0.0],
-            [0.0, 0.0, 0.5, 0.4],
-            [f32::NAN, 0.0, -5.0, 1.0],
-            [0.0, 0.0, -5.0, f32::NAN],
-            [f32::INFINITY, 0.0, -5.0, 1.0],
-            [0.0, 0.0, -5.0, f32::INFINITY],
-            [0.0, 0.0, -5.0, f32::NEG_INFINITY],
-            [-0.0, -0.0, -0.0, -0.0],
-        ]);
-        for planes in [camera, arbitrary] {
+        for k in 0..40_000 {
+            let mut number = || {
+                let b = bits();
+                if k % 2 == 0 { f32::from_bits(b) } else { (b >> 8) as f32 / 16777216.0 * 2.0 - 1.0 }
+            };
+            let mut planes: [[f32; 4]; 6] = std::array::from_fn(|_| std::array::from_fn(|_| number()));
+            let mut spheres: [[f32; 4]; 32] = std::array::from_fn(|_| std::array::from_fn(|_| number()));
+            planes[k % 6] = [0.0, 0.0, 0.0, [0.0, 1.0, -1.0][k % 3]];
+            if k % 2 == 1 {
+                spheres.iter_mut().for_each(|s| s[3] = s[3].abs() * 0.5);
+            }
             let frustum = Frustum::new(planes);
-            for len in 0..=70 {
-                for start in (0..pool.len() - len).step_by(13) {
-                    let list = &pool[start..start + len];
-                    let mut out = vec![(0u32, false); len];
-                    frustum.cull_spheres(list, &mut out, |o, seen| {
-                        assert!(o.0 == 0 || o.1 == seen, "a second mark with another decision");
-                        *o = (o.0 + 1, seen);
-                    });
-                    let overlap = if len >= 4 && len % 4 > 1 { len - 4..len / 4 * 4 } else { 0..0 };
-                    for (i, (s, o)) in list.iter().zip(&out).enumerate() {
-                        let marks = 1 + u32::from(overlap.contains(&i));
-                        assert_eq!(
-                            *o,
-                            (marks, frustum.intersects_sphere([s[0], s[1], s[2]], s[3])),
-                            "{len} from {start}: {s:?}"
-                        );
-                        assert_eq!(o.1, scalar(&planes, [s[0], s[1], s[2]], s[3]));
-                    }
+            let away = |p: &[f32; 4], s: &[f32; 4]| p[0] * s[0] + p[1] * s[1] + p[2] * s[2] + p[3];
+            let (outside, crossed) = frustum.holders4(spheres.first_chunk().unwrap());
+            for (lane, s) in spheres[..4].iter().enumerate() {
+                let bounding = || planes.iter().enumerate().filter(|(_, p)| p[..3] != [0.0; 3]);
+                let out = bounding().any(|(_, p)| away(p, s) < -s[3]);
+                assert_eq!(outside >> lane & 1 == 1, out);
+                if !out {
+                    let crosses = bounding().fold(0, |bits, (i, p)| bits | u32::from(away(p, s) < s[3]) << i);
+                    assert_eq!(crossed >> (8 * lane) & 0xff, crosses);
                 }
             }
+            let (n, asked) = (k % 33, (k * 7 % 64) as u8);
+            let expected = spheres[..n].iter().enumerate().fold(0u32, |bits, (i, s)| {
+                let inside = planes.iter().enumerate().all(|(p, plane)| asked >> p & 1 == 0 || away(plane, s) >= -s[3]);
+                bits | u32::from(inside) << i
+            });
+            assert_eq!(frustum.inside(&spheres[..n], asked), expected, "{n} spheres, planes {asked:06b}");
         }
     }
 }

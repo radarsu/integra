@@ -58,12 +58,12 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
   searched; a level names no ways of its own. A monster's route would say where its quarry is: it
   goes only to those who see the quarry.
 - **Flow fields and avoidance.** Many agents bound for one place near can share one Dijkstra
-  outwards from it over every floor (`flow::Flow`); no game walker asks one yet (a pack's members
+  outwards from it over every floor (`Flow`); no game walker asks one yet (a pack's members
   share no goal: one closes in while the rest circle, each to its own place on the ring, so each
   plans its own way). For a place a whole map away there are far too many floors (some 700,000 on
-  the Walled Pass, half a second to a second each): a **beacon** (`flow::Beacon`, `Query::beacon`)
+  the Walled Pass, half a second to a second each): a **beacon** (`Beacon`, `Query::beacon`)
   is the same Dijkstra over the entrances only (a few thousand: some 5 ms, the ways into each
-  entrance inside its tile found once per tile and kept with it, `Layer::intra_in`), and the
+  entrance inside its tile found once per tile and kept with it, `Layer::back`), and the
   floors of a tile are worked out the first time an agent there asks its way (`Query::lead`: a
   Dijkstra over the tile into its entrances that leave it, each costing what is left from it, kept
   with the beacon), so reading a way off it is following pointers and pulling the cells straight.
@@ -74,12 +74,22 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
   else it is made again the first time a bot plans its way there. A mesh keeps up to 1,536 tiles
   and 2,048 layers: a battlefield's beacons read all of its some 900 tiles. Pulling a way
   straight gallops along it (one, two, four cells on, then halving back) rather than walking the
-  line to every cell in turn. Agents keep out of each other's way by sampled reciprocal velocity
-  obstacles (`steer::avoid`: a fixed fan of velocities scored by how soon each meets a neighbour,
-  ties to the first): a monster turns aside so from the monsters within a couple of metres of it
+  line to every cell in turn. Agents keep out of each other's way by optimal reciprocal
+  collision avoidance (`steer::avoid`, below): a monster turns aside so from the monsters within a couple of metres of it
   and as high, as they began the tick (the game's `Scene::steer`, its neighbours looked up in a
   band of the map sorted west to east), whether it heads along its way or circles its quarry; a
   client stepping the same world turns each the same way.
+- **How they keep out of it** (ORCA: van den Berg, Guy, Lin and Manocha 2011). Each neighbour an
+  agent could touch within the horizon leaves it a half-plane of velocities (the least change that
+  misses, of which the neighbour does the other half), and it takes the velocity nearest the one it
+  wants in all of them, found exactly by a small linear program; in a crowd too tight for any, the
+  one that breaks them least. Of two ways round just as near the right one is taken, and with
+  somebody ahead what is wanted is first turned a little to the right, or walkers that meet head on
+  would stand before each other. In a crossing and a ring of 40 they pass without touching or
+  nearly so, and in the crush of a doorway they press into each other by up to a third of their
+  widths; the fixed fan of sampled velocities used before let them walk through each other. The price
+  is time: a doorway used from both sides takes three times as long, and fewer of a crowd reach one
+  quarry at once (`bench/optimizations/polish-simulation.md` has the measurements).
 - **Sight** (`integra_spatial::sight`). Solids (exact hulls, past a sliver at either end), the
   ground (a heightfield marched, dug-out ground hiding nothing, matter shaped over it), cover
   (trunks' cores) and veils (smoke, only so deep), cheapest first; a box is seen at its centre,

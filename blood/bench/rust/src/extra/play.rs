@@ -7,7 +7,7 @@ use integra_kernel::{EntityId, Schedule, Schema, TickInput, World};
 use integra_math::random::Rng;
 use integra_navigation::source::{hull_words, surface};
 use integra_navigation::steer::{self, Agent};
-use integra_navigation::{Area, Columns, DEFAULT, Limits, Mesh, Profile, Run, Source};
+use integra_navigation::{Area, Columns, DEFAULT, Flow, Limits, Mesh, Profile, Run, Source};
 use integra_physics::rigid::{Around, Body, Form, Rigid, Rigids, Settings, Turn};
 use integra_reactions::{Application, Cell, Defs, Field, Ground, Host, Reactor, Rules, Statuses, apply, register, step};
 use integra_spatial::{Hull, Plane};
@@ -24,7 +24,7 @@ pub fn cases() -> Vec<Case> {
         case("play.tiles", "64 tiles of a town's navigation mesh built", "Mesh::query", json!({}), |_| Box::new(Tiles(Errands::new()))),
         case("play.paths", "200 ways found across the town", "Query::path", json!({}), |_| Box::new(Paths(Errands::new()))),
         case("play.rays", "200 straight lines walked in it", "Query::raycast", json!({}), |_| Box::new(Rays(Errands::new()))),
-        case("play.flow", "Every way to one place within 12 m", "Query::flow", json!({}), |_| Box::new(Flows(Errands::new()))),
+        case("play.flow", "Every way to one place within 12 m", "Query::flow", json!({}), |_| Box::new(Flows { of: Errands::new(), flow: Flow::default() })),
         case("play.avoid", "900 walkers steering past 24 others each", "steer::avoid", json!({ "others": 24 }), |p| Box::new(Avoid::new(param(p, "others")))),
     ]
 }
@@ -308,6 +308,7 @@ impl Errands {
                 (from, v(x, q.floor(v(x, 0.5, z), 0.0, 20.0).unwrap_or(0.0), z))
             })
             .collect();
+        drop(q);
         Errands { town, mesh, ends }
     }
 }
@@ -351,22 +352,25 @@ impl Workload for Rays {
     }
 }
 
-struct Flows(Errands);
+struct Flows {
+    of: Errands,
+    flow: Flow,
+}
 impl Workload for Flows {
     fn run(&mut self) -> f64 {
-        self.0.mesh.query(&self.0.town, WALKER).flow(v(2.0, 0.0, -8.0), 12.0, 100_000).len() as f64
+        self.of.mesh.query(&self.of.town, WALKER).flow(v(2.0, 0.0, -8.0), 12.0, 100_000, &mut self.flow);
+        self.flow.len() as f64
     }
     /// The way on from every floor under a grid of points round the goal, on the ground and on what stands there.
     fn state(&mut self) -> u64 {
-        let q = self.0.mesh.query(&self.0.town, WALKER);
-        let flow = q.flow(v(2.0, 0.0, -8.0), 12.0, 100_000);
-        let mut sum = flow.len() as u64;
+        let q = self.of.mesh.query(&self.of.town, WALKER);
+        let mut sum = self.flow.len() as u64;
         for k in 0..130 {
             for i in 0..130 {
                 for up in [0.5, 2.0, 4.0, 12.0] {
                     let (x, z) = (i as f32 * 0.2 - 11.0, k as f32 * 0.2 - 21.0);
                     let Some(y) = q.floor(v(x, up, z), 0.0, 20.0) else { continue };
-                    let Some((way, left)) = flow.way(&q, v(x, y, z)) else { continue };
+                    let Some((way, left)) = self.flow.way(&q, v(x, y, z)) else { continue };
                     sum = mixed(mixed_at(sum, way), u64::from(left));
                 }
             }

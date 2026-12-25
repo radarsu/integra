@@ -9,10 +9,10 @@
 #   PICTURES="explosion --quality high" oracle/cli/vfx/compare.sh PROGRAM   and an effect's preview, drawn on the CPU:
 #                                         the lines of its report that differ, both programs' sheets left in $OUT
 #
-# Needs the Rust built: ORACLE (default /tmp/oracle-target-cli-vfx/debug/oracle-cli-vfx; `cargo build` here makes it).
+# Needs the Rust built: ORACLE (default this checkout's; `scripts/oracle.sh cli/vfx help` makes it).
 set -euo pipefail
 here=$(cd "$(dirname "$0")/../../.." && pwd)
-rust=${ORACLE:-/tmp/oracle-target-cli-vfx/debug/oracle-cli-vfx}
+rust=${ORACLE:-$here/../target/oracle/debug/oracle-cli-vfx}
 cases=$here/cli/fixtures/vfx.cases
 golden=$here/cli/fixtures/vfx.txt
 work=$(mktemp -d)

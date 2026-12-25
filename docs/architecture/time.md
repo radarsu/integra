@@ -13,7 +13,7 @@ the world and the bytes, like a step, so it records, replays and forks like anyt
 Shinobi Society's Izanagi (a skill that sends the world back a few seconds) is built on it:
 
 ```text
-use (skills, tick U) ─► Rewind entity ─► end of tick U: filtered_snapshot (all but its own entities)
+use (skills, tick U) ─► Rewind entity ─► end of tick U: snapshot_without (all but its own entities)
                                           └► Echo entities, 1 KB each: the moment, in the world
 U + after_ticks ─► World::rewind(moment, keep: players who arrived since, residents, the Rewind)
                    ─► who left leaves again · chakra, dev switches and the definition tables as

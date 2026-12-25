@@ -148,7 +148,6 @@ fn cascades(put: &dyn Fn(&str, &[f32])) {
         if k % 7 == 0 {
             receivers.everywhere_from(distance * 0.5);
         }
-        looked_up.bytes(&[receivers.reach_edge(2.0) as u8, receivers.reach_edge(60.0) as u8]);
         for (c, cascade) in cascades.iter().enumerate() {
             looked_up.floats(receivers.planes(c).as_flattened());
             receivers.rect(c).iter().for_each(|v| looked_up.bytes(&v.to_le_bytes()));

@@ -155,24 +155,26 @@
 //! test on (a server's simulated connections, bots, test clients), are delayed and lost by one
 //! schedule ([`link`]).
 
+mod coder;
 mod content;
+mod cut;
 mod delta;
 pub mod framing;
 pub mod link;
-#[cfg(any(test, feature = "reference"))]
-pub mod reference;
 mod replication;
 #[cfg(test)]
 mod tests;
+mod weights;
 pub use content::{
     ContentFrames, ContentNode, MAX_CONTENT_CHILDREN, MAX_CONTENT_MESSAGE, MAX_CONTENT_NODE, content_messages,
     receive_content,
 };
-pub use delta::{ColumnWeight, Cut, Weights};
+pub use cut::Cut;
 pub use replication::{
     Arrival, BASELINES, Baseline, Head, Inbound, MAX_INBOX_STATES, MAX_SNAPSHOT_BYTES, Said, StateCompression,
     StateDecoder, StateEncoder, StateInbox, StateUpdate, Taken,
 };
+pub use weights::{ColumnWeight, Weights};
 
 use integra_kernel::{ActorId, Participant, Profile, Sent};
 use serde::de::DeserializeOwned;
@@ -201,9 +203,9 @@ use serde::{Deserialize, Serialize};
 /// home ([`Audience`] in [`ClientMsg::Say`], [`ServerMsg::Heard`], [`ServerMsg::Unsaid`]). 27: how a new
 /// character begins (`start` in [`Play::New`]). 28: packet-local compression of input datagrams.
 /// 29: no choice of how a new character begins (`start` gone from [`Play::New`]). 30: asks ride the
-/// commands ([`Sent`], [`StateMsg::asked`]).
+/// commands ([`Sent`], [`StateMsg::asked`]). 31: deltas say fields, entropy coded.
 /// Clients and servers must be updated together.
-pub const PROTOCOL_VERSION: u32 = 30;
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// The longest message a client may send after its `Hello`, in bytes. Inputs are a handful of
 /// bytes.
@@ -755,10 +757,12 @@ pub struct StateMsg {
     /// goes out; the simulation, which builds the state, knows none of it (`Travel::default()`).
     pub travel: Travel,
     /// A kernel snapshot (`integra_kernel::Snapshot` bytes) of this client's view of the world.
+    #[serde(with = "integra_kernel::bytes")]
     pub snapshot: Vec<u8>,
     /// The signals of every tick since the last state this client was sent, as this client's
     /// view lets it know them: `integra_kernel::Signals` batches, each tagged by its tick, one after
     /// another (`Signals::encode`; read back with `Signals::decode`). Empty: none.
+    #[serde(with = "integra_kernel::bytes")]
     pub signals: Vec<u8>,
 }
 

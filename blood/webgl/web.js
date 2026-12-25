@@ -357,6 +357,10 @@ function contextOf(gl, driver, names, canvases, check) {
       else gl.vertexAttribPointer(location, count, kind, true, stride, offset);
       if (perInstance) gl.vertexAttribDivisor(location, 1);
     },
+    gl_move_attribute(location, count, kind, isInteger, stride, offset) {
+      if (isInteger) gl.vertexAttribIPointer(location, count, kind, stride, offset);
+      else gl.vertexAttribPointer(location, count, kind, true, stride, offset);
+    },
     gl_draw: (topology, start, count, instances) => gl.drawArraysInstanced(topology, start, count, instances),
     gl_draw_indexed: (topology, count, kind, offset, instances) =>
       gl.drawElementsInstanced(topology, count, kind, offset, instances),

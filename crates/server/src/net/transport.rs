@@ -7,6 +7,7 @@
 //! larger than a datagram may be), and the client's inputs and acknowledgements as datagrams; its
 //! round trip is QUIC's own.
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::stream::{SplitSink, SplitStream};
 
@@ -44,7 +45,7 @@ impl Frame {
 #[derive(Debug)]
 pub(crate) enum Incoming {
     /// A client message; `datagram`: it came as a datagram (may have been lost or overtaken).
-    Message { bytes: Vec<u8>, datagram: bool },
+    Message { bytes: Bytes, datagram: bool },
     /// The answer to a probe ([`Frame::Probe`]), its payload.
     Pong(Vec<u8>),
     /// The transport says the link still holds (QUIC, every [`PROBE`]), and its round trip.
@@ -71,7 +72,7 @@ pub(crate) fn socket_stream(stream: SplitStream<WebSocket>) -> impl futures_util
         .map(Some)
         .chain(futures_util::stream::once(futures_util::future::ready(None)))
         .map(|message| match message {
-            Some(Ok(Message::Binary(bytes))) => Incoming::Message { bytes: bytes.to_vec(), datagram: false },
+            Some(Ok(Message::Binary(bytes))) => Incoming::Message { bytes, datagram: false },
             Some(Ok(Message::Pong(payload))) => Incoming::Pong(payload.to_vec()),
             Some(Ok(Message::Close(Some(frame)))) => Incoming::Gone(format!("closed by the client ({})", frame.code)),
             Some(Ok(Message::Close(None))) => Incoming::Gone("closed by the client".to_owned()),

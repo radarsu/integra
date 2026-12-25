@@ -6,18 +6,21 @@
 //! it then is (in a browser: a WebAssembly memory never shrinks).
 //!
 //! 1. **Voices** (up to [`VOICES`]): each reads its sample at its playback rate with cubic
-//!    (Catmull-Rom) interpolation, looping or ending. A voice placed in space then delays each ear
-//!    on its own (a short ring buffer read at a fractional delay: the interaural difference) and
-//!    filters each ear (two one-pole low-passes, 12 dB an octave: the head's shadow, air,
-//!    walls); a stereo sample (a bed of ambience) is heard as made, at its gains. Gains, rate, delays, cutoffs and the reverb send move towards the values last sent
-//!    over about [`GLIDE`] seconds, block by block and linearly within each, so a voice moving
-//!    every frame neither steps nor clicks; starting and stopping fade (a one-shot starts at once,
-//!    its attack intact).
+//!    (Catmull-Rom) interpolation, looping or ending. A voice placed in space is then filtered (two
+//!    one-pole low-passes, 12 dB an octave: air, walls), and each ear hears that at its own delay (a
+//!    short ring buffer read between frames: the interaural difference) and with its own share of
+//!    the highs (one pole and one zero: the head's shadow); a stereo sample (a bed of ambience) is
+//!    heard as made, at its gains. Gains, rate, delays, filters and the reverb send move towards the
+//!    values last sent over about [`GLIDE`] seconds, block by block and linearly within each, so a
+//!    voice moving every frame neither steps nor clicks; starting and stopping fade (a one-shot
+//!    starts at once, its attack intact).
 //! 2. **Buses** scale their voices (volume, ducking: eased the same way). A bus *in the world*
 //!    sends its voices into the world's mix (and the reverb, by each voice's send); any other
 //!    (the interface) into a mix the world's effects never touch.
 //! 3. **Reverb**: an eight-line feedback delay network (Householder feedback, damped in the
-//!    loop, its decay time set as RT60), after a short pre-delay, added to the world's mix.
+//!    loop, its decay time set as RT60), added to the world's mix. What goes into it is delayed a
+//!    little and smeared by four all-passes ([`DIFFUSERS`]): without them the first tenths of a
+//!    second are single echoes, which a clash of steel makes heard as grains.
 //! 4. **The world filter**: a low-pass and gain over the world's mix (time slowed, a dream).
 //! 5. **The limiter** ([`Limiter`]): the sum of both mixes kept under [`CEILING`], looking
 //!    [`LOOKAHEAD`] seconds ahead so it turns down smoothly before a peak arrives rather than at
@@ -27,6 +30,7 @@
 //! it is made or a sample is loaded, and a sample let go is freed as another is loaded.
 
 use crate::command::{self, Params};
+use crate::spatial::HEAD_HZ;
 
 /// Voices mixed at once at most.
 pub const VOICES: usize = 64;
@@ -110,13 +114,16 @@ struct Voice {
     rate: Ramp,
     gain: [Ramp; 2],
     send: Ramp,
-    /// Each ear's one-pole coefficient (1: open), and delay in frames.
-    coef: [Ramp; 2],
+    /// The low-pass's coefficient (1: open), and its two stages.
+    coef: Ramp,
+    lp: [f32; 2],
+    /// Each ear's delay in frames, and its share of the highs.
     delay: [Ramp; 2],
+    highs: [Ramp; 2],
     ring: [f32; RING],
     write: usize,
-    /// Each ear's two filter stages.
-    lp: [[f32; 2]; 2],
+    /// What each ear hears under [`HEAD_HZ`].
+    lows: [f32; 2],
     /// Fading: level and step a frame (rising or falling; at 0 falling, it ends).
     env: f32,
     env_step: f32,
@@ -134,11 +141,13 @@ impl Default for Voice {
             rate: Ramp::at(1.0),
             gain: [Ramp::default(); 2],
             send: Ramp::default(),
-            coef: [Ramp::at(1.0); 2],
+            coef: Ramp::at(1.0),
+            lp: [0.0; 2],
             delay: [Ramp::default(); 2],
+            highs: [Ramp::at(1.0); 2],
             ring: [0.0; RING],
             write: 0,
-            lp: [[0.0; 2]; 2],
+            lows: [0.0; 2],
             env: 1.0,
             env_step: 0.0,
         }
@@ -177,6 +186,8 @@ pub struct Mixer {
     limiter: Limiter,
     /// How far a ramp moves in a full block.
     glide: f32,
+    /// The one-pole coefficient of [`HEAD_HZ`].
+    head: f32,
     world: [[f32; BLOCK]; 2],
     flat: [[f32; BLOCK]; 2],
     send: [f32; BLOCK],
@@ -200,6 +211,7 @@ impl Mixer {
             master: Ramp::at(1.0),
             limiter: Limiter::new(rate, CEILING),
             glide: 1.0 - (-(BLOCK as f32) / (GLIDE * rate)).exp(),
+            head: one_pole(HEAD_HZ, rate),
             world: [[0.0; BLOCK]; 2],
             flat: [[0.0; BLOCK]; 2],
             send: [0.0; BLOCK],
@@ -361,8 +373,9 @@ impl Mixer {
         v.rate = Ramp::at(v.rate.target);
         v.gain = v.gain.map(|g| Ramp::at(g.target));
         v.send = Ramp::at(v.send.target);
-        v.coef = v.coef.map(|c| Ramp::at(c.target));
+        v.coef = Ramp::at(v.coef.target);
         v.delay = v.delay.map(|d| Ramp::at(d.target));
+        v.highs = v.highs.map(|h| Ramp::at(h.target));
         if fade_in > 0.0 {
             v.env = 0.0;
             v.env_step = 1.0 / (fade_in * rate);
@@ -400,7 +413,7 @@ impl Mixer {
             playing += 1;
             let (g, dg, world) = buses[v.bus as usize];
             let out = if world { &mut self.world } else { &mut self.flat };
-            voice(v, pcm, n, k, (g, dg), out, if world { Some(&mut self.send) } else { None });
+            voice(v, pcm, n, k, self.head, (g, dg), out, if world { Some(&mut self.send) } else { None });
         }
         self.stats.voices = playing;
 
@@ -530,8 +543,9 @@ fn set(v: &mut Voice, p: &Params, rate: f32) {
     for e in 0..2 {
         v.gain[e].set(p.gain[e].max(0.0));
         v.delay[e].set((p.delay[e] * rate).clamp(0.0, (RING - 2) as f32));
-        v.coef[e].set(one_pole(p.cutoff[e], rate));
+        v.highs[e].set(p.highs[e].max(0.0));
     }
+    v.coef.set(one_pole(p.cutoff, rate));
     v.send.set(p.send.max(0.0));
 }
 
@@ -554,11 +568,13 @@ fn one_pole(cutoff: f32, rate: f32) -> f32 {
 
 /// Render `n` frames of voice `v` into `out` (and its send into `send`): one loop for each kind
 /// of voice, so the loop a voice runs does only what it needs.
+#[allow(clippy::too_many_arguments)] // a voice, and what the block it plays in is
 fn voice(
     v: &mut Voice,
     pcm: &Pcm,
     n: usize,
     k: f32,
+    head: f32,
     bus: (f32, f32),
     out: &mut [[f32; BLOCK]; 2],
     send: Option<&mut [f32; BLOCK]>,
@@ -568,20 +584,22 @@ fn voice(
         return;
     }
     match (pcm.channels, v.spatial) {
-        (2, _) => run::<2, false>(v, &pcm.data, n, k, bus, out, send),
-        (_, true) => run::<1, true>(v, &pcm.data, n, k, bus, out, send),
-        _ => run::<1, false>(v, &pcm.data, n, k, bus, out, send),
+        (2, _) => run::<2, false>(v, &pcm.data, n, k, head, bus, out, send),
+        (_, true) => run::<1, true>(v, &pcm.data, n, k, head, bus, out, send),
+        _ => run::<1, false>(v, &pcm.data, n, k, head, bus, out, send),
     }
 }
 
 /// A voice's loop: `CH` channels (a stereo sample is heard as made: its gains, no more), placed
 /// in space or not.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)] // as [`voice`]
 fn run<const CH: usize, const SPATIAL: bool>(
     v: &mut Voice,
     data: &[f32],
     n: usize,
     k: f32,
+    head: f32,
     (mut bus, dbus): (f32, f32),
     out: &mut [[f32; BLOCK]; 2],
     mut send: Option<&mut [f32; BLOCK]>,
@@ -591,8 +609,9 @@ fn run<const CH: usize, const SPATIAL: bool>(
     let (mut gl, dgl) = v.gain[0].step(k, n);
     let (mut gr, dgr) = v.gain[1].step(k, n);
     let (mut gs, dgs) = v.send.step(k, n);
-    let (mut cl, dcl) = v.coef[0].step(k, n);
-    let (mut cr, dcr) = v.coef[1].step(k, n);
+    let (mut c, dc) = v.coef.step(k, n);
+    let (mut hl, dhl) = v.highs[0].step(k, n);
+    let (mut hr, dhr) = v.highs[1].step(k, n);
     let (mut dl, ddl) = v.delay[0].step(k, n);
     let (mut dr, ddr) = v.delay[1].step(k, n);
     let [out_l, out_r] = out;
@@ -621,23 +640,25 @@ fn run<const CH: usize, const SPATIAL: bool>(
                 break;
             }
         }
-        let (a, b) = read::<CH>(data, frames, pos, looping);
+        let (mut a, b) = read::<CH>(data, frames, pos, looping);
         let level = e * bus;
         let (l, r) = if SPATIAL {
+            v.lp[0] += c * (a - v.lp[0]);
+            v.lp[1] += c * (v.lp[0] - v.lp[1]);
+            a = v.lp[1];
             v.ring[v.write] = a;
             let l = ring(&v.ring, v.write, dl);
             let r = ring(&v.ring, v.write, dr);
             v.write = (v.write + 1) & (RING - 1);
-            let f = &mut v.lp;
-            f[0][0] += cl * (l - f[0][0]);
-            f[0][1] += cl * (f[0][0] - f[0][1]);
-            f[1][0] += cr * (r - f[1][0]);
-            f[1][1] += cr * (f[1][0] - f[1][1]);
-            cl += dcl;
-            cr += dcr;
+            v.lows[0] += head * (l - v.lows[0]);
+            v.lows[1] += head * (r - v.lows[1]);
+            let heard = (v.lows[0] + hl * (l - v.lows[0]), v.lows[1] + hr * (r - v.lows[1]));
+            c += dc;
             dl += ddl;
             dr += ddr;
-            (f[0][1], f[1][1])
+            hl += dhl;
+            hr += dhr;
+            heard
         } else {
             (a, b)
         };
@@ -739,6 +760,31 @@ impl Svf {
 /// echoes never line up).
 const LINES_MS: [f32; 8] = [31.7, 37.3, 41.9, 47.1, 53.3, 59.9, 67.1, 73.7];
 const PREDELAY_MS: f32 = 12.0;
+/// The all-passes sound goes into the network through (milliseconds, gain): those of Dattorro's
+/// plate ("Effect design, part 1", 1997). The tail is as dense as noise within 0.15 s of a sound;
+/// without them it never was (0.8 of it at 0.4 s, by Abel and Huang's echo density).
+const DIFFUSERS: [(f32, f32); 4] = [(4.771, 0.75), (3.595, 0.75), (12.735, 0.625), (9.307, 0.625)];
+
+/// A Schroeder all-pass: every frequency through it as loud as it went in, smeared in time.
+struct Diffuser {
+    line: Vec<f32>,
+    at: usize,
+    gain: f32,
+}
+
+impl Diffuser {
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let late = self.line[self.at];
+        let kept = x - self.gain * late;
+        self.line[self.at] = kept;
+        self.at += 1;
+        if self.at == self.line.len() {
+            self.at = 0;
+        }
+        late + self.gain * kept
+    }
+}
 
 /// An eight-line feedback delay network.
 struct Reverb {
@@ -749,6 +795,7 @@ struct Reverb {
     feedback: [f32; 8],
     pre: Vec<f32>,
     pre_at: usize,
+    diffusers: [Diffuser; 4],
     decay: Ramp,
     damping: Ramp,
     wet: Ramp,
@@ -770,6 +817,11 @@ impl Reverb {
             feedback: [0.0; 8],
             pre: vec![0.0; ((PREDELAY_MS * 0.001 * rate) as usize).max(1)],
             pre_at: 0,
+            diffusers: DIFFUSERS.map(|(ms, gain)| Diffuser {
+                line: vec![0.0; ((ms * 0.001 * rate) as usize).max(1)],
+                at: 0,
+                gain,
+            }),
             decay: Ramp::at(1.2),
             damping: Ramp::at(0.4),
             wet: Ramp::at(0.0),
@@ -808,6 +860,7 @@ impl Reverb {
             if !self.silent {
                 self.lines.iter_mut().for_each(|line| line.fill(0.0));
                 self.pre.fill(0.0);
+                self.diffusers.iter_mut().for_each(|d| d.line.fill(0.0));
                 self.damp = [0.0; 8];
                 self.silent = true;
             }
@@ -819,9 +872,12 @@ impl Reverb {
         }
         let d = self.damping_coef;
         for i in 0..n {
-            let x = self.pre[self.pre_at];
+            let mut x = self.pre[self.pre_at];
             self.pre[self.pre_at] = input[i];
             self.pre_at = (self.pre_at + 1) % self.pre.len();
+            for diffuser in &mut self.diffusers {
+                x = diffuser.run(x);
+            }
             let mut y = [0.0f32; 8];
             let mut sum = 0.0;
             for j in 0..8 {

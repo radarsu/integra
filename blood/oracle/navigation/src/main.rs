@@ -3,7 +3,7 @@
 use integra_kernel::Random;
 use integra_kernel::math::{Aabb, Vec3};
 use integra_math::hash;
-use integra_navigation::flow::Flow;
+use integra_navigation::Flow;
 use integra_navigation::source::{hull_words, surface};
 use integra_navigation::steer::{self, Agent};
 use integra_navigation::*;
@@ -100,7 +100,7 @@ fn main() {
         for t in towns { for p in PROFILES { let q = mesh.query(t, p); for _ in 0..80 { let (a, b) = (spot(&mut r, &q, 41.0), spot(&mut r, &q, 41.0)); let path = q.path(a, b, limits); n[0] += path.whole as u32; n[1] += path.corners.iter().filter(|c| c.link != Link::Walk).count() as u32; n[2] += path.expanded; h.path(&path) } } }
         eprintln!("{name}: {n:?} of 800"); h.done(name);
     }
-    { let mut r = Random::seeded(4); let mut h = H::new(); for t in towns { for p in PROFILES { let q = mesh.query(t, p); for k in 0..4 { let goal = spot(&mut r, &q, 38.0); let flow: Flow = q.flow(goal, 10.0, if k == 0 { 300 } else { 100_000 }); h.n(flow.len() as u64);
+    { let mut r = Random::seeded(4); let mut h = H::new(); for t in towns { for p in PROFILES { let q = mesh.query(t, p); for k in 0..4 { let goal = spot(&mut r, &q, 38.0); let mut flow = Flow::default(); q.flow(goal, 10.0, if k == 0 { 300 } else { 100_000 }, &mut flow); h.n(flow.len() as u64);
         for _ in 0..400 { let a = v(goal.x + r.range(-10.0, 10.0), goal.y, goal.z + r.range(-10.0, 10.0)); match flow.way(&q, a) { None => h.n(1), Some((w, left)) => { h.v(w); h.n(left as u64) } } } } } } h.done("flow"); }
     { let mut r = Random::seeded(5); let mut h = H::new(); let mut n = 0; for t in towns { for p in PROFILES { let q = mesh.query(t, p); for most in [40, usize::MAX] { let goal = spot(&mut r, &q, 38.0); let beacon = q.beacon(goal, 80.0, most); h.n(beacon.len() as u64); h.n(q.holds(&beacon) as u64);
         for k in 0..40 { let a = spot(&mut r, &q, 41.0); let path = q.lead(&beacon, a, if k % 2 == 0 { Limits::default() } else { Limits { refine: 12.0, corners: 2, ..Limits::default() } }); n += path.whole as u32; h.path(&path) } } } } eprintln!("led: {n} of 800"); h.done("beacon"); }

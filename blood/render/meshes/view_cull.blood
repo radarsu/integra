@@ -1,7 +1,8 @@
 /// A frame's list tested against every view at once and each item stored once.
 ///
-/// The list is tested view by view, each test setting one bit of each item's view mask, and each item seen by any
-/// view is stored once, grouped by its mask. Instanced draws read a contiguous run of instances, so the groups
+/// The list is told four items at a time: their spheres are worked out once and kept in registers while every view
+/// tests them, each test setting one bit of each item's view mask ([[seen_by]]). Each item seen by any view is stored
+/// once, grouped by its mask. Instanced draws read a contiguous run of instances, so the groups
 /// are laid out in the Gray-code order of their masks with the first view (the camera) as the highest bit: in
 /// that order the masks having any one bit fall into few runs (the highest two bits into one run each, the next
 /// into at most two, ...), so each view draws its items as a few runs ([[view_ranges]]) and an instance seen by
@@ -15,15 +16,22 @@ namespace ig.render
 pub struct Bucket { mask: u16, range: Span }
 
 @derive(Copy)
-priv struct MaskGroup { rank: u32, mask: u16, count: u32 }
+priv struct MaskGroup { rank: u32, mask: u16 }
+
+/// What [[ViewCull.cull]] can test: told four at a time where they are, `by` what their list knows of them all (a
+/// mesh's bounds). (A trait and no closure: one would be called for every four, and answer in memory.)
+pub trait Culled<B> {
+    /// The spheres of the four of `list` from `at`.
+    fn spheres(list: [Self], at: u64, by: B) -> Spheres
+}
 
 /// The scratch of [[ViewCull.cull]], kept from frame to frame.
 pub struct ViewCull {
     /// What its items' spheres carry over their own radius: [[SWAY_MARGIN]] for static mesh instances, nothing
     /// for boxes and spheres, which do not sway.
     margin: f32 = SWAY_MARGIN
-    priv spheres: Vec<ig.math.Vec4> = []
-    priv masks: Vec<u16> = []
+    /// Per four items their view masks, sixteen bits each.
+    priv masks: Vec<u64> = []
     /// Per view mask: how many items have it (none between lists), then where its group's next one goes.
     priv slot: Vec<u32> = []
     priv groups: Vec<MaskGroup> = []
@@ -34,110 +42,115 @@ pub struct ViewCull {
 /// A cull whose items' spheres carry `margin` over their own radius.
 pub fn ViewCull.new(margin: f32 = SWAY_MARGIN) -> ViewCull { ViewCull { margin } }
 
-/// Tests `items` (each one's sphere by `sphere`) against every view of `views` whose bit `allowed` has, appends
-/// each seen by any of them to `out` once, grouped by the views that see it, and appends the groups to `buckets`.
-/// Answers how many were appended. Where only one view is asked nothing is grouped: what it sees is copied as it
-/// is told ([[MeshView.copy_seen]]). (Inlined, and `sphere` with it.)
+/// Tests `items` (whose spheres their kind tells, given `by`) against every view of `views` whose bit `allowed` has,
+/// appends each seen by any of them to `out` once, grouped by the views that see it, and appends the groups to
+/// `buckets`. Answers how many were appended. Where only one view is asked nothing is grouped: what it sees keeps its
+/// order.
 @inline(always)
-pub fn ViewCull.cull<T: std.Copy + std.Storable>(
-    mut c: ViewCull, items: [T], views: [MeshView], allowed: u16, mut out: Vec<T>, mut buckets: Vec<Bucket>,
-    sphere: |T| -> ig.math.Vec4,
+pub fn ViewCull.cull<T: std.Copy + std.Storable + Culled<B>, B: std.Copy>(
+    mut c: ViewCull, items: [T], by: B, views: [MeshView], allowed: u16, mut out: Vec<T>, mut buckets: Vec<Bucket>,
 ) -> u64 requires views.len() <= MAX_VIEWS {
     if items.is_empty() || views.is_empty() { return 0 }
     let asked = allowed.to_u32() & ((1u32 << views.len().to_u32()) - 1)
     if asked == 0 { return 0 }
-    c.spheres.clear()
-    c.spheres.reserve(items.len())
-    for i in items { c.spheres.push(sphere(i)) }
-    if asked & (asked - 1) == 0 {
-        let start = out.len().to_u32()
-        let seen = views[asked.trailing_zeros().to_u64()].copy_seen(items, c.spheres, c.margin, mut out)
-        if seen > 0 { buckets.push(.{ mask: asked.to_u16(), range: .{ start, end: out.len().to_u32() } }) }
-        return seen
-    }
-    let total = c.sort_seen(views, allowed, out.len().to_u32(), mut buckets)
-    out.reserve(total)
-    for i in c.order { out.items.copy_from_slice(out.len(), items, i.to_u64(), 1) }
-    total
-}
-
-/// Appends to `out` those of `items`, whose spheres are `spheres`, that this view sees, in their order, and answers
-/// how many. Each is written where the next one seen goes and kept by moving past it: a scattered scene has no pattern
-/// to predict a branch by. Four at a time, all copied at once where all are seen and none where none is.
-priv fn MeshView.copy_seen<T: std.Copy + std.Storable>(
-    v: MeshView, items: [T], spheres: [ig.math.Vec4], margin: f32, mut out: Vec<T>,
-) -> u64 requires spheres.len() == items.len() {
     let n = items.len()
-    let start = out.len()
-    let end = start
-    out.reserve(n)
+    // What is told four at a time: a list of fewer has its last again in the lanes to spare, whose answers are none.
+    let padded: [T; 4] = [items[0], items[std.num.min(1u64, n - 1)], items[std.num.min(2u64, n - 1)], items[n - 1]]
+    let from: [T] = if n < 4 { padded } else { items }
+    let last = from.len() - 4
+    let base = out.len()
+    let alone = asked & (asked - 1) == 0
+    let view = views[asked.trailing_zeros().to_u64()]
+    let total: u64 = 0
+    c.masks.clear()
+    if alone { while c.order.len() < n + 4 { c.order.push(0) } } else { c.masks.reserve(n / 4 + 1) }
     let at: u64 = 0
-    while !v.is_local() && n - at >= 4 {
-        let seen = v.frustum.sees4(spheres, at)
-        if seen == 15 {
-            out.items.copy_from_slice(end, items, at, 4)
-            end += 4
-        } else if seen != 0 {
-            for lane: u32 in 0..4 {
-                out.items.copy_from_slice(end, items, at + lane.to_u64(), 1)
-                end += ((seen >> lane) & 1).to_u64()
-            }
+    while at < n {
+        // (Where fewer than four are left, the list's last four, but for those told already.)
+        let first = std.num.min(at, last)
+        let four = Culled.spheres<T>(from, first, by)
+        if alone {
+            let seen = view.sees4(four, c.margin)
+            if n - at < 4 { seen = (seen >> (at - first).to_u32()) & ((1 << (n - at).to_u32()) - 1) }
+            total = keep(mut c.order, total, at.to_u32(), seen)
+        } else {
+            let seen = seen_by(views, asked, four, c.margin)
+            if n - at < 4 { seen = (seen >> (16 * (at - first))) & ((1 << 16 * (n - at)) - 1) }
+            c.masks.push(seen)
         }
         at += 4
     }
-    while at < n {
-        out.items.copy_from_slice(end, items, at, 1)
-        if v.sees_carrying(spheres[at], margin) { end += 1 }
-        at += 1
+    if !alone {
+        total = c.sort_seen(views.len(), base.to_u32(), mut buckets)
+    } else if total > 0 {
+        buckets.push(.{ mask: asked.to_u16(), range: .{ start: base.to_u32(), end: (base + total).to_u32() } })
     }
-    out.truncate(end)
-    end - start
+    out.reserve(total)
+    for i in c.order[..total] { out.items.copy_from_slice(out.len(), items, i.to_u64(), 1) }
+    total
 }
 
-/// `order` made the items seen, by group, from the spheres.
-priv fn ViewCull.sort_seen(
-    mut c: ViewCull, views: [MeshView], allowed: u16, base: u32, mut buckets: Vec<Bucket>,
-) -> u64 {
-    let n = c.spheres.len()
-    c.masks.truncate(n)
-    for m in mut c.masks { m = 0 }
-    while c.masks.len() < n { c.masks.push(0) }
-    for v: u16 in 0..views.len().to_u16() {
-        if (allowed >> v) & 1 != 0 { views[v.to_u64()].mark(c.spheres, mut c.masks, 1 << v, c.margin) }
-    }
+/// Writes those of the four items from `at` that are `seen` (a bit each) into `order` from `end`, and answers where
+/// they end. Each is written where the next one seen goes and kept by moving past it: a scattered scene has no pattern
+/// to predict a branch by.
+@inline(always)
+priv fn keep(mut order: [u32], end: u64, at: u32, seen: u32) -> u64 requires end + 4 <= order.len() {
+    if seen == 0 { return end }
+    order[end] = at
+    let second = end + (seen & 1).to_u64()
+    order[second] = at + 1
+    let third = second + ((seen >> 1) & 1).to_u64()
+    order[third] = at + 2
+    let fourth = third + ((seen >> 2) & 1).to_u64()
+    order[fourth] = at + 3
+    fourth + (seen >> 3).to_u64()
+}
 
-    // The masks that occur, and how many items have each.
-    let size = 1u64 << views.len()
+/// `order` made the items seen, by group, from the masks of all of them for `views` views.
+priv fn ViewCull.sort_seen(mut c: ViewCull, views: u64, base: u32, mut buckets: Vec<Bucket>) -> u64
+    requires views > 0 && views <= MAX_VIEWS {
+    // The masks that occur, and how many items have each. What no view sees is no group: its count starts past the
+    // first.
+    let size = 1u64 << views
     while c.slot.len() < size { c.slot.push(0) }
+    c.slot[0] = 1
     c.groups.clear()
-    for mask in c.masks {
-        let m = mask.to_u64()
-        let count = c.slot[m]
-        if count == 0 && m != 0 { c.groups.push(.{ rank: gray_rank(m.to_u32(), views.len().to_u32()), mask, count }) }
-        c.slot[m] = count + 1
+    for four in c.masks {
+        if four == 0 { continue }
+        for lane in 0..4 {
+            let m = (four >> (16 * lane)) & 0xffff
+            let count = c.slot[m]
+            if count == 0 { c.groups.push(.{ rank: gray_rank(m.to_u32(), views.to_u32()), mask: m.to_u16() }) }
+            c.slot[m] = count + 1
+        }
     }
-    for g in mut c.groups { g.count = c.slot[g.mask.to_u64()] }
     c.groups.sort_unstable_by { a, b => a.rank.cmp(b.rank) }
 
-    // Each group's place, then each item seen into its group's.
+    // Each group's place, then each item seen into its group's, and what no view sees over and over past the last: no
+    // branch on what is unpredictable over a scattered scene.
     let total: u32 = 0
     for g in c.groups {
+        let count = c.slot[g.mask.to_u64()]
         c.slot[g.mask.to_u64()] = total
-        buckets.push(.{ mask: g.mask, range: .{ start: base + total, end: base + total + g.count } })
-        total += g.count
+        buckets.push(.{ mask: g.mask, range: .{ start: base + total, end: base + total + count } })
+        total += count
     }
-    while c.order.len() < total.to_u64() { c.order.push(0) }
-    c.order.truncate(total.to_u64())
+    c.slot[0] = total
+    while c.order.len() <= total.to_u64() { c.order.push(0) }
+    c.order.truncate(total.to_u64() + 1)
     let i: u32 = 0
-    for mask in c.masks {
-        if mask != 0 {
-            let at = c.slot[mask.to_u64()]
-            c.order[at.to_u64()] = i
-            c.slot[mask.to_u64()] = at + 1
+    for four in c.masks {
+        if four != 0 {
+            for lane in 0..4 {
+                let m = (four >> (16 * lane)) & 0xffff
+                let at = c.slot[m]
+                c.order[at.to_u64()] = i + lane.to_u32()
+                c.slot[m] = at + if m != 0 { 1 } else { 0 }
+            }
         }
-        i += 1
+        i += 4
     }
-    c.slot[0] = 0
+    c.order.truncate(total.to_u64())
     for g in c.groups { c.slot[g.mask.to_u64()] = 0 }
     total.to_u64()
 }

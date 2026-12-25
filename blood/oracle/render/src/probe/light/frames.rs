@@ -120,7 +120,15 @@ pub fn probes(r: &mut Lcg) -> crate::ProbeSet {
         })
         .collect();
     let fills = (0..16).map(|k| ([k % 4 - 1, -1, k / 4 - 3], k as u32)).collect();
-    crate::ProbeSet { surfels, probes, fills }
+    // A wall between every other pair, at another place in each.
+    let walls = (0..64)
+        .filter(|k| k % 2 == 0)
+        .map(|k| crate::ProbeWalls {
+            cell: [k % 4 - 1, k / 16, (k / 4) % 4 - 3],
+            at: [0, 1, 2].map(|axis| ((k * 37 + axis * 53) % 128) as u8),
+        })
+        .collect();
+    crate::ProbeSet { surfels, probes, fills, walls }
 }
 
 pub struct Shot {

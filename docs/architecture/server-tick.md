@@ -158,26 +158,27 @@ because that changes while the client plays.
    and 13%, and none of what each client decodes and restores. A still entity costs nothing
    already (the delta), and a strained link is sent whole states further apart (`Rate`).
 7. Each client has a latest-state slot. The socket writer coalesces obsolete snapshots **before**
-   encoding lossless byte deltas against the last state it actually sent; a state it takes that is
+   encoding lossless deltas against the last state it actually sent; a state it takes that is
    due (no simulated link holds it) is encoded and written there and then, never at a timer's next
    tick (on Windows a timer's tick is 15.6 ms unless raised: the server raises it to 1 ms for as
-   long as it runs, `crates/server/src/timer_resolution.rs`). Unchanged byte ranges
-   are omitted. Columns with unchanged row ids compare as whole slices; changed row lists merge
-   by entity id, so an insertion or removal still references the static runs after it. Encoding
-   keeps descriptors per column and borrows pending literals until they are written. A state
-   reaches the writer as a `Cut` (`crates/protocol/src/delta.rs`): the snapshot with where each of
+   long as it runs, `crates/server/src/timer_resolution.rs`). A delta says fields, not
+   bytes (`crates/protocol/src/delta.rs`): which columns changed, which of their rows came, went or
+   changed, which 32-bit words of those, and how far each moved as a whole number, every one of
+   these a binary decision coded in the bits it is worth by a range coder whose contexts learn from
+   the states before (`coder.rs`; what was learned is kept with each state at both ends, so a delta
+   starts from what its baseline's left and a lost state teaches nobody). A whole state is LZ4. A state
+   reaches the writer as a `Cut` (`crates/protocol/src/cut.rs`): the snapshot with where each of
    its sections ends and the view cache's change token for it, made once and shared by reference
    (the writer, a relay and every watcher of a screening hold the same one; nothing parses or
    copies a snapshot again, and a state allocates nothing but its frame). Two sections with one
    token are the same bytes whichever snapshots they are of, so the encoder, which keeps the cut
    of every state it may still be asked to delta against (the last sent, and over WebTransport
-   those awaiting acknowledgement), writes such a section as a copy without reading it and reads
+   those awaiting acknowledgement), writes such a section as unchanged without reading it and reads
    only the rest: about nine sections in ten, half to three quarters of the bytes, go unread
    (`snapshot_bytes_unread_per_s`). A baseline the tokens say nothing of (a restarted cache, a
    snapshot from elsewhere) is read, as before. What goes on the wire is byte for byte what
-   reading everything writes: `integra_protocol::reference` keeps that encoder, and the
-   protocol's tests, and Shinobi Society's netcode test and big-fight bench (`--verify`), encode
-   every state of a fight both ways and compare. Signals are
+   reading everything writes: the protocol's tests, and Shinobi Society's netcode test and big-fight
+   bench (`--verify`), encode every state with its marks and without and compare. Signals are
    queued beside content and never dropped: a state the writer drops hands its signals to the next
    one it writes, and a move drops the waiting ones with the states of the place left.
    Full states start the connection, recover on `Resync` and start
@@ -397,21 +398,22 @@ the hash) of the full path it replaces:
   documents) and under threads sharing one world. Recordings (`hashes.log`) and the journal
   write this hash, so their formats name the definition and data of another is refused.
 
-- **The server's views** (`World::cached_snapshot`, a `ViewCache` per session). A filter that says
-  what it depends on (`SnapshotFilter::hidden`, the entities it refuses, and `component_key`,
-  what else it reads for a column: whom it redacts (`Redaction`), what each owner-only
+- **The server's views** (`World::cached_snapshot`, a `ViewCache` per session). What a client may
+  see is data, not a question asked of every row (`Shown`: whom it is sent nothing of, whom it
+  sees only part of (`Redaction`), what each owner-only
   relation names (`Owners`) and every row it shows otherwise (`Rewrites`, layered so a side's,
   an allegiance's and a viewer's own are each made once; in Shinobi Society scoreboards, warps,
-  monsters' memories and routes, the blanked generator), the same objects a game's `view` makes
-  its world of) gets each column's filtered bytes
-  copied from the cache while the column's stamp and its key are the same and none of its
+  monsters' memories and routes, the blanked generator), the same objects `World::shown` makes
+  the client's world of). So a column is cut by an `and` of its ids' words with those of whoever is
+  out (below), which gives runs of rows that stay, and each run is copied whole. Each column's cut
+  bytes are copied from the cache while its stamp, and what the view does with it, are the same and none of its
   entities was hidden then and is not now or the other way round (a client's visible set
-  changing re-filters only the columns holding the entities that came into or went out of
-  sight). A move clears it. What the views of a group of clients have in common is filtered once
-  for all of them: any one of their filters brings a cache up to the world
-  (`World::view_sections`) and each client's view takes from it every column whose filtered
-  bytes cannot differ from its own (`World::shared_snapshot`: the same hidden entities, the same
-  stamp, the same key), filtering only what is its alone, and marking what it took with the
+  changing cuts again only the columns holding the entities that came into or went out of
+  sight). A move clears it. What the views of a group of clients have in common is cut once
+  for all of them: any one of their views brings a cache up to the world
+  (`World::view_sections`) and each client's view takes from it every column whose
+  bytes cannot differ from its own (`World::shared_snapshot`: the same hidden entities among its rows, the same
+  stamp, the same treatment), cutting only what is its alone, and marking what it took with the
   token the shared cache wrote it under (`SectionMark`: one process-wide counter, so a token
   names the same bytes in every cache). In Shinobi Society the group is a side
   (a battle's team, a party), whose members see what any of them sees.
@@ -433,8 +435,19 @@ the hash) of the full path it replaces:
   reading its bytes again: a column whose stamp is the source's is not touched, the others are
   copied with their stamps and their rows' layout (a join plan cached over rows that did not
   change stays good). The copy is what `World::clone` makes, to the byte and the stamp; it costs
-  what differs, not a world made anew (each column and its rows allocated, every join plan and
-  row index rebuilt on the first replayed tick).
+  what differs, not a world made anew (each column and its rows allocated, every join plan
+  made again on the first replayed tick).
+
+**Where a row is** (`kernel::ranks`, Blood's `ig.kernel` `rows`). A column's rows are in order of
+id but for a tail of those that came late. Of the rows in order it keeps a rank directory: for every
+64 ids in a row a word with a bit for each there is, and how many rows are before them all (Jacobson's
+rank, 1989, with the counts beside the bits as Vigna's rank9 has them), so an id's row is
+one load, a bit test and a population count, and an id a column does not hold is told by the
+bit alone (an entity leaving 33 columns is looked for in each). Two columns meet by an `and` of
+their words, a hidden set goes out of a column by one, and rows that came late are put among the
+others by counting bits rather than comparing ids (a sort of 5,000 random ids is a scan of the bitmap).
+Rows that came late are found by hashing their ids until the step ends, when the schedule
+settles every column (`Schedule::run`), or until a `&mut` walk needs them in order; no copy of a column in order is kept.
 
 **What is worked out from a world goes with it** (`World::derived`, `kernel::derived`). Rules
 keep things they worked out from a world rather than work them out again, and a thing kept by
@@ -489,7 +502,7 @@ below the column. On Shinobi Society's bandwidth bench
 | client: restoring the state | 53.8 µs, 76.7 µs (into a fresh world) | 6.2 µs, 10.0 µs (in place) |
 | client: keeping a predicted tick (two a state) | 2.7 µs, 4.6 µs (`World::snapshot`) | 2.0 µs, 2.8 µs (`World::sections`) |
 | client: confirming a right prediction | 0.6 µs, 1.0 µs (`memcmp`) | 0.7 µs, 1.0 µs (`World::holds`) |
-| server: the writer's delta + LZ4, mean / p95 (village) | 24.2 / 33.7 µs | 18.7 / 23.6 µs |
+| server: the writer's delta + LZ4, mean / p95 (village); coded by field since (step 7: half the bytes) | 24.2 / 33.7 µs | 18.7 / 23.6 µs |
 
 What is left of a view is mostly its sight lines (each candidate near the viewer tested against
 the occluders) and copying the kept bytes into the state: they follow what is

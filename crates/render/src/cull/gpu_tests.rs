@@ -435,3 +435,44 @@ fn levels_picked_on_the_gpu_are_the_cpus() {
         }
     }
 }
+
+/// A set of more instances than a storage binding of the device holds is left to the CPU; one that
+/// fits, in a buffer that has grown past the binding, is culled (as an LOD set's may be, whose runs
+/// are short).
+#[test]
+fn a_set_is_culled_while_a_binding_holds_its_instances() {
+    let instance = size_of::<MeshInstance>();
+    let limit = 3000 * instance;
+    let _held = crate::gpu::tight::Storage::of(limit as u64);
+    let gpu = pollster::block_on(crate::Gpu::headless(1, 1)).expect("opens test adapter");
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let profiler = crate::timing::Profiler::new(device, queue, crate::Tier::High, false);
+    let camera = CullCamera {
+        view: crate::IDENTITY,
+        scale: [1.0; 2],
+        occlusion: false,
+        temporal: false,
+        eye: [0.0; 3],
+        depth_eye: [0.0; 3],
+    };
+    let views = [MeshView::new([[0.0; 4]; 6]); 2];
+    for count in [2900usize, 3001] {
+        let set = InstanceSet::new(
+            ([0.0; 3], 1.0),
+            &vec![MeshInstance { transform: crate::IDENTITY, color: [1.0; 4] }; count],
+        );
+        let mut input = crate::InstanceBuffer::storage(device, "large test instances");
+        input.upload(device, queue, &set.data);
+        assert!(input.buffer.size() > limit as u64, "the buffer has room for more than a binding");
+        let mut culling = Culling::new(device, None);
+        culling.begin(views.len(), false, camera);
+        // Of an LOD set far off: its bound says that few of them are drawn.
+        let levels = CullLevels { bounds: [500, 0, 0, 0], ..CullLevels::whole(count, 3) };
+        let added = culling.add(device, 0, &input.buffer, None, None, &set, levels);
+        assert_eq!(added, (count == 2900).then_some(0), "{count} instances");
+        if added.is_some() {
+            culling.finish(device, queue, &views, crate::SWAY_MARGIN);
+            assert_eq!(frame_of(&culling, device, queue, &profiler).0, [500, 500]);
+        }
+    }
+}

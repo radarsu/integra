@@ -111,14 +111,21 @@ pub(crate) struct Document {
     pub min_width: f32,
     pub fonts: Vec<FontSpec>,
     pub keep_clear: Vec<ZoneSpec>,
+    /// Every icon it draws, once each: those its `icons` name, then those its nodes do
+    /// ([`Source::Path`]).
     pub icons: Vec<String>,
-    pub root: Node,
-    /// How many nodes `root` holds, itself included.
-    pub count: usize,
-    /// Every name the document binds, once each, by [`Bound::slot`].
+    /// Its nodes, depth first from the root.
+    pub nodes: Vec<Node>,
+    /// Every name the document binds, once each, by [`Bound::slot`], and what reads each.
     pub bindings: Vec<String>,
-    /// How many labels it places ([`Label::ordinal`]).
+    pub readers: Vec<Vec<Reader>>,
+    /// How many labels it places ([`Label::ordinal`]), how many texts it has, and how many nodes
+    /// that animate apart (those of one key animate as one).
     pub labels: usize,
+    pub texts: usize,
+    pub states: usize,
+    /// The nodes whose place in the layout values decide: those with `present` or `extent`.
+    pub restyled: Vec<usize>,
 }
 
 /// A node after templates are expanded, with its key for animation state and reports.
@@ -126,41 +133,184 @@ pub(crate) struct Node {
     pub key: String,
     pub spec: NodeSpec,
     pub text: Option<Template>,
-    pub children: Vec<Node>,
-    /// Its place in the tree, depth first from 0 at the root (what a frame keeps per node is
-    /// indexed by it).
-    pub index: usize,
+    /// The place of the first node that is not in its tree: `at + 1..end` are under it, the first
+    /// of them its first child, and the `end` of a child the next child.
+    pub end: usize,
+    /// Its place among the document's texts, if it is one.
+    pub text_ordinal: usize,
+    /// Whose animation state it has.
+    pub state: usize,
+    /// The keep-clear zones it may cover, a bit each in the document's order.
+    pub may_cover: u64,
     /// A label or an obstacle is in its tree, itself included (where placing labels looks).
     pub has_labels: bool,
     /// A text leaf is in its layout subtree, itself included.
     pub has_text: bool,
 }
 
+/// A node that reads a value, and what for.
+#[derive(Clone, Copy)]
+pub(crate) struct Reader {
+    pub node: usize,
+    pub reads: Reads,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reads {
+    /// Its place in the layout: `present`, `extent`, whether it leaves.
+    Layout,
+    /// What its text says.
+    Text,
+    /// How it is painted.
+    Paint,
+}
+
 /// Read and parse the document at `path` and the kits it imports, through `files`.
 pub(crate) fn load(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Document, String> {
     let (spec, root) = expanded(path, files)?;
-    let mut root = build(root, "root".into())?;
-    let mut count = 0;
-    number(&mut root, &mut count);
-    let mut bindings = Vec::new();
-    intern(&mut root, &mut HashMap::new(), &mut bindings);
-    if root.spec.label.is_some() {
+    let mut nodes = Vec::new();
+    build(root, "root".into(), &mut nodes)?;
+    if nodes[0].spec.label.is_some() {
         return Err("root: the root cannot be a label (a label is placed within its parent)".into());
     }
-    let (mut groups, mut labels) = (Vec::new(), 0);
-    number_labels(&mut root, None, &mut groups, &mut labels)?;
-    group_obstacles(&mut root, &groups)?;
-    Ok(Document {
-        count,
-        bindings,
-        labels,
+    let labels = number_labels(&mut nodes)?;
+    let mut doc = Document {
         reference_height: spec.reference_height.max(1.0),
         min_width: spec.min_width.max(0.0),
         fonts: spec.fonts,
         keep_clear: spec.keep_clear,
-        icons: spec.icons,
-        root,
+        icons: Vec::new(),
+        nodes,
+        bindings: Vec::new(),
+        readers: Vec::new(),
+        labels,
+        texts: 0,
+        states: 0,
+        restyled: Vec::new(),
+    };
+    doc.number()?;
+    doc.intern(spec.icons);
+    Ok(doc)
+}
+
+/// The most `keep_clear` zones a document has ([`Node::may_cover`]).
+const MAX_ZONES: usize = 64;
+
+impl Document {
+    /// Give the nodes their states, what they may cover and their places among the texts, and
+    /// find those values restyle.
+    fn number(&mut self) -> Result<(), String> {
+        if self.keep_clear.len() > MAX_ZONES {
+            return Err(format!("more than {MAX_ZONES} `keep_clear` zones"));
+        }
+        // What is under a text is not laid out.
+        let mut laid_out_from = 0;
+        let mut states = HashMap::new();
+        for (at, node) in self.nodes.iter_mut().enumerate() {
+            let next = states.len();
+            node.state = *states.entry(node.key.clone()).or_insert(next);
+            for (zone, clear) in self.keep_clear.iter().enumerate() {
+                if node.spec.may_cover.contains(&clear.name) {
+                    node.may_cover |= 1 << zone;
+                }
+            }
+            if at < laid_out_from {
+                continue;
+            }
+            if node.spec.present.is_some() || node.spec.extent.is_some() {
+                self.restyled.push(at);
+            }
+            if node.text.is_some() {
+                node.text_ordinal = self.texts;
+                self.texts += 1;
+                laid_out_from = node.end;
+            }
+        }
+        self.states = states.len();
+        Ok(())
+    }
+
+    /// Give every binding its slot, the place of its name in `bindings`, and every icon its place
+    /// in `icons`, those `named` first.
+    fn intern(&mut self, named: Vec<String>) {
+        let mut icons = HashMap::new();
+        for src in named {
+            place(src, &mut icons, &mut self.icons);
+        }
+        let (mut slots, mut bindings, mut readers) = (HashMap::new(), Vec::new(), Vec::new());
+        // What is under a text is not laid out, so nothing reads for it.
+        let mut laid_out_from = 0;
+        for (at, node) in self.nodes.iter_mut().enumerate() {
+            if at < laid_out_from {
+                continue;
+            }
+            if node.text.is_some() {
+                laid_out_from = node.end;
+            }
+            if let Some(Source::Path { path, icon }) = &mut node.spec.src
+                && !path.is_empty()
+            {
+                *icon = Some(place(path.clone(), &mut icons, &mut self.icons));
+            }
+            node.each_bound(&mut |bound, reads| {
+                bound.slot = place(bound.name.clone(), &mut slots, &mut bindings);
+                readers.resize_with(bindings.len(), Vec::new);
+                readers[bound.slot].push(Reader { node: at, reads });
+            });
+        }
+        (self.bindings, self.readers) = (bindings, readers);
+    }
+}
+
+/// The place of `name` in `all`, added to its end if it is not there.
+fn place(name: String, places: &mut HashMap<String, usize>, all: &mut Vec<String>) -> usize {
+    *places.entry(name).or_insert_with_key(|name| {
+        all.push(name.clone());
+        all.len() - 1
     })
+}
+
+impl Node {
+    /// Every name the node binds, and what it reads it for.
+    fn each_bound(&mut self, bound: &mut dyn FnMut(&mut Bound, Reads)) {
+        let spec = &mut self.spec;
+        let mut num = |n: &mut Num, reads| {
+            if let Num::Bind(to) = n {
+                bound(to, reads);
+            }
+        };
+        num(&mut spec.opacity, Reads::Paint);
+        num(&mut spec.value, Reads::Paint);
+        for n in [&mut spec.sweep, &mut spec.rotate, &mut spec.reset].into_iter().flatten() {
+            num(n, Reads::Paint);
+        }
+        for n in [&mut spec.at, &mut spec.translate].into_iter().flatten().flatten() {
+            num(n, Reads::Paint);
+        }
+        for n in spec.extent.iter_mut().flatten() {
+            num(n, Reads::Layout);
+        }
+        // What places a label is read as labels are placed, every frame.
+        for n in spec.label.iter_mut().flat_map(|label| &mut label.around) {
+            num(n, Reads::Paint);
+        }
+        if let Some(Source::Bind(to)) = &mut spec.src {
+            bound(to, Reads::Paint);
+        }
+        for cond in [&mut spec.visible, &mut spec.flash, &mut spec.pulse].into_iter().flatten() {
+            bound(&mut cond.bound, Reads::Paint);
+        }
+        if let Some(first) = spec.label.as_mut().and_then(|label| label.first.as_mut()) {
+            bound(&mut first.bound, Reads::Paint);
+        }
+        let leaving = spec.leave.as_mut().and_then(|leave| leave.when.as_mut());
+        for cond in spec.present.iter_mut().chain(leaving) {
+            bound(&mut cond.bound, Reads::Layout);
+        }
+        if let Some(template) = &mut self.text {
+            template.bounds_mut().for_each(|to| bound(to, Reads::Text));
+        }
+    }
 }
 
 /// The tree of the document at `path` as it is laid out: its kits imported, its templates
@@ -212,7 +362,8 @@ fn unfilled(json: &Json) -> Option<&str> {
     }
 }
 
-fn build(json: Json, path: String) -> Result<Node, String> {
+/// Add the node `json`, and what is under it, to `nodes`.
+fn build(json: Json, path: String, nodes: &mut Vec<Node>) -> Result<(), String> {
     let mut spec: NodeSpec = serde_json::from_value(json).map_err(|e| format!("{path}: {e}"))?;
     let key = spec.id.clone().unwrap_or(path);
     let text =
@@ -274,103 +425,65 @@ fn build(json: Json, path: String) -> Result<Node, String> {
     if spec.label.is_some() && spec.obstacle.is_some() {
         return Err(format!("{key}: a label is no obstacle (labels keep clear of one another already)"));
     }
-    let children = std::mem::take(&mut spec.children)
-        .into_iter()
-        .enumerate()
-        .map(|(i, child)| build(child, format!("{key}/{i}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let has_text = text.is_some() || children.iter().any(|child| child.has_text);
-    Ok(Node { key, spec, text, children, index: 0, has_labels: false, has_text })
-}
-
-/// Number the labels in `node`'s tree in the document's order, give each its group's place among
-/// `groups` (a group's first label adds it), and note which nodes hold a label or an obstacle.
-/// `within`: the key of the label it is under, if any (under a label is no label nor obstacle).
-fn number_labels(
-    node: &mut Node,
-    within: Option<&str>,
-    groups: &mut Vec<String>,
-    count: &mut usize,
-) -> Result<(), String> {
-    let spec = &mut node.spec;
-    if let Some(outer) = within.filter(|_| spec.label.is_some() || spec.obstacle.is_some()) {
-        return Err(format!("{}: under label `{outer}`, no node is a label or an obstacle", node.key));
+    let children = std::mem::take(&mut spec.children);
+    let (at, has_text) = (nodes.len(), text.is_some());
+    let below: Vec<(Json, String)> =
+        children.into_iter().enumerate().map(|(i, child)| (child, format!("{key}/{i}"))).collect();
+    let (end, text_ordinal, state, may_cover, has_labels) = (at + 1, 0, 0, 0, false);
+    nodes.push(Node { key, spec, text, end, text_ordinal, state, may_cover, has_labels, has_text });
+    for (child, path) in below {
+        let child_at = nodes.len();
+        build(child, path, nodes)?;
+        nodes[at].has_text |= nodes[child_at].has_text;
     }
-    if let Some(label) = &mut spec.label {
-        label.group.slot = groups.iter().position(|g| *g == label.group.name).unwrap_or_else(|| {
-            groups.push(label.group.name.clone());
-            groups.len() - 1
-        });
-        label.ordinal = *count;
-        *count += 1;
-    }
-    node.has_labels = spec.label.is_some() || spec.obstacle.is_some();
-    let within = within.or_else(|| spec.label.as_ref().map(|_| node.key.as_str()));
-    for child in &mut node.children {
-        number_labels(child, within, groups, count)?;
-        node.has_labels |= child.has_labels;
-    }
+    nodes[at].end = nodes.len();
     Ok(())
 }
 
-/// Give every obstacle in `node`'s tree its group's place among `groups` (those of the labels).
-fn group_obstacles(node: &mut Node, groups: &[String]) -> Result<(), String> {
-    if !node.has_labels {
-        return Ok(());
-    }
-    if let Some(group) = &mut node.spec.obstacle {
-        group.slot = groups
-            .iter()
-            .position(|g| *g == group.name)
-            .ok_or_else(|| format!("{}: an obstacle to labels of group `{}`, and no label is in it", node.key, group.name))?;
-    }
-    node.children.iter_mut().try_for_each(|child| group_obstacles(child, groups))
-}
-
-/// Give every binding under `node` its slot: the place of its name in `bindings`.
-fn intern(node: &mut Node, slots: &mut HashMap<String, usize>, bindings: &mut Vec<String>) {
-    let mut place = |bound: &mut Bound| {
-        bound.slot = *slots.entry(bound.name.clone()).or_insert_with(|| {
-            bindings.push(bound.name.clone());
-            bindings.len() - 1
-        });
-    };
-    let spec = &mut node.spec;
-    let nums = [&mut spec.opacity, &mut spec.value]
-        .into_iter()
-        .chain([&mut spec.sweep, &mut spec.rotate, &mut spec.reset].into_iter().flatten())
-        .chain([&mut spec.at, &mut spec.translate, &mut spec.extent].into_iter().flatten().flatten())
-        .chain(spec.label.iter_mut().flat_map(|label| &mut label.around));
-    for num in nums {
-        if let Num::Bind(bound) = num {
-            place(bound);
+/// Number the labels in the document's order and say how many there are, give each its group's
+/// place among the groups (a group's first label adds it) and each obstacle that of its labels',
+/// and note which nodes hold a label or an obstacle.
+fn number_labels(nodes: &mut [Node]) -> Result<usize, String> {
+    let mut groups: Vec<String> = Vec::new();
+    let mut count = 0;
+    // The label the nodes up to here are under, by its place (under one is no label nor obstacle).
+    let mut within: Option<usize> = None;
+    for at in 0..nodes.len() {
+        within = within.filter(|&outer| at < nodes[outer].end);
+        let spec = &nodes[at].spec;
+        nodes[at].has_labels = spec.label.is_some() || spec.obstacle.is_some();
+        if !nodes[at].has_labels {
+            continue;
+        }
+        if let Some(outer) = within {
+            let (key, outer) = (&nodes[at].key, &nodes[outer].key);
+            return Err(format!("{key}: under label `{outer}`, no node is a label or an obstacle"));
+        }
+        if let Some(label) = &mut nodes[at].spec.label {
+            label.group.slot = groups.iter().position(|g| *g == label.group.name).unwrap_or_else(|| {
+                groups.push(label.group.name.clone());
+                groups.len() - 1
+            });
+            label.ordinal = count;
+            count += 1;
+            within = Some(at);
         }
     }
-    let leaving = spec.leave.as_mut().and_then(|leave| leave.when.as_mut());
-    let first = spec.label.as_mut().and_then(|label| label.first.as_mut());
-    for cond in [&mut spec.visible, &mut spec.present, &mut spec.flash, &mut spec.pulse]
-        .into_iter()
-        .flatten()
-        .chain(leaving)
-        .chain(first)
-    {
-        place(&mut cond.bound);
+    for node in nodes.iter_mut() {
+        if let Some(group) = &mut node.spec.obstacle {
+            group.slot = groups.iter().position(|g| *g == group.name).ok_or_else(|| {
+                format!("{}: an obstacle to labels of group `{}`, and no label is in it", node.key, group.name)
+            })?;
+        }
     }
-    if let Some(template) = &mut node.text {
-        template.bounds_mut().for_each(&mut place);
+    for at in (0..nodes.len()).rev() {
+        let mut child = at + 1;
+        while child < nodes[at].end && !nodes[at].has_labels {
+            nodes[at].has_labels = nodes[child].has_labels;
+            child = nodes[child].end;
+        }
     }
-    for child in &mut node.children {
-        intern(child, slots, bindings);
-    }
-}
-
-/// Number the nodes depth first.
-fn number(node: &mut Node, next: &mut usize) {
-    node.index = *next;
-    *next += 1;
-    for child in &mut node.children {
-        number(child, next);
-    }
+    Ok(count)
 }
 
 /// Expand the node `json` into `out`: a `repeat` into its copies, a `use` into its template, and
@@ -690,7 +803,7 @@ pub(crate) struct NodeSpec {
 
     // icon
     /// A path, or `"$name"`: the icon the value names this frame (one of the document's `icons`).
-    pub src: Option<String>,
+    pub src: Option<Source>,
     /// Icon and image: multiplies their colours.
     pub tint: Option<Color>,
     /// Icon: draw its ink alone, in this colour: each pixel takes it by how dark the picture is
@@ -771,6 +884,25 @@ pub(crate) struct NodeSpec {
     /// Labels of this group keep clear of the node while it is shown: of its rectangle as laid out
     /// and moved (`at`, `translate`). Some label must be in the group.
     pub obstacle: Option<Group>,
+}
+
+/// An icon's file ([`NodeSpec::src`]).
+#[derive(Clone, Debug)]
+pub(crate) enum Source {
+    /// Its place among the document's icons ([`load`] gives it; none for an empty path: no icon).
+    Path { path: String, icon: Option<usize> },
+    /// The icon the value names this frame.
+    Bind(Bound),
+}
+
+impl<'de> Deserialize<'de> for Source {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let path = String::deserialize(d)?;
+        Ok(match path.strip_prefix('$') {
+            Some(name) => Source::Bind(Bound::new(name)),
+            None => Source::Path { path, icon: None },
+        })
+    }
 }
 
 /// What `flash_on` watches the number `flash` names for ([`NodeSpec::flash_on`]).
@@ -1610,7 +1742,7 @@ mod tests {
     fn a_text_wraps_at_its_width_or_else_at_its_most() {
         let at = |style: &str| {
             let doc = format!(r#"{{"root": {{"kind": "text", "text": "a b", "wrap": true, "style": {style}}}}}"#);
-            load("doc.json", &|_| Some(doc.clone().into_bytes())).map(|d| d.root.spec.wraps_at())
+            load("doc.json", &|_| Some(doc.clone().into_bytes())).map(|d| d.nodes[0].spec.wraps_at())
         };
         assert_eq!(at(r#"{"width": 120}"#), Ok(Some(120.0)));
         assert_eq!(at(r#"{"max_width": 90}"#), Ok(Some(90.0)), "as wide as its widest line, broken at 90");
@@ -1654,7 +1786,7 @@ mod tests {
                 "root": {"children": [{"use": "seg", "args": {"n": 2, "k": 3}}]}}"#,
         )]);
         let doc = load("doc.json", &files).unwrap();
-        let seg = &doc.root.children[0].spec;
+        let seg = &doc.nodes[1].spec;
         let present = seg.present.as_ref().unwrap();
         assert_eq!((present.bound.name.as_str(), present.test), ("plate.2.segments", Test::Compare(Compare::Above, 3.0)));
         assert_eq!(seg.visible.as_ref().unwrap().test, Test::Compare(Compare::AtMost, 0.25));
@@ -1684,7 +1816,7 @@ mod tests {
         assert_eq!(children[2]["opacity"], "$pip.1.lit", "its template's arguments name its index");
         assert_eq!(children[3]["style"]["width"], 2, "a string that is the index alone is a number");
         assert!(children[1].get("repeat").is_none());
-        assert_eq!(load("doc.json", &files).unwrap().count, 6);
+        assert_eq!(load("doc.json", &files).unwrap().nodes.len(), 6);
     }
 
     #[test]
@@ -1694,7 +1826,7 @@ mod tests {
         assert_eq!(tree["children"][0]["present"], "$pips > 0");
         assert_eq!(tree["children"][1]["present"], "$pips > 1");
         let doc = load("doc.json", &files).unwrap();
-        assert_eq!(doc.root.children[1].spec.present.as_ref().unwrap().test, Test::Compare(Compare::Above, 1.0));
+        assert_eq!(doc.nodes[2].spec.present.as_ref().unwrap().test, Test::Compare(Compare::Above, 1.0));
     }
 
     #[test]

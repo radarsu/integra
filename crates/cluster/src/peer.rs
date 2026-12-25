@@ -33,7 +33,12 @@ use serde::{Deserialize, Serialize};
 pub enum PeerRequest {
     /// What partition `from`'s rules sent partition `to` (`Hosting::messages`), delivered in its
     /// next tick as `Event::Message`. One way: mail is never answered, and may be lost.
-    Mail { from: String, to: String, body: Vec<u8> },
+    Mail {
+        from: String,
+        to: String,
+        #[serde(with = "integra_kernel::bytes")]
+        body: Vec<u8>,
+    },
     /// Keep a seat in partition `to` for `traveller`, whose client will bring the ticket
     /// answered ([`PeerReply::Admitted`]). Waits while `to` is being built or founded here.
     Admit { to: String, traveller: Traveller },
@@ -63,7 +68,7 @@ pub enum Screened<S = Vec<u8>> {
     /// as a client is sent them (compressed, bounded and checked as the protocol's are).
     Content(Vec<ContentNode>),
     /// The signals of the state to come (`Signals::encode`d batches).
-    Signals(Vec<u8>),
+    Signals(#[serde(with = "integra_kernel::bytes")] Vec<u8>),
     /// The watcher's state. On the link this holds a StateEncoder frame against the previous
     /// successful call for this watch. The sink expands it before coalescing states.
     State(S),

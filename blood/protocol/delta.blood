@@ -1,302 +1,432 @@
-/// A snapshot as instructions that make it of another the client holds, and back. Nothing is lost, and nothing
-/// of the other survives unsaid: a removed entity is gone.
+/// What changed between two snapshots, as numbers rather than bytes.
 ///
-/// Canonical snapshots ([[Cut]]) are compared section by section (the header, the list of entities, each
-/// column's ids and its values), aligned before they are compared: an entity more must not send every later
-/// column again. In a column whose rows are others, each entity's value is compared with its own.
+/// A state goes as what its fields became since one the client holds: which columns changed, which rows of
+/// them, which 32-bit words of those rows, and by how much each, as a whole number (for a float, how many floats
+/// it moved past). Every one of these is a decision an adaptive coder ([[CodeWriter]]) writes in what it is
+/// worth, by what the same field did before ([[Learned]]): a word that never changes costs next to nothing, one
+/// that moves a little each tick the size of its moves. Nothing is lost, and nothing of the other state
+/// survives unsaid.
 ///
-/// The instructions: the snapshot's length, then each its count of bytes shifted left by one, with the low bit
-/// set for a copy. A copy is followed by where it starts, from the end of the copy before, zigzagged; the
-/// others by their bytes. Numbers are varints of at most 32 bits.
+/// This is the layout-aware delta of Quake III and Source (unchanged fields cost a bit, against a baseline the
+/// client acknowledged) with the entropy coding of LZMA and CABAC (binary decisions, each in its own adaptive
+/// context; a number as its length, coded, then its low bits as they are) in place of fixed widths. Over the
+/// bytes a general compressor sees it wins by knowing the fields.
+///
+/// In order: the header's tick and next id; the entities gone and come; then each column, whether it changed,
+/// and if it did, which rows of entities both have went or came, and the rows: a flag for each sixteen, one for
+/// each row, one for each eight words of a long row, one for each word.
+///
+/// Sections with one token ([[Cut]]) are written as unchanged without being read. What is written is the same
+/// either way.
 namespace ig.protocol
 
 /// The largest snapshot a state may hold.
 pub const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024
-/// The largest delta: a literal of one byte costs its instruction too.
-const MAX_DELTA_BYTES: u64 = MAX_SNAPSHOT_BYTES * 2 + 5
 
-/// Equal bytes in a row that are worth a copy. Fewer go with the literals around them, rather than an
-/// instruction for every byte of a number that stayed.
-const WORTH_A_COPY: u64 = 8
+/// The contexts of one word of a row: whether it changed, by whether the word before it did; which way; then
+/// the first three decisions of how far.
+const WORD_CONTEXTS: u64 = 2 + 1 + TOPS
+const TOPS: u64 = 7
+/// Those of the last two decisions of how far, which the words of a column share.
+const LOWS: u64 = 24
 
-/// The instructions of one delta as they are written, in storage kept for the next.
-priv struct Instructions {
-    out: Vec<u8> = []
-    /// The instruction not written yet, as the next may continue it: `pending` bytes from `from` on, of the baseline
-    /// (a copy) or of the new snapshot.
-    pending: u64 = 0
-    from: u64 = 0
-    copying: bool = false
-    /// Where the last copy ended.
-    source: u64 = 0
-    /// Whether to count where literal bytes belong: the column being compared (none: the header or the
-    /// entities), and once its values are, its rows.
+/// The contexts all columns share: the header's words, whether the entities are others, whether the first to
+/// come is older than all there were, and the numbers which rows went and came by. After them one for each
+/// column: whether it changed.
+const HEAD_LOW: u64 = HEAD_WORDS * WORD_CONTEXTS
+const ENTITIES: u64 = HEAD_LOW + LOWS
+const OLDER: u64 = ENTITIES + 1
+const NUMBERS: u64 = OLDER + 1
+const NUMBER: u64 = 64
+const CHANGED: u64 = NUMBERS + 9 * NUMBER
+/// The words of the header a delta says: the tick and the next id. The rest is as it was.
+const HEAD_WORDS: u64 = 4
+const HEAD_FROM: u64 = HEADER - HEAD_WORDS * 4
+
+/// The numbers: how many entities went, how many stayed before each that did; how many came, and how far their
+/// ids are apart (the first's from the last there was); the same of a column's rows, those that came by their
+/// entities' places in the list.
+const ENTITIES_GONE: u64 = 0
+const ENTITY_GONE: u64 = 1
+const ENTITIES_CAME: u64 = 2
+const FIRST_CAME: u64 = 3
+const ENTITY_CAME: u64 = 4
+const ROWS_GONE: u64 = 5
+const ROW_GONE: u64 = 6
+const ROWS_CAME: u64 = 7
+const ROW_CAME: u64 = 8
+
+/// The contexts of a column: whether other entities have it; whether any of sixteen rows changed; whether a row
+/// did, by whether the one before it did; those of a row that came (coded against zeros, all its words alike);
+/// what the words of its rows share; then each word's, and whether any of each eight changed.
+const ROWS: u64 = 0
+const GROUP: u64 = 1
+const ROW: u64 = 2
+const CAME_BLOCK: u64 = 4
+const CAME_WORD: u64 = 5
+const CAME_LOW: u64 = CAME_WORD + WORD_CONTEXTS
+const LOW: u64 = CAME_LOW + LOWS
+const WORDS: u64 = LOW + LOWS
+/// How many rows one flag says are all unchanged, in a column of more.
+const GROUP_ROWS: u64 = 16
+/// How many words, in a row of more than [[LONG]].
+const BLOCK_WORDS: u64 = 8
+const LONG: u64 = 12
+
+/// Where the contexts of a row's words are among its column's: the first's, the way from one word's to the
+/// next's, what they share, and those of its blocks.
+@derive(Copy)
+struct RowContexts { words: u64, word: u64, low: u64, blocks: u64, block: u64 }
+
+/// Those of a row both states have, of `size` bytes.
+priv fn stayed_contexts(size: u64) -> RowContexts {
+    let blocks = WORDS + (size + 3) / 4 * WORD_CONTEXTS
+    RowContexts { words: WORDS, word: WORD_CONTEXTS, low: LOW, blocks, block: 1 }
+}
+
+priv fn came_contexts() -> RowContexts {
+    RowContexts { words: CAME_WORD, word: 0, low: CAME_LOW, blocks: CAME_BLOCK, block: 0 }
+}
+
+/// How many contexts a column whose values are of `size` bytes has.
+priv fn contexts_of(size: u64) -> u64 {
+    let words = (size + 3) / 4
+    WORDS + words * WORD_CONTEXTS + (if words > LONG { (words + BLOCK_WORDS - 1) / BLOCK_WORDS } else { 0 })
+}
+
+/// Word `word` of the row from `row` to `end`; past its end, zeros.
+@inline(always)
+priv fn word_at(bytes: [u8], row: u64, end: u64, word: u64) -> u32 {
+    let at = row + word * 4
+    if at + 4 <= end { return std.bytes.load_u32_le(bytes, at) }
+    let value: u32 = 0
+    for i in at..end { value |= bytes[i].to_u32() << ((i - at) * 8).to_u32() }
+    value
+}
+
+/// The row that came, in [[RowMatch.was]].
+const NEW_ROW: u32 = std.u32.MAX
+
+/// Which rows a column has, of those it had.
+struct RowMatch {
+    /// The ids of the entities that went.
+    entities_gone: Vec<u64> = []
+    /// The rows it had of entities still there.
+    stayed: Vec<u32> = []
+    /// Those of `stayed` that went, by their places in it.
+    gone: Vec<u64> = []
+    /// The ones that came, by their entities' places in the list.
+    came: Vec<u64> = []
+    /// Each of its rows as it was the row numbered so, or [[NEW_ROW]].
+    was: Vec<u32> = []
+}
+
+@inline(always)
+priv fn id_at(bytes: [u8], ids: u64, row: u64) -> u64 { std.bytes.load_u64_le(bytes, ids + row * 8) }
+
+/// Find the rows of `a`, a column of `old`, whose entities are still there.
+fn RowMatch.stay(mut m: RowMatch, old: [u8], a: ColumnSpan) {
+    m.stayed.clear()
+    m.stayed.reserve(a.count)
+    let next: u64 = 0
+    for row in 0..a.count {
+        let id = id_at(old, a.ids, row)
+        while next < m.entities_gone.len() && m.entities_gone[next] < id { next += 1 }
+        if next == m.entities_gone.len() || m.entities_gone[next] != id { m.stayed.push(row.to_u32()) }
+    }
+}
+
+/// The delta of one state as it is written, in storage kept for the next.
+struct Delta {
+    code: CodeWriter = CodeWriter {}
+    rows: RowMatch = RowMatch {}
+    entities_came: Vec<u64> = []
+    /// A row of nothing, which one that came is coded against.
+    zeros: Vec<u8> = []
+    /// What the states before taught, and this one.
+    learned: Learned = Learned {}
+    taught: Taught = Taught {}
     weighs: bool = false
     weights: Weights = Weights {}
-    column: Option<u64> = .None
-    rows: Option<ColumnSpan> = .None
 }
 
-/// Write the instructions that make `cut` of `previous`.
-priv fn write_delta(mut to: Instructions, previous: Cut, cut: Cut) {
-    to.out.clear()
-    to.pending = 0
-    to.source = 0
-    to.column = .None
-    to.rows = .None
+/// Make `d.code.out` what `cut` is besides `previous`, coded as `d.learned` says, which learns from it. False:
+/// these two have no delta (they are not two snapshots of one world), and what was learned is of no use.
+fn Delta.write(mut d: Delta, previous: Cut, cut: Cut) -> bool {
+    d.code.start()
     let (old, new): ([u8], [u8]) = (previous.snapshot, cut.snapshot)
-    put_number(mut to.out, new.len())
-    if to.weighs { weigh_start(mut to.weights, cut) }
-    if previous.marks.len() == 0 || cut.marks.len() == 0 {
-        to.diff(old, new, (0, old.len()), (0, new.len()))
-    } else {
-        let (was, now) = (previous.marks[0], cut.marks[0])
-        to.diff(old, new, (0, HEADER), (0, HEADER))
-        if same_section(was, now) && was.end == now.end {
-            to.unread(new, HEADER, now.end - HEADER)
-        } else {
-            to.diff(old, new, (HEADER, was.end), (HEADER, now.end))
-        }
-        to.diff(old, new, (was.end, was.end + 4), (now.end, now.end + 4))
-        for i in 0..cut.marks.len() - 1 {
-            to.column = .Some(i)
-            to.rows = .None
-            to.section(previous, cut, i)
-        }
+    if previous.marks.len() == 0 || previous.marks.len() != cut.marks.len() { return false }
+    if old[..HEAD_FROM] != new[..HEAD_FROM] { return false }
+    let columns = cut.marks.len() - 1
+    d.learned.fit(columns)
+    if d.weighs { weigh_start(mut d.weights, cut) }
+
+    for word in 0..HEAD_WORDS {
+        let (was, is) = (word_at(old, HEAD_FROM, HEADER, word), word_at(new, HEAD_FROM, HEADER, word))
+        let here = word * WORD_CONTEXTS
+        d.code.bit(mut d.learned.shared[here], is != was)
+        if is != was { put_change(mut d.code, mut d.learned.shared, here + 2, HEAD_LOW, was, is) }
     }
-    to.flush(new)
+
+    let (was, now) = (previous.marks[0], cut.marks[0])
+    let known = same_section(was, now)
+    let others = !known && old[HEADER + 4..was.end] != new[HEADER + 4..now.end]
+    d.rows.entities_gone.clear()
+    d.code.bit(mut d.learned.shared[ENTITIES], others)
+    if others && !d.put_entities(old[HEADER + 4..was.end], new[HEADER + 4..now.end]) { return false }
+    if d.weighs && known { d.weights.unread += now.end - HEADER }
+
+    for column in 0..columns {
+        let (here, there) = (span_of(previous.marks, column), span_of(cut.marks, column))
+        let known = same_section(previous.marks[column + 1], cut.marks[column + 1])
+        let changed = !known && old[here.0..here.1] != new[there.0..there.1]
+        d.code.bit(mut d.learned.shared[CHANGED + column], changed)
+        if d.weighs && known { d.weights.unread += there.1 - there.0 }
+        if !changed { continue }
+        let before = if d.weighs { d.code.told() } else { 0.0 }
+        let .Some(a) = column_at(old, here.0) else { return false }
+        let .Some(b) = column_at(new, there.0) else { return false }
+        if a.end != here.1 || b.end != there.1 || old[a.start..a.ids - 4] != new[b.start..b.ids - 4] { return false }
+        let block = d.taught.learning(mut d.learned, column, contexts_of(b.size))
+        if !d.put_rows(block, old, new, a, b, now.end) { return false }
+        d.put_values(block, old, new, a, b)
+        if d.weighs { d.weights.columns[column].payload = d.code.told() - before }
+    }
+    if d.weighs {
+        d.weights.other = d.code.told()
+        for column in d.weights.columns { d.weights.other -= column.payload }
+    }
+    d.code.finish()
+    true
 }
 
-/// Column `i`.
-priv fn Instructions.section(mut to: Instructions, previous: Cut, cut: Cut, i: u64) {
-    let (old, new): ([u8], [u8]) = (previous.snapshot, cut.snapshot)
-    let there = span_of(cut.marks, i)
-    let b = column_at(new, there.0)
-    if i + 1 >= previous.marks.len() {
-        // The baseline has no such column.
-        if b is .Some(b) && b.end == there.1 {
-            to.literal(new, b.start, b.values - b.start)
-            to.rows = .Some(b)
-            to.literal(new, b.values, b.end - b.values)
-        } else {
-            to.literal(new, there.0, there.1 - there.0)
+/// Which entities went and which came, of the ids `old` and `new`. Both ascend, or there is no delta.
+fn Delta.put_entities(mut d: Delta, old: [u8], new: [u8]) -> bool {
+    let (olds, news) = (old.len() / 8, new.len() / 8)
+    if !ascending(old) || !ascending(new) { return false }
+    d.rows.gone.clear()
+    d.entities_came.clear()
+    let i: u64 = 0
+    for j in 0..news {
+        let id = id_at(new, 0, j)
+        while i < olds && id_at(old, 0, i) < id {
+            d.rows.gone.push(i)
+            i += 1
         }
-        return
+        if i < olds && id_at(old, 0, i) == id { i += 1 } else { d.entities_came.push(id) }
     }
-    let here = span_of(previous.marks, i)
-    if same_section(previous.marks[i + 1], cut.marks[i + 1]) && here.1 - here.0 == there.1 - there.0 {
-        to.unread(new, here.0, here.1 - here.0)
-        return
+    for i in i..olds { d.rows.gone.push(i) }
+    for i in d.rows.gone { d.rows.entities_gone.push(id_at(old, 0, i)) }
+    put_places(mut d.code, mut d.learned.shared, ENTITIES_GONE, ENTITY_GONE, d.rows.gone)
+    let came = d.entities_came.len()
+    put_length_coded(mut d.code, mut d.learned.shared, ENTITIES_CAME, came)
+    if came == 0 { return true }
+    let (first, newest) = (d.entities_came[0], if olds == 0 { 0 } else { id_at(old, 0, olds - 1) })
+    let away = if first < newest { newest - first } else { first - newest }
+    if away >> (NUMBER - 1) != 0 || (d.entities_came[came - 1] - first) >> (NUMBER - 1) != 0 { return false }
+    d.code.bit(mut d.learned.shared[OLDER], first < newest)
+    put_length_coded(mut d.code, mut d.learned.shared, FIRST_CAME, away)
+    for k in 1..came {
+        put_length_coded(mut d.code, mut d.learned.shared, ENTITY_CAME, d.entities_came[k] - d.entities_came[k - 1] - 1)
     }
-    let a = column_at(old, here.0)
-    if a is .Some(a) && b is .Some(b) && a.end == here.1 && b.end == there.1 {
-        // The ids apart from the values, which a row more or less shifts.
-        to.diff(old, new, (a.start, a.values), (b.start, b.values))
-        to.rows = .Some(b)
-        if a.size == b.size && a.count == b.count && old[a.ids..a.values] == new[b.ids..b.values] {
-            to.diff(old, new, (a.values, a.end), (b.values, b.end))
-        } else {
-            to.diff_rows(old, new, a, b)
-        }
-        return
-    }
-    to.diff(old, new, here, there)
+    true
 }
 
-/// Rows merged by entity, each run of rows both have compared as one.
-priv fn Instructions.diff_rows(mut to: Instructions, old: [u8], new: [u8], a: ColumnSpan, b: ColumnSpan) {
-    let (i, j): (u64, u64) = (0, 0)
-    while j < b.count {
-        let id = std.bytes.load_u64_le(new, b.ids + j * 8)
-        while i < a.count && std.bytes.load_u64_le(old, a.ids + i * 8) < id { i += 1 }
-        let both = std.bytes.common_prefix_len(old[a.ids + i * 8..a.values], new[b.ids + j * 8..b.values]) / 8
-        if both == 0 {
-            to.literal(new, b.values + j * b.size, b.size)
-            j += 1
+/// Whether the ids `ids` is of ascend.
+priv fn ascending(ids: [u8]) -> bool {
+    for i in 1..ids.len() / 8 { if id_at(ids, 0, i - 1) >= id_at(ids, 0, i) { return false } }
+    true
+}
+
+/// Which rows of `a` are gone from `b` though their entities are not, and which of `b` came, among the entities
+/// that end at `entities` of `new`; `d.rows.was` is each of `b`'s.
+fn Delta.put_rows(
+    mut d: Delta, block: u64, old: [u8], new: [u8], a: ColumnSpan, b: ColumnSpan, entities: u64,
+) -> bool {
+    d.rows.was.clear()
+    d.rows.was.reserve(b.count)
+    if d.rows.entities_gone.len() == 0 && old[a.ids..a.values] == new[b.ids..b.values] {
+        for row in 0..b.count { d.rows.was.push(row.to_u32()) }
+        d.code.bit(mut d.taught.blocks[block][ROWS], false)
+        return true
+    }
+    if !ascending(old[a.ids..a.values]) || !ascending(new[b.ids..b.values]) { return false }
+    d.rows.stay(old, a)
+    d.rows.gone.clear()
+    d.rows.came.clear()
+    // Where in the list the next that came is looked for.
+    let (next, place): (u64, u64) = (0, 0)
+    let listed = (entities - HEADER - 4) / 8
+    for row in 0..b.count {
+        let id = id_at(new, b.ids, row)
+        while next < d.rows.stayed.len() && id_at(old, a.ids, d.rows.stayed[next].to_u64()) < id {
+            d.rows.gone.push(next)
+            next += 1
+        }
+        if next < d.rows.stayed.len() && id_at(old, a.ids, d.rows.stayed[next].to_u64()) == id {
+            d.rows.was.push(d.rows.stayed[next])
+            next += 1
             continue
         }
-        let (from, at) = (a.values + i * a.size, b.values + j * b.size)
-        to.diff(old, new, (from, from + both * a.size), (at, at + both * b.size))
-        i += both
-        j += both
+        let end = listed
+        while place < end {
+            let mid = place + (end - place) / 2
+            if id_at(new, HEADER + 4, mid) < id { place = mid + 1 } else { end = mid }
+        }
+        if place == listed || id_at(new, HEADER + 4, place) != id { return false }
+        d.rows.came.push(place)
+        d.rows.was.push(NEW_ROW)
+        place += 1
     }
+    for next in next..d.rows.stayed.len() { d.rows.gone.push(next) }
+    let others = d.rows.gone.len() > 0 || d.rows.came.len() > 0
+    d.code.bit(mut d.taught.blocks[block][ROWS], others)
+    if others {
+        put_places(mut d.code, mut d.learned.shared, ROWS_GONE, ROW_GONE, d.rows.gone)
+        put_places(mut d.code, mut d.learned.shared, ROWS_CAME, ROW_CAME, d.rows.came)
+    }
+    true
 }
 
-/// The bytes `there` of `new`, from the bytes `here` of `old`.
-priv fn Instructions.diff(mut to: Instructions, old: [u8], new: [u8], here: (u64, u64), there: (u64, u64)) {
-    let (a, b) = (old[here.0..here.1], new[there.0..there.1])
-    let prefix = std.bytes.common_prefix_len(a, b)
-    to.copied(new, here.0, prefix)
-    if prefix == b.len() && prefix == a.len() { return }
-    // What both end with is copied too when an insertion made the section longer.
-    let suffix = common_suffix_len(a[prefix..], b[prefix..])
-    let end = b.len() - suffix
-    // Up to where both have a byte.
-    let both = std.num.min(end, a.len())
-    let at = prefix
-    while at < end {
-        let start = at
-        if at < both && a[at] == b[at] {
-            at = equal_until(a, b, at + 1, both)
-            let worth = WORTH_A_COPY + (if ig.math.fault("protocol.delta_eight_byte_run_literal") { 1 } else { 0 })
-            if at - start >= worth {
-                to.copied(new, here.0 + start, at - start)
+/// The values of `b`, against those of `a`.
+fn Delta.put_values(mut d: Delta, block: u64, old: [u8], new: [u8], a: ColumnSpan, b: ColumnSpan) {
+    let size = b.size
+    if size == 0 { return }
+    if d.zeros.len() < size { d.zeros.resize_u8(size, 0) }
+    let (stay, came) = (stayed_contexts(size), came_contexts())
+    let grouped = b.count > GROUP_ROWS
+    let before: u64 = 0
+    let first: u64 = 0
+    while first < b.count {
+        let end = std.num.min(first + GROUP_ROWS, b.count)
+        let (changed, all_new) = changes(old, new, a, b, d.rows.was, first, end)
+        let told = true
+        if grouped && !all_new {
+            told = changed != 0
+            d.code.bit(mut d.taught.blocks[block][GROUP], told)
+        }
+        for row in first..end {
+            let was = d.rows.was[row]
+            let is = b.values + row * size
+            let start = if d.weighs && d.weights.by_entity { d.code.told() } else { 0.0 }
+            if was == NEW_ROW {
+                put_row(mut d.code, mut d.taught.blocks[block], came, d.zeros, 0, new, is, size)
             } else {
-                to.literal(new, there.0 + start, at - start)
+                if !told { continue }
+                let moved = changed >> (row - first).to_u32() & 1 != 0
+                d.code.bit(mut d.taught.blocks[block][ROW + before], moved)
+                before = if moved { 1 } else { 0 }
+                if !moved { continue }
+                let from = a.values + was.to_u64() * size
+                put_row(mut d.code, mut d.taught.blocks[block], stay, old, from, new, is, size)
             }
-        } else {
-            at = changed_until(a, b, at + 1, both, end)
-            to.literal(new, there.0 + start, at - start)
+            if d.weighs && d.weights.by_entity {
+                let entity = ig.kernel.EntityId { raw: id_at(new, b.ids, row) }
+                d.weights.entities.push((entity, d.code.told() - start))
+            }
+        }
+        first = end
+    }
+}
+
+/// Which of the rows of `b` from `first` to `end`, each as it was in `a` the row `was` says, are not what they
+/// were: a bit each; and whether all of them came.
+priv fn changes(
+    old: [u8], new: [u8], a: ColumnSpan, b: ColumnSpan, was: [u32], first: u64, end: u64,
+) -> (u32, bool) {
+    // Rows that lay side by side are compared as one, as most are as they were.
+    let (run, all_new) = (true, true)
+    for row in first..end {
+        if was[row] != NEW_ROW { all_new = false }
+        if was[row] == NEW_ROW || was[row].to_u64() != was[first].to_u64() + (row - first) { run = false }
+    }
+    let size = b.size
+    if run {
+        let from = a.values + was[first].to_u64() * size
+        if old[from..from + (end - first) * size] == new[b.values + first * size..b.values + end * size] {
+            return (0, false)
         }
     }
-    to.copied(new, here.0 + a.len() - suffix, suffix)
-}
-
-/// The first place from `from` on, below `end`, where `a` and `b` differ, or `end`.
-@inline
-priv fn equal_until(a: [u8], b: [u8], from: u64, end: u64) -> u64 {
-    let at = from
-    while at + 8 <= end {
-        let x = std.bytes.load_u64_le(a, at) ^ std.bytes.load_u64_le(b, at)
-        if x != 0 { return at + x.trailing_zeros() / 8 }
-        at += 8
-        // A long run: many bytes at a time.
-        if at - from == 64 { return at + std.bytes.common_prefix_len(a[at..end], b[at..end]) }
+    let changed: u32 = 0
+    for row in first..end {
+        if was[row] == NEW_ROW { continue }
+        let (from, is) = (a.values + was[row].to_u64() * size, b.values + row * size)
+        if old[from..from + size] != new[is..is + size] { changed |= 1u32 << (row - first).to_u32() }
     }
-    while at < end && a[at] == b[at] { at += 1 }
-    at
+    (changed, all_new)
 }
 
-/// After a byte that changed at `from - 1`: past the last one that did before [[WORTH_A_COPY]] equal ones, or
-/// before `end`. Past `both` there is nothing to be equal to.
-@inline
-priv fn changed_until(a: [u8], b: [u8], from: u64, both: u64, end: u64) -> u64 {
-    let changed = from
-    while changed + 8 <= both {
-        let x = std.bytes.load_u64_le(a, changed) ^ std.bytes.load_u64_le(b, changed)
-        if x == 0 { return changed }
-        changed += 8 - x.leading_zeros() / 8
+/// `value`, below 2^63, as its length and the bits below its first.
+priv fn put_length_coded(mut w: CodeWriter, mut shared: Vec<u16>, kind: u64, value: u64) {
+    let tree = NUMBERS + kind * NUMBER
+    let length = 64 - value.leading_zeros()
+    let node: u64 = 1
+    for i in 0u32..6 {
+        let yes = length >> (5 - i).to_u64() & 1 != 0
+        w.bit(mut shared[tree + node], yes)
+        node = node * 2 + (if yes { 1 } else { 0 })
     }
-    let at = changed
-    while at < end && at - changed < 8 {
-        if at >= both || a[at] != b[at] { changed = at + 1 }
-        at += 1
+    let below = if length > 0 { (length - 1).to_u32() } else { 0 }
+    if below > 32 {
+        below -= 32
+        w.raw((value >> 32 & ((1u64 << below.to_u64()) - 1)).to_u32(), below)
+        below = 32
     }
-    changed
+    if below > 0 { w.raw((value & ((1u64 << below.to_u64()) - 1)).to_u32(), below) }
 }
 
-/// How many bytes both end with.
-priv fn common_suffix_len(a: [u8], b: [u8]) -> u64 {
-    let n = std.num.min(a.len(), b.len())
-    let same: u64 = 0
-    while n - same >= 32 {
-        let x = std.simd.u8x32.load(a, a.len() - same - 32)
-        let differ = (x != std.simd.u8x32.load(b, b.len() - same - 32)).bitmask()
-        if differ != 0 { return same + differ.leading_zeros().to_u64() }
-        same += 32
-    }
-    while same < n && a[a.len() - same - 1] == b[b.len() - same - 1] { same += 1 }
-    same
-}
-
-/// A copy of a section its marks tell unchanged: none of it was read.
-priv fn Instructions.unread(mut to: Instructions, new: [u8], from: u64, len: u64) {
-    if to.weighs { to.weights.unread += len }
-    to.copied(new, from, len)
-}
-
-@inline
-priv fn Instructions.copied(mut to: Instructions, new: [u8], from: u64, len: u64) { to.add(new, true, from, len) }
-
-@inline
-priv fn Instructions.literal(mut to: Instructions, new: [u8], from: u64, len: u64) {
-    if to.weighs { to.weigh(new, from, len) }
-    to.add(new, false, from, len)
-}
-
-priv fn Instructions.weigh(mut to: Instructions, new: [u8], from: u64, len: u64) {
-    if to.column is .Some(i) { to.weights.columns[i].literal += len } else { to.weights.other += len }
-    if to.weights.by_entity && to.rows is .Some(rows) { weigh_rows(mut to.weights, new, rows, from, len) }
-}
-
-@inline
-priv fn Instructions.add(mut to: Instructions, new: [u8], copying: bool, from: u64, len: u64) {
-    if len == 0 { return }
-    if to.pending > 0 && to.copying == copying && to.from + to.pending == from {
-        to.pending += len
-        return
-    }
-    to.flush(new)
-    to.pending = len
-    to.from = from
-    to.copying = copying
-}
-
-priv fn Instructions.flush(mut to: Instructions, new: [u8]) {
-    let (from, len) = (to.from, to.pending)
-    to.pending = 0
-    if len == 0 { return }
-    if to.copying {
-        put_number(mut to.out, len * 2 + 1)
-        put_number(mut to.out, if from >= to.source { (from - to.source) * 2 } else { (to.source - from) * 2 - 1 })
-        to.source = from + len
-    } else {
-        put_number(mut to.out, len * 2)
-        to.out.push_bytes(new[from..from + len])
+/// How many places `places` (ascending) are, and how many are passed over before each.
+priv fn put_places(mut w: CodeWriter, mut shared: Vec<u16>, count: u64, each: u64, places: [u64]) {
+    put_length_coded(mut w, mut shared, count, places.len())
+    let next: u64 = 0
+    for place in places {
+        put_length_coded(mut w, mut shared, each, place - next)
+        next = place + 1
     }
 }
 
-/// Append to `out` the snapshot `delta` makes of `previous`.
-priv fn apply_delta(previous: [u8], delta: [u8], mut out: Vec<u8>) fails { DecodeError } {
-    let at: u64 = 0
-    let len = take_number(delta, mut at)?
-    if len > MAX_SNAPSHOT_BYTES { fail DecodeError { why: "snapshot too large" } }
-    out.reserve(len)
-    let (left, source) = (len, 0u64)
-    while at < delta.len() {
-        let op = take_number(delta, mut at)?
-        let count = op >> 1
-        if count == 0 || count > left { fail DecodeError { why: "invalid delta length" } }
-        left -= count
-        if op & 1 == 0 {
-            if count > delta.len() - at { fail DecodeError { why: "truncated delta literal" } }
-            out.push_bytes(delta[at..at + count])
-            at += count
-            continue
+/// The row at `to` of `new`, against the one at `from` of `old`.
+priv fn put_row(
+    mut w: CodeWriter, mut contexts: Vec<u16>, at: RowContexts, old: [u8], from: u64, new: [u8], to: u64, size: u64,
+) {
+    let words = (size + 3) / 4
+    let (before, first): (u64, u64) = (0, 0)
+    while first < words {
+        let end = std.num.min(first + BLOCK_WORDS, words)
+        if words > LONG {
+            let last = std.num.min(end * 4, size)
+            let changed = old[from + first * 4..from + last] != new[to + first * 4..to + last]
+            w.bit(mut contexts[at.blocks + first / BLOCK_WORDS * at.block], changed)
+            if !changed {
+                first = end
+                continue
+            }
         }
-        let skip = take_number(delta, mut at)?
-        let back = if skip & 1 == 1 { (skip + 1) / 2 } else { 0 }
-        if back > source { fail DecodeError { why: "negative delta reference" } }
-        let from = source - back + (if back == 0 { skip / 2 } else { 0 })
-        if from > previous.len() || count > previous.len() - from {
-            fail DecodeError { why: "invalid delta reference" }
+        for word in first..end {
+            let (was, is) = (word_at(old, from, from + size, word), word_at(new, to, to + size, word))
+            let here = at.words + word * at.word
+            w.bit(mut contexts[here + before], is != was)
+            before = if is != was { 1 } else { 0 }
+            if is != was { put_change(mut w, mut contexts, here + 2, at.low, was, is) }
         }
-        out.push_bytes(previous[from..from + count])
-        source = from + count
+        first = end
     }
-    if left != 0 { fail DecodeError { why: "incomplete delta" } }
 }
 
-@inline
-priv fn put_number(mut out: Vec<u8>, n: u64) {
-    let left = n
-    while left > 128 || left == 128 && !ig.math.fault("protocol.varint_128_one_byte") {
-        out.push((left & 127 | 128).to_u8())
-        left >>= 7
+/// How far `is` is from `was`, which it is not: which way, how long the distance is, and what is below its first
+/// bit. `here`: the contexts of the way and of the length's first decisions.
+@inline @overflow(wrap)
+priv fn put_change(mut w: CodeWriter, mut contexts: Vec<u16>, here: u64, low: u64, was: u32, is: u32) {
+    let by = is - was
+    let back = by >= 0x8000_0000
+    let far = if back { was - is } else { by }
+    w.bit(mut contexts[here], back)
+    let below = 31 - far.leading_zeros()
+    let node: u64 = 1
+    for i in 0u32..5 {
+        let yes = below >> (4 - i) & 1 != 0
+        w.bit(mut contexts[if node <= TOPS { here + node } else { low + node - TOPS - 1 }], yes)
+        node = node * 2 + (if yes { 1 } else { 0 })
     }
-    out.push(left.to_u8())
-}
-
-@inline
-priv fn take_number(bytes: [u8], mut at: u64) -> u64 fails { DecodeError } {
-    let (n, shift): (u64, u64) = (0, 0)
-    loop {
-        if at >= bytes.len() { fail DecodeError { why: "truncated delta" } }
-        let byte = bytes[at].to_u64()
-        at += 1
-        if shift == 28 && byte > 15 { fail DecodeError { why: "delta integer overflow" } }
-        n |= (byte & 127) << shift
-        if byte < 128 { return n }
-        shift += 7
-    }
+    if below > 0 { w.raw(far & ((1u32 << below) - 1), below) }
 }

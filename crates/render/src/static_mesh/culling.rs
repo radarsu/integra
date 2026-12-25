@@ -20,7 +20,7 @@ pub(super) enum Plan {
 /// cluster tree or copying a frustum into every placement's cache.
 pub(super) struct Singles {
     spheres: Vec<[f32; 4]>,
-    masks: Vec<u16>,
+    masks: Vec<[u16; 4]>,
     pub(super) buffer: InstanceBuffer<MeshInstance>,
     pub(super) placements: Vec<MeshInstance>,
     changed: Vec<Range<u32>>,
@@ -70,10 +70,15 @@ impl Singles {
         }
         self.changed.clear();
         self.masks.clear();
-        self.masks.resize(self.spheres.len(), 0);
-        for (v, view) in views.iter().enumerate() {
-            view.mark(&self.spheres, &mut self.masks, 1 << v, SWAY_MARGIN);
-        }
+        let (packets, rest) = self.spheres.as_chunks::<4>();
+        let last = padded(rest).map(|four| four.map(|s| *s));
+        let seen = |four: [[f32; 4]; 4]| seen_by(views, u16::MAX, &Spheres::of(four), SWAY_MARGIN);
+        self.masks.extend(packets.iter().copied().chain(last).map(seen));
+    }
+
+    /// Whether view `v` sees placement `slot`.
+    fn seen(&self, slot: usize, v: usize) -> bool {
+        self.masks[slot / 4][slot % 4] >> v & 1 != 0
     }
 }
 
@@ -133,7 +138,7 @@ impl StaticMeshes {
                         let start = self.buckets.len();
                         self.view_cull.cull(
                             instances,
-                            |i| instance_sphere(i, bounds),
+                            |four| Spheres::of_instances(four, bounds),
                             views,
                             allowed,
                             &mut self.packed,
@@ -361,7 +366,7 @@ impl StaticMeshes {
                         }
                         let whole = |set: &InstanceSet| v == 0 && whole(shading, mesh, set.fades, set.root);
                         if let Plan::Single(slot) = self.plans[index] {
-                            if self.singles.masks[slot] & (1 << seen) != 0 {
+                            if self.singles.seen(slot, seen) {
                                 let start = slot as u32;
                                 let solid = v == 0 && self.retained[id.0].as_ref().is_some_and(|r| whole(&r.set));
                                 list.push(Draw { mesh, source: Source::Single(id.0), range: start..start + 1, solid });
@@ -376,11 +381,7 @@ impl StaticMeshes {
                             let seen = match &r.lods {
                                 // An LOD set's level: one of the clusters that may hold it.
                                 Some(lod) => lod.seen_at(&r.set, lod.draws[draw].0, view, SWAY_MARGIN),
-                                None => r
-                                    .set
-                                    .clusters
-                                    .iter()
-                                    .any(|c| view.classify((c.sphere.0, c.sphere.1 + SWAY_MARGIN)).is_some()),
+                                None => view.sees_any(&r.set.clusters, SWAY_MARGIN),
                             };
                             if culling.bound(set, draw) == 0 || !seen {
                                 continue;

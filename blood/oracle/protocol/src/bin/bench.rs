@@ -75,9 +75,9 @@ fn time(name: &str, mut f: impl FnMut()) {
     println!("{name:<24} {best:9.2} µs");
 }
 
-fn encode(name: &str, marked: bool, how: StateCompression, whole: bool) {
+fn encode(name: &str, marked: bool, whole: bool) {
     let cuts = cuts(marked);
-    let mut e = StateEncoder::new(how);
+    let mut e = StateEncoder::default();
     let mut i = 0;
     time(name, || {
         if whole { e.reset(); }
@@ -86,8 +86,8 @@ fn encode(name: &str, marked: bool, how: StateCompression, whole: bool) {
     });
 }
 
-fn decode_all(name: &str, how: StateCompression) {
-    let mut e = StateEncoder::new(how);
+fn decode_all(name: &str) {
+    let mut e = StateEncoder::default();
     let messages: Vec<Vec<u8>> = cuts(true).iter().map(|c| e.encode_cut(c, Head::default(), &[], None)).collect();
     println!("{name}: {} bytes", messages.iter().map(Vec::len).sum::<usize>());
     let mut decoder = StateDecoder::default();
@@ -100,11 +100,8 @@ fn decode_all(name: &str, how: StateCompression) {
 }
 
 fn main() {
-    encode("encode", true, StateCompression::Lz4, false);
-    encode("encode_plain", true, StateCompression::None, false);
-    encode("encode_unmarked", false, StateCompression::Lz4, false);
-    encode("encode_unmarked_plain", false, StateCompression::None, false);
-    encode("encode_whole", true, StateCompression::Lz4, true);
-    decode_all("decode", StateCompression::Lz4);
-    decode_all("decode_plain", StateCompression::None);
+    encode("encode", true, false);
+    encode("encode_unmarked", false, false);
+    encode("encode_whole", true, true);
+    decode_all("decode");
 }

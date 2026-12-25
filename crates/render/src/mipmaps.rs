@@ -332,8 +332,9 @@ mod tests {
     use super::*;
 
     // Independent continuous-area reference, in f64. In particular it centers integer normal
-    // bytes before summing, so perfectly opposing normals have no invented direction.
-    fn reference(bytes: &[u8], w: u32, h: u32, map: usize) -> Vec<u8> {
+    // bytes before summing, so perfectly opposing normals have no invented direction. The surface
+    // map (2) is widened by how far `normals` part under each texel.
+    fn reference(bytes: &[u8], normals: &[u8], w: u32, h: u32, map: usize) -> Vec<u8> {
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         let mut out = Vec::new();
         for y in 0..nh {
@@ -342,6 +343,7 @@ mod tests {
                 let (top, bottom) = (y as f64 * h as f64 / nh as f64, (y + 1) as f64 * h as f64 / nh as f64);
                 let mut sum = [0.0f64; 4];
                 let mut weight = 0.0;
+                let (mut mean, mut lengths) = ([0.0f64; 3], 0.0);
                 for sy in top.floor() as u32..bottom.ceil() as u32 {
                     for sx in left.floor() as u32..right.ceil() as u32 {
                         let a = (right.min(sx as f64 + 1.0) - left.max(sx as f64))
@@ -358,6 +360,10 @@ mod tests {
                             };
                             sum[c] += v * a;
                         }
+                        let n: [f64; 3] =
+                            std::array::from_fn(|c| normals[((sy * w + sx) * 4) as usize + c] as f64 * 2.0 - 255.0);
+                        (0..3).for_each(|c| mean[c] += n[c] * a);
+                        lengths += n.iter().map(|v| v * v).sum::<f64>().sqrt() * a;
                         weight += a;
                     }
                 }
@@ -371,6 +377,10 @@ mod tests {
                     for v in &mut sum {
                         *v /= weight;
                     }
+                }
+                if map == 2 {
+                    let agree = mean.iter().map(|v| v * v).sum::<f64>().sqrt() / lengths;
+                    sum[1] = integra_model::tiers::widened(sum[1], agree);
                 }
                 if map == 0 {
                     for v in &mut sum[..3] {
@@ -460,8 +470,9 @@ mod tests {
                     let (mut w, mut h) = (width, height);
                     let mut total = (width * height * 4) as u64;
                     for level in 1..width.max(height).ilog2() + 1 {
+                        let normals = previous[1].clone();
                         for map in 0..3 {
-                            let expected = reference(&previous[map], w, h, map);
+                            let expected = reference(&previous[map], &normals, w, h, map);
                             let actual = read(device, queue, &textures[map], level);
                             let error = actual.iter().zip(expected).map(|(a, b)| a.abs_diff(b)).max().unwrap();
                             assert!(

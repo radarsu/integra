@@ -56,49 +56,53 @@ pub fn Evolve.grow(
     let sim = simulate(spec, shaped, relief, field.frame.cell * c.to_f32(), { k =>
         (floor is .Some(f) && f.data[k] <= 0.0) || (keep is .Some(g) && g.data[k])
     })
+    let lattice = sim.descent.lattice
     let beds: Option<Beds> = if spec.strata is .Some(s) {
-        .Some(s.beds(shaped, sim.dx, field.frame.origin, seed))
+        .Some(s.beds(lattice, sim.dx, field.frame.origin, seed))
     } else {
         .None
     }
-    let glaciers = no_glaciers(if spec.ice is .Some(_) { shaped.len() } else { 0 })
+    let glaciers = glaciers_over(lattice)
     let before: Vec<f32> = []
+    let grown = shaped.clone()
     for step in 0..spec.steps {
         let last = step + 1 == spec.steps
         let refresh = step % FILL_EVERY == 0
-        if refresh { if climate is .Some(c) { sim.rain = c.rain(sim.land, sim.dx) } }
-        if last { if spec.ice is .Some(ice) { if ice.tarns { before = sim.land.data.clone() } } }
+        if refresh {
+            if climate is .Some(c) {
+                lattice.unframed(sim.h, mut grown.data)
+                sim.rain = lattice.framed(c.rain(grown, sim.dx), 1.0)
+            }
+        }
+        if last { if spec.ice is .Some(ice) { if ice.tarns { before = sim.h.clone() } } }
         sim.rise()
-        if beds is .Some(b) { b.wear(sim.land.data, mut sim.hardness) }
+        if beds is .Some(b) { b.wear(sim.h, mut sim.hardness) }
         sim.creep_down()
         sim.route(refresh || last)
         sim.accumulate()
         sim.incise()
         if spec.ice is .Some(ice) {
-            if step % ICE_EVERY == 0 {
-                settle_ice(mut glaciers, ice, sim.land, sim.dx, sim.order, sim.receiver, sim.rain)
-            }
+            if step % ICE_EVERY == 0 { settle_ice(mut glaciers, ice, sim.h, sim.dx, sim.descent, sim.rain) }
             sim.scour(ice.scour * sim.dt, glaciers.depth)
         }
     }
     // Tarns: the hollows the ice scoured since the last filling, left open where it lay.
-    for k in 0..before.len() {
-        if glaciers.depth[k] > 1.0 { sim.land.data[k] = min(sim.land.data[k], before[k]) }
-    }
+    for k in 0..before.len() { if glaciers.depth[k] > 1.0 { sim.h[k] = min(sim.h[k], before[k]) } }
+    lattice.unframed(sim.h, mut grown.data)
 
     // Rescaled to the shape's relief: the uplift sets where the land is high, the processes how. Round held ground the
     // land is what it rose less what wore away, so it meets it.
     if !held {
-        let grown = span_of(sim.land.data)
-        let scale = if grown.high - grown.low > 1e-6 { (relief.high - relief.low) / (grown.high - grown.low) } else { 0.0 }
-        for h in mut sim.land.data { h = relief.low + (h - grown.low) * scale }
+        let span = span_of(grown.data)
+        let scale = if span.high - span.low > 1e-6 { (relief.high - relief.low) / (span.high - span.low) } else { 0.0 }
+        for h in mut grown.data { h = relief.low + (h - span.low) * scale }
     }
 
     // Back onto the map, with the shape's detail finer than the simulation's cells on top.
     let weights = Vec.from_fn(c, { k => catmull_rom_weights(k.to_f32() / c.to_f32()) })
     let nx = field.frame.nx
     let across_shape = shaped.stretch(nx, weights)
-    let across_land = sim.land.stretch(nx, weights)
+    let across_land = grown.stretch(nx, weights)
     let shape: Vec<f32> = Vec.filled(nx, 0.0)
     let land: Vec<f32> = Vec.filled(nx, 0.0)
     for j in 0..field.frame.nz {
@@ -157,17 +161,92 @@ priv fn catmull_rom_weights(t: f32) -> [f32; 4] {
     ]
 }
 
-/// The landscape under evolution, with its working space.
+/// A grid whose samples all have eight neighbours: the map's rows with a rim round them, and on their right as much more
+/// as makes whole runs of [[LANES]] of them. What lies outside the map is for whoever works on it to choose, so that no
+/// edge needs a case of its own.
+@derive(Copy)
+priv struct Lattice {
+    nx: u64
+    nz: u64
+    /// From a sample to the one below it.
+    stride: u64
+}
+
+priv fn lattice_of(nx: u64, nz: u64) -> Lattice { Lattice { nx, nz, stride: whole_lanes(nx) + 2 } }
+
+/// Samples in all, those outside the map among them, in whole runs of [[LANES]].
+priv fn lattice_len(l: Lattice) -> u64 { whole_lanes(l.stride * (l.nz + 2)) }
+
+/// Where row `j` of the map starts.
+@inline @overflow(wrap) priv fn lattice_row(l: Lattice, j: u64) -> u64 { (j + 1) * l.stride + 1 }
+
+/// The map's `values`, row by row, with `outside` round them.
+priv fn Lattice.framed(l: Lattice, values: [f32], outside: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(lattice_len(l), outside)
+    for j in 0..l.nz { copy(values, j * l.nx, mut out, lattice_row(l, j), l.nx) }
+    out
+}
+
+/// The map's own of `values`, row by row, into `out`.
+priv fn Lattice.unframed(l: Lattice, values: [f32], mut out: Vec<f32>) {
+    for j in 0..l.nz { copy(values, lattice_row(l, j), mut out, j * l.nx, l.nx) }
+}
+
+/// `count` values from the `at`-th of `from` on into `out`, from its `to`-th on.
+@inline(always)
+priv fn copy(from: [f32], at: u64, mut out: Vec<f32>, to: u64, count: u64) {
+    let _ = std.slice.copy_from(mut out.slice_mut(to, to + count), from[at..at + count])
+}
+
+/// Set the whole rim to `rim`.
+priv fn Lattice.set_rim(l: Lattice, mut values: [f32], rim: f32) {
+    let last = lattice_row(l, l.nz) - 1
+    for i in 0..l.stride {
+        values[i] = rim
+        values[last + i] = rim
+    }
+    for j in 0..l.nz {
+        values[lattice_row(l, j) - 1] = rim
+        values[lattice_row(l, j) + l.nx] = rim
+    }
+}
+
+/// Set the rim to the map's sample beside each of its own (but for the four corners).
+priv fn Lattice.carry_on(l: Lattice, mut values: [f32]) {
+    let (top, bottom) = (lattice_row(l, 0), lattice_row(l, l.nz - 1))
+    for i in 0..l.nx {
+        values[top - l.stride + i] = values[top + i]
+        values[bottom + l.stride + i] = values[bottom + i]
+    }
+    for j in 0..l.nz {
+        let row = lattice_row(l, j)
+        values[row - 1] = values[row]
+        values[row + l.nx] = values[row + l.nx - 1]
+    }
+}
+
+/// The lowest and highest of the map's own of `values`.
+priv fn lattice_span(l: Lattice, values: [f32]) -> Range {
+    let span = Range { low: std.f32.INFINITY, high: std.f32.NEG_INFINITY }
+    for j in 0..l.nz {
+        let row = span_of(values[lattice_row(l, j)..lattice_row(l, j) + l.nx])
+        span = Range { low: min(span.low, row.low), high: max(span.high, row.high) }
+    }
+    span
+}
+
+/// The landscape under evolution, with its working space, on a [[Lattice]].
 priv struct Simulation {
-    /// Ground height.
-    land: Grid<f32>
     /// Metres between samples.
     dx: f32
-    /// What each sample rises by in a step (the whole run is one unit of time), 0 at the outlets.
-    uplift: Vec<f32>
-    /// Where water leaves the land: held at their height, never uplifted. Per sample, and all of them in order.
-    outlet: Vec<bool>
-    outlets: Vec<u32>
+    /// Ground height; no end of it outside the map, so nothing drains there.
+    h: Vec<f32>
+    /// What each sample rises by in a step (the whole run is one unit of time), 0 where water leaves the land.
+    lift: Vec<f32>
+    /// All ones where the land may change; 0 where water leaves it (held at its height, never uplifted) and outside.
+    drains: Vec<i32>
+    /// How many samples water leaves the land at.
+    outlets: u64
     dt: f32
     erodibility: f32
     /// `D·dt/dx²` per creep pass, and how many passes a step takes.
@@ -175,23 +254,16 @@ priv struct Simulation {
     creep_passes: u64
     /// The rise a filled pit's samples take over the one they drain to, so every flat drains.
     epsilon: f32
-    /// Drainage order (outlets first: every sample after the one its water runs to), each sample's receiver and the
-    /// distance to it, and the area it drains, m².
-    order: Vec<u32>
-    receiver: Vec<u32>
-    distance: Vec<f32>
+    descent: Descent
+    /// The area each sample drains, m².
     area: Vec<f32>
-    /// The first sample draining straight into each sample, and the next one draining to where each drains ([[NOWHERE]]:
-    /// none), in row order.
-    donor: Vec<u32>
-    beside: Vec<u32>
     /// Erodibility factor per sample (1: soft; the strata's contrast in hard beds).
     hardness: Vec<f32>
     /// Rain per sample relative to the mean (1 everywhere without a climate).
     rain: Vec<f32>
-    scratch: Vec<f32>
-    /// The ground on a grid wider by a sample all round and to whole rows of eight, its border at infinity.
-    wide: Vec<f32>
+    /// The ground a creep pass makes.
+    crept: Vec<f32>
+    flood: Flood
 }
 
 /// The land at the start of its run: `held` samples as shaped, the rest at a share of their uplift.
@@ -215,257 +287,424 @@ priv fn simulate(spec: Evolve, shaped: Grid<f32>, relief: Range, dx: f32, held: 
             land[k] = h[k]
         }
     }
-    let outlets: Vec<u32> = []
-    for k in 0..n { if outlet[k] { outlets.push(k.to_u32()) } }
     let dt = 1.0 / spec.steps.to_f32()
     let stability = spec.diffusion * spec.diffusion * dt / (dx * dx)
     let passes = (stability / 0.2).floor().to_u64() + 1
-    let none: Vec<f32> = Vec.filled(n, 0.0)
-    let one: Vec<f32> = Vec.filled(n, 1.0)
+    let lift = Vec.from_fn(n, { k => if outlet[k] { 0.0 } else { (h[k] - relief.low) * dt } })
+    let lattice = lattice_of(shaped.nx, shaped.nz)
+    let drains: Vec<i32> = Vec.filled(lattice_len(lattice), 0)
+    let outlets: u64 = 0
+    for k in 0..n { if outlet[k] { outlets += 1 } else { drains[lattice_row(lattice, k / shaped.nx) + k % shaped.nx] = -1 } }
+    let none: Vec<f32> = Vec.filled(lattice_len(lattice), 0.0)
+    let one: Vec<f32> = Vec.filled(lattice_len(lattice), 1.0)
     Simulation {
-        land: Grid { nx: shaped.nx, nz: shaped.nz, data: land }, dx, uplift: Vec.from_fn(n, { k => if outlet[k] { 0.0 } else { (h[k] - relief.low) * dt } }),
-        outlet, outlets, dt, erodibility: spec.erodibility, creep: stability / passes.to_f32(),
+        dx, h: lattice.framed(land, std.f32.INFINITY), lift: lattice.framed(lift, 0.0), drains, outlets, dt,
+        erodibility: spec.erodibility, creep: stability / passes.to_f32(),
         creep_passes: if spec.diffusion > 0.0 { passes } else { 0 },
-        epsilon: max(1e-4 * dx, 2e-6 * (relief.high - relief.low + 1.0)),
-        order: Vec.filled(n, 0u32), receiver: Vec.filled(n, 0u32), distance: one.clone(), area: none.clone(),
-        donor: Vec.filled(n, 0u32), beside: Vec.filled(n, 0u32), hardness: one.clone(), rain: one,
-        scratch: none, wide: Vec.filled(((shaped.nx + 7) / 8 * 8 + 2) * (shaped.nz + 2), std.f32.INFINITY),
+        epsilon: max(1e-4 * dx, 2e-6 * (relief.high - relief.low + 1.0)), descent: descent_over(lattice), area: none,
+        hardness: one.clone(), rain: one, crept: Vec.filled(lattice_len(lattice), std.f32.INFINITY),
+        flood: flood_over(lattice),
     }
 }
 
 /// A step's uplift.
 priv fn Simulation.rise(mut s: Simulation) {
-    for k in 0..s.uplift.len() { s.land.data[k] += s.uplift[k] }
-}
-
-/// The bed wearing under the ice, `rate` for every metre of ice over it.
-priv fn Simulation.scour(mut s: Simulation, rate: f32, depth: Vec<f32>) {
-    for k in 0..depth.len() {
-        if !s.outlet[k] && depth[k] > 0.0 { s.land.data[k] -= rate * s.hardness[k] * depth[k] }
+    let k: u64 = 0
+    while k < s.h.len() {
+        store8(load8(s.h, k) + load8(s.lift, k), mut s.h, k)
+        k += LANES
     }
 }
+
+/// The bed wearing under the ice, `rate` for every metre of ice over it, where the land may change.
+priv fn Simulation.scour(mut s: Simulation, rate: f32, depth: [f32]) {
+    let k: u64 = 0
+    while k < s.h.len() {
+        let ice = load8(depth, k)
+        let worn = all(rate) * load8(s.hardness, k) * ice
+        let wears = (ice > all(0.0)) & s.may_change(k)
+        store8(load8(s.h, k) - std.simd.f32x8.select(wears, worn, all(0.0)), mut s.h, k)
+        k += LANES
+    }
+}
+
+/// Which of eight samples from `k` on may change.
+@inline(always)
+priv fn Simulation.may_change(s: Simulation, k: u64) -> simd<bool, 8> { std.simd.i32x8.load_slice(s.drains, k) != bits(0) }
 
 /// Route water down the steepest descent and find the drainage order. Uplift and creep leave a few pits: with `fill`,
 /// every pit is first filled to its spill point (plus a hair per sample, so every flat drains: sediment settling in a
 /// closed basin); without it, a pit is a lake for the step, the base level of what drains into it (filling every step
-/// costs a priority flood over the whole land, for the handful of pits a step leaves).
+/// costs a priority flood, for the handful of pits a step leaves).
 priv fn Simulation.route(mut s: Simulation, fill: bool) {
-    if s.descend() > 0 && fill {
-        s.flood()
-        let _ = s.descend()
-    }
-    s.stack()
-}
-
-/// Each sample's receiver, the steepest way down from it (itself where there is none), and how many samples other than
-/// outlets have none: the pits. A row of eight at a time, over a copy of the ground on a wider grid whose border no
-/// ground is higher than.
-priv fn Simulation.descend(mut s: Simulation) -> u64 {
-    let nx = s.land.nx
-    let nz = s.land.nz
-    let stride = s.wide.len() / (nz + 2)
-    for j in 0..nz {
-        let row = (j + 1) * stride + 1
-        let _ = std.slice.copy_from(mut s.wide.slice_mut(row, row + nx), s.land.data[j * nx..(j + 1) * nx])
-    }
-    let pits: u64 = 0
-    let down = nx.to_i32()
-    for j in 0..nz {
-        let i: u64 = 0
-        while i < nx {
-            let at = (j + 1) * stride + 1 + i
-            let w = Way { here: std.simd.f32x8.load_slice(s.wide, at), best: all(0.0), to: std.simd.i32x8.splat(0), length: all(1.0) }
-            w.lower(s.wide, at - 1, -1, 1.0)
-            w.lower(s.wide, at + 1, 1, 1.0)
-            w.lower(s.wide, at - stride, -down, 1.0)
-            w.lower(s.wide, at + stride, down, 1.0)
-            w.lower(s.wide, at - stride - 1, -down - 1, SQRT_2)
-            w.lower(s.wide, at - stride + 1, -down + 1, SQRT_2)
-            w.lower(s.wide, at + stride - 1, down - 1, SQRT_2)
-            w.lower(s.wide, at + stride + 1, down + 1, SQRT_2)
-            let to = std.simd.i32x8.to_array(w.to)
-            let length = std.simd.f32x8.to_array(w.length * all(s.dx))
-            let k = j * nx + i
-            for lane in 0..std.num.min(nx - i, 8) {
-                let step = if s.outlet[k + lane] { 0 } else { to[lane] }
-                if step == 0 && !s.outlet[k + lane] { pits += 1 }
-                s.receiver[k + lane] = ((k + lane).to_i32() + step).to_u32()
-                s.distance[k + lane] = length[lane]
-            }
-            i += 8
-        }
-    }
-    pits
-}
-
-/// The steepest way down from eight samples found so far: how steep, how many samples on, and how many cells away.
-@derive(Copy)
-priv struct Way { here: simd<f32, 8>, best: simd<f32, 8>, to: simd<i32, 8>, length: simd<f32, 8> }
-
-/// Take the way `step` samples on, `length` cells to the ground of `wide` from `at`, where it is steeper.
-@inline(always)
-priv fn Way.lower(mut w: Way, wide: [f32], at: u64, step: i32, length: f32) {
-    let drop = (w.here - std.simd.f32x8.load_slice(wide, at)) / all(length)
-    let steeper = drop > w.best
-    w.best = std.simd.f32x8.select(steeper, drop, w.best)
-    w.to = std.simd.i32x8.select(steeper, std.simd.i32x8.splat(step), w.to)
-    w.length = std.simd.f32x8.select(steeper, all(length), w.length)
-}
-
-/// Fill every pit to its spill point, plus a hair per sample, so the sample that floods another is lower than it: the
-/// least heights no lower than the ground where each sample but the outlets is a hair over its lowest neighbour.
-///
-/// A priority flood from the outlets over the ground [[Simulation.descend]] has laid on its wider grid. What stands higher
-/// than a sample already reached keeps its own height, whichever way it is reached, so the flood climbs every slope at
-/// once and only the samples with lower ground left beside them wait their turn, lowest first.
-priv fn Simulation.flood(mut s: Simulation) {
-    let nx = s.land.nx
-    let nz = s.land.nz
-    let stride = s.wide.len() / (nz + 2)
-    // The eight neighbours, from the one before all of them.
-    let steps: [u64; 8] = [0, 1, 2, stride, stride + 2, 2 * stride, 2 * stride + 1, 2 * stride + 2]
-    let reached: Vec<bool> = Vec.filled(s.wide.len(), true)
-    for j in 0..nz { for i in 0..nx { reached[(j + 1) * stride + 1 + i] = false } }
-    let climbing: Vec<u64> = []
-    for v in s.outlets {
-        let k = v.to_u64()
-        let at = (k / nx + 1) * stride + 1 + k % nx
-        reached[at] = true
-        climbing.push(at)
-    }
-    let beside_lower: Vec<u64> = []
-    let waiting = Queue {}
-    loop {
-        while climbing.try_pop() is .Some(at) {
-            let floor = s.wide[at] + s.epsilon
-            let lower = false
-            for step in steps {
-                let next = at - stride - 1 + step
-                if reached[next] { continue }
-                if s.wide[next] >= floor {
-                    reached[next] = true
-                    climbing.push(next)
-                } else {
-                    lower = true
-                }
-            }
-            if lower { beside_lower.push(at) }
-        }
-        // By now most of that ground has been reached from another side.
-        while beside_lower.try_pop() is .Some(at) {
-            if steps.any({ step => !reached[at - stride - 1 + step] }) { queue_push(mut waiting, s.wide[at], at) }
-        }
-        let .Some(at) = queue_pop(mut waiting) else { break }
-        let floor = s.wide[at] + s.epsilon
-        for step in steps {
-            let next = at - stride - 1 + step
-            if reached[next] { continue }
-            reached[next] = true
-            s.wide[next] = max(s.wide[next], floor)
-            climbing.push(next)
-        }
-    }
-    for j in 0..nz {
-        let row = (j + 1) * stride + 1
-        let _ = std.slice.copy_from(mut s.land.data.slice_mut(j * nx, (j + 1) * nx), s.wide[row..row + nx])
-    }
-}
-
-/// The drainage order: outlets and pits first, then breadth first up the receivers' tree, so every sample comes after
-/// the one its water runs to.
-priv fn Simulation.stack(mut s: Simulation) {
-    let n = s.receiver.len()
-    for v in mut s.donor { v = NOWHERE }
-    for back in 1..=n {
-        let k = n - back
-        let r = s.receiver[k].to_u64()
-        if r != k {
-            s.beside[k] = s.donor[r]
-            s.donor[r] = k.to_u32()
-        }
-    }
-    let count: u64 = 0
-    for k in 0..n {
-        // An outlet, or a pit left unfilled: the root of what drains to it.
-        if s.receiver[k].to_u64() == k {
-            s.order[count] = k.to_u32()
-            count += 1
-        }
-    }
-    for next in 0..n {
-        let donor = s.donor[s.order[next].to_u64()]
-        while donor != NOWHERE {
-            s.order[count] = donor
-            count += 1
-            donor = s.beside[donor.to_u64()]
-        }
+    s.descent.route(s.h, s.drains)
+    if fill && s.descent.roots > s.outlets {
+        s.flood.fill(mut s.h, s.drains, s.descent, s.epsilon)
+        s.descent.route(s.h, s.drains)
     }
 }
 
 /// The area every sample drains, passed down the drainage order.
 priv fn Simulation.accumulate(mut s: Simulation) {
-    let cell = s.dx * s.dx
-    let n = s.area.len()
-    for k in 0..n { s.area[k] = cell * s.rain[k] }
-    for back in 1..=n {
-        let k = s.order[n - back].to_u64()
-        let r = s.receiver[k].to_u64()
-        if r != k { s.area[r] += s.area[k] }
+    let cell = all(s.dx * s.dx)
+    let k: u64 = 0
+    while k < s.area.len() {
+        store8(cell * load8(s.rain, k), mut s.area, k)
+        k += LANES
     }
+    pass_down(s.descent, mut s.area, std.f32.NEG_INFINITY)
 }
 
 /// The stream power law, implicitly, from the outlets up.
 priv fn Simulation.incise(mut s: Simulation) {
-    for v in s.order {
-        let k = v.to_u64()
-        let r = s.receiver[k].to_u64()
-        if r == k { continue }
-        let f = s.erodibility * s.hardness[k] * s.dt * s.area[k].sqrt() / s.distance[k]
-        s.land.data[k] = (s.land.data[k] + f * s.land.data[r]) / (1.0 + f)
+    // How fast a river cuts at each sample over a step, against the drop to the next, in the place of its area.
+    let straight = all(s.dx)
+    let aslant = all(SQRT_2) * straight
+    let k: u64 = 0
+    while k < s.area.len() {
+        let length = std.simd.f32x8.select(s.descent.slants(k), aslant, straight)
+        let rate = all(s.erodibility) * load8(s.hardness, k) * all(s.dt) * std.simd.f32x8.sqrt(load8(s.area, k)) / length
+        store8(rate, mut s.area, k)
+        k += LANES
+    }
+    for next in s.descent.roots..s.descent.lattice.nx * s.descent.lattice.nz {
+        let k = s.descent.order[next].to_u64()
+        let f = s.area[k]
+        s.h[k] = (s.h[k] + f * s.h[s.descent.below(k)]) / (1.0 + f)
     }
 }
 
 /// Hillslope creep: explicit diffusion, no flow across the border, outlets held.
 priv fn Simulation.creep_down(mut s: Simulation) {
-    let nx = s.land.nx
-    let nz = s.land.nz
+    let l = s.descent.lattice
+    let rate = all(s.creep)
     for _ in 0..s.creep_passes {
-        std.mem.swap(mut s.scratch, mut s.land.data)
-        let h = s.scratch
-        for j in 0..nz {
-            let row = j * nx
-            let north = if j > 0 { row - nx } else { row }
-            let south = if j + 1 < nz { row + nx } else { row }
-            // Eight at a time inside the border.
-            let i: u64 = 0
-            while i < nx {
-                let k = row + i
-                if i == 0 || i + 1 == nx || nx < 10 {
-                    let here = h[k]
-                    let west = if i > 0 { h[k - 1] } else { here }
-                    let east = if i + 1 < nx { h[k + 1] } else { here }
-                    let laplacian = (west - here) + (east - here) + (h[north + i] - here) + (h[south + i] - here)
-                    s.land.data[k] = here + s.creep * s.hardness[k] * laplacian
-                    i += 1
-                } else {
-                    let here = std.simd.f32x8.load_slice(h, k)
-                    let west = std.simd.f32x8.load_slice(h, k - 1)
-                    let east = std.simd.f32x8.load_slice(h, k + 1)
-                    let above = std.simd.f32x8.load_slice(h, north + i)
-                    let below = std.simd.f32x8.load_slice(h, south + i)
-                    let laplacian = (west - here) + (east - here) + (above - here) + (below - here)
-                    let rate = all(s.creep) * std.simd.f32x8.load_slice(s.hardness, k)
-                    std.simd.f32x8.store_slice(here + rate * laplacian, mut s.land.data, k)
-                    // On to the last eight inside the border, whatever of them is done already, then to its end.
-                    i = if i + 9 == nx { nx - 1 } else { std.num.min(i + 8, nx - 9) }
-                }
+        l.carry_on(mut s.h)
+        for j in 0..l.nz {
+            let k = lattice_row(l, j)
+            let end = k + l.nx
+            while k < end {
+                let here = load8(s.h, k)
+                let laplacian = (load8(s.h, k - 1) - here) + (load8(s.h, k + 1) - here)
+                    + (load8(s.h, k - l.stride) - here) + (load8(s.h, k + l.stride) - here)
+                let crept = here + rate * load8(s.hardness, k) * laplacian
+                store8(std.simd.f32x8.select(s.may_change(k), crept, here), mut s.crept, k)
+                k += LANES
             }
         }
-        for k in s.outlets { s.land.data[k.to_u64()] = h[k.to_u64()] }
+        std.mem.swap(mut s.h, mut s.crept)
+    }
+    l.set_rim(mut s.h, std.f32.INFINITY)
+}
+
+/// The number of the first way aslant, of those water can run by: one more than its place in [[STEPS]]; 0 is none.
+priv const SLANT: u8 = 5
+/// Bytes looked at at once.
+priv const BYTES: u64 = 16
+
+/// Which way the water of every sample runs, and the order that follows from it.
+priv struct Descent {
+    lattice: Lattice
+    /// The steepest way down from each sample ([[STEPS]]; 0 where there is none, and where water leaves the land).
+    way: Vec<u8>
+    /// Which neighbours' water runs to each sample, a bit each, that of the lowest index first.
+    donors: Vec<u8>
+    /// The samples, each after the one its water runs to; first the `roots`, whose water runs to none.
+    order: Vec<u32>
+    roots: u64
+    /// From a sample to where its water runs, by its way.
+    down: [u32; 16]
+    /// From a sample to those whose water runs to it, by its donors, eight to each, one after another.
+    up: Vec<u32>
+}
+
+@overflow(wrap)
+priv fn descent_over(l: Lattice) -> Descent {
+    let down: [u32; 16] = [0; 16]
+    for n in 0..8 { down[n + 1] = (STEPS[n].dj * l.stride.to_i32() + STEPS[n].di).to_u32() }
+    let up: Vec<u32> = Vec.filled(256 * LANES, 0u32)
+    for donors in 0..256 {
+        let found: u64 = 0
+        for bit in 0..8 {
+            if donors >> bit & 1 == 0 { continue }
+            // By their index, from the lowest: the three above, those beside, the three below.
+            let place = (if bit < 4 { bit } else { bit + 1 }).to_i32()
+            up[donors * LANES + found] = ((place / 3 - 1) * l.stride.to_i32() + place % 3 - 1).to_u32()
+            found += 1
+        }
+    }
+    // Looked at a run of bytes at a time, and donors written eight at a time: more than there are samples.
+    let none: Vec<u8> = Vec.filled(lattice_len(l) + BYTES, 0u8)
+    Descent { lattice: l, way: none.clone(), donors: none, order: Vec.filled(l.nx * l.nz + LANES, 0u32), roots: 0, down, up }
+}
+
+/// Where the water of sample `k` runs (`k` itself for a root).
+@inline(always) @overflow(wrap)
+priv fn Descent.below(d: Descent, k: u64) -> u64 { (k.to_u32() + d.down[(d.way[k] & 15).to_u64()]).to_u64() }
+
+/// From which of eight samples from `k` on water runs aslant.
+@inline(always)
+priv fn Descent.slants(d: Descent, k: u64) -> simd<bool, 8> {
+    let ways: [i32; 8] = [0; 8]
+    let eight = d.way[k..k + LANES]
+    for lane in 0..8 { ways[lane] = eight[lane].to_i32() }
+    std.simd.i32x8.from_array(ways) >= std.simd.i32x8.splat(SLANT.to_i32())
+}
+
+/// Find the steepest way down from every sample of `h` where `drains` lets it, and the order that follows: roots first,
+/// then breadth first up the tree of what runs to them.
+@overflow(wrap)
+priv fn Descent.route(mut d: Descent, h: [f32], drains: [i32]) {
+    d.descend(h, drains)
+    let count = d.gather()
+    d.roots = count
+    let next: u64 = 0
+    while next < count {
+        let k = d.order[next]
+        next += 1
+        let donors = d.donors[k.to_u64()]
+        let beside = std.simd.u32x8.load_slice(d.up, donors.to_u64() * LANES)
+        std.simd.u32x8.store_slice(std.simd.u32x8.splat(k) + beside, mut d.order, count)
+        count += donors.popcount().to_u64()
     }
 }
 
-/// Rock beds of alternating hardness.
+/// The steepest way down from each sample (the first of equals in the order of [[STEPS]]).
+priv fn Descent.descend(mut d: Descent, h: [f32], drains: [i32]) {
+    let l = d.lattice
+    for j in 0..l.nz {
+        let k = lattice_row(l, j)
+        let end = k + l.nx
+        while k < end {
+            let s = Steepest { here: load8(h, k), drop: all(0.0), way: bits(0) }
+            s.try_way(load8(h, k - 1), 1)
+            s.try_way(load8(h, k + 1), 2)
+            s.try_way(load8(h, k - l.stride), 3)
+            s.try_way(load8(h, k + l.stride), 4)
+            s.try_way(load8(h, k - l.stride - 1), 5)
+            s.try_way(load8(h, k - l.stride + 1), 6)
+            s.try_way(load8(h, k + l.stride - 1), 7)
+            s.try_way(load8(h, k + l.stride + 1), 8)
+            let ways = std.simd.i32x8.to_array(s.way & std.simd.i32x8.load_slice(drains, k))
+            let out = d.way.slice_mut(k, k + LANES)
+            for lane in 0..8 { out[lane] = ways[lane].to_u8() }
+            k += LANES
+        }
+    }
+}
+
+/// The steepest way down from eight samples found so far, and how steep it is.
+@derive(Copy)
+priv struct Steepest { here: simd<f32, 8>, drop: simd<f32, 8>, way: simd<i32, 8> }
+
+/// Take way `number` to the ground at `to` where it is steeper.
+@inline(always)
+priv fn Steepest.try_way(mut s: Steepest, to: simd<f32, 8>, number: u32) {
+    let fall = s.here - to
+    let drop = if number >= SLANT.to_u32() { fall / all(SQRT_2) } else { fall }
+    let steeper = drop > s.drop
+    s.drop = std.simd.f32x8.select(steeper, drop, s.drop)
+    s.way = std.simd.i32x8.select(steeper, bits(number), s.way)
+}
+
+/// Find every sample's donors, and the roots, which come first in the order: how many there are.
+priv fn Descent.gather(mut d: Descent) -> u64 {
+    let l = d.lattice
+    let count: u64 = 0
+    for j in 0..l.nz {
+        let k = lattice_row(l, j)
+        let end = k + l.nx
+        while k < end {
+            // Down to the right, down, down to the left, to the right, to the left, up to the right, up, up to the left.
+            let donors = d.runs(k - l.stride - 1, 8, 1) | d.runs(k - l.stride, 4, 2) | d.runs(k - l.stride + 1, 7, 4)
+                | d.runs(k - 1, 2, 8) | d.runs(k + 1, 1, 16) | d.runs(k + l.stride - 1, 6, 32)
+                | d.runs(k + l.stride, 3, 64) | d.runs(k + l.stride + 1, 5, 128)
+            std.simd.u8x16.store_slice(donors, mut d.donors, k)
+            let none = (std.simd.u8x16.load_slice(d.way, k) == std.simd.u8x16.splat(0)).bitmask()
+            if end - k < BYTES { none &= (1u32 << (end - k).to_u32()) - 1 }
+            while none != 0 {
+                d.order[count] = k.to_u32() + none.trailing_zeros()
+                count += 1
+                none &= none - 1
+            }
+            k += BYTES
+        }
+    }
+    count
+}
+
+/// `bit` for each of sixteen samples from `k` on whose water runs by `way`.
+@inline(always)
+priv fn Descent.runs(d: Descent, k: u64, way: u8, bit: u8) -> simd<u8, 16> {
+    (std.simd.u8x16.load_slice(d.way, k) == std.simd.u8x16.splat(way)).select_u8(bit, 0)
+}
+
+/// Pass what every sample holds down the land: each, once all that reaches it has, keeps no less than `least` of it and
+/// passes that on.
+priv fn pass_down(d: Descent, mut values: [f32], least: f32) {
+    let n = d.lattice.nx * d.lattice.nz
+    for back in 1..=n - d.roots {
+        let k = d.order[n - back].to_u64()
+        let value = max(least, values[k])
+        values[k] = value
+        values[d.below(k)] += value
+    }
+    for next in 0..d.roots {
+        let k = d.order[next].to_u64()
+        values[k] = max(least, values[k])
+    }
+}
+
+/// Pits filled to their spill point, plus a hair per sample, so the sample that floods another is lower than it: a priority
+/// flood (Barnes et al. 2014) over only what may need one, most of it without the queue's sorting.
+///
+/// What a sample ends at is the least it can be, no lower than it was and a hair over some neighbour, and that does not
+/// hang on the order they are looked at in. So whatever already runs down to an outlet a hair or more at a time stays as
+/// it is, and is known from the drainage. Of the rest, a sample a hair or more over a neighbour that is done is done too,
+/// at once, and has to wait its turn (`waiting`, the lowest first) only if there is lower ground beside it yet to be
+/// flooded. And the samples raised are raised from the lowest up, each a hair over the one it is flooded from: they come in
+/// the order of their heights by themselves (`raised`).
+priv struct Flood {
+    /// 0 where a sample's height is not yet what it ends at; else 1, and 2 once it has been looked round from (or is to be),
+    /// as outside the map.
+    done: Vec<u8>
+    /// Those not done from the start.
+    open: Vec<u32> = []
+    /// Those done and yet to be looked round from.
+    climbed: Vec<u32> = []
+    /// Those looked round from that had lower ground beside them.
+    above: Vec<u32> = []
+    /// Those that still had when nothing was left to climb, by their heights.
+    waiting: Queue = Queue {}
+    /// Those raised, the first `turned` of them looked round from.
+    raised: Vec<u32> = []
+    turned: u64 = 0
+    stride: u64
+    /// From a sample to its neighbours, by the bit [[Flood.beside]] gives each.
+    around: [u32; 32]
+}
+
+@overflow(wrap)
+priv fn flood_over(l: Lattice) -> Flood {
+    // One more than there are: neighbours are looked at four at a time.
+    let done: Vec<u8> = Vec.filled(lattice_len(l) + 1, 2u8)
+    for j in 0..l.nz { for i in 0..l.nx { done[lattice_row(l, j) + i] = 1 } }
+    let around: [u32; 32] = [0; 32]
+    for down in 0..3 {
+        for across in 0..3 { around[across * 8 + down] = (down * l.stride + across - l.stride - 1).to_u32() }
+    }
+    Flood { done, stride: l.stride, around }
+}
+
+/// Fill the pits of `h`, whose water runs as `d` says, `epsilon` a sample; where `drains` is 0 it leaves.
+priv fn Flood.fill(mut f: Flood, mut h: [f32], drains: [i32], d: Descent, epsilon: f32) {
+    f.open.clear()
+    f.raised.clear()
+    f.turned = 0
+    for next in 0..d.roots {
+        let k = d.order[next]
+        let pit = drains[k.to_u64()] != 0
+        f.done[k.to_u64()] = if pit { 0 } else { 1 }
+        if pit { f.open.push(k) }
+    }
+    for next in d.roots..d.lattice.nx * d.lattice.nz {
+        let k = d.order[next].to_u64()
+        let below = d.below(k)
+        let done = f.done[below] & (if h[k] >= h[below] + epsilon { 1u8 } else { 0u8 })
+        f.done[k] = done
+        if done == 0 { f.open.push(k.to_u32()) }
+    }
+    // From the shore of what is done, then from the lowest up.
+    for next in 0..f.open.len() {
+        let k = f.open[next]
+        let shores = f.beside(k, 1)
+        while shores != 0 {
+            let shore = f.neighbour(k, shores)
+            shores &= shores - 1
+            f.done[shore.to_u64()] = 2
+            f.climbed.push(shore)
+        }
+        f.climb(h, epsilon)
+    }
+    f.wait(h)
+    while f.lowest(h) is .Some(k) {
+        let level = h[k.to_u64()] + epsilon
+        let lower = f.beside(k, 0)
+        while lower != 0 {
+            let next = f.neighbour(k, lower)
+            lower &= lower - 1
+            f.done[next.to_u64()] = 2
+            if h[next.to_u64()] >= level {
+                f.climbed.push(next)
+            } else {
+                h[next.to_u64()] = level
+                f.raised.push(next)
+            }
+        }
+        f.climb(h, epsilon)
+        f.wait(h)
+    }
+}
+
+/// The lower of the first raised and the first waiting, whose turn it is.
+@inline(always)
+priv fn Flood.lowest(mut f: Flood, h: [f32]) -> Option<u32> {
+    if f.turned < f.raised.len() {
+        let k = f.raised[f.turned]
+        if f.waiting.heap.is_empty() || queue_key(h[k.to_u64()], k.to_u64()) <= f.waiting.heap[0] {
+            f.turned += 1
+            return .Some(k)
+        }
+    }
+    if queue_pop(mut f.waiting) is .Some(k) { .Some(k.to_u32()) } else { .None }
+}
+
+/// Look round from every sample climbed to, and from those that adds: what is higher beside it is done, and with lower
+/// ground beside it, it waits its turn to flood that.
+priv fn Flood.climb(mut f: Flood, h: [f32], epsilon: f32) {
+    while f.climbed.try_pop() is .Some(k) {
+        let level = h[k.to_u64()] + epsilon
+        let floods = false
+        let open = f.beside(k, 0)
+        while open != 0 {
+            let next = f.neighbour(k, open)
+            open &= open - 1
+            if h[next.to_u64()] >= level {
+                f.done[next.to_u64()] = 2
+                f.climbed.push(next)
+            } else {
+                floods = true
+            }
+        }
+        if floods { f.above.push(k) }
+    }
+}
+
+/// Have those with ground beside them yet to be flooded wait their turn. Most of what was lower has been reached from
+/// another side by now.
+@inline(always)
+priv fn Flood.wait(mut f: Flood, h: [f32]) {
+    while f.above.try_pop() is .Some(k) {
+        if f.beside(k, 0) != 0 { queue_push(mut f.waiting, h[k.to_u64()], k.to_u64()) }
+    }
+}
+
+/// Which neighbours of sample `k` are at `stage` of being done: for each, the bit whose place in `around` leads to it.
+@inline(always) @overflow(wrap)
+priv fn Flood.beside(f: Flood, k: u32, stage: u32) -> u32 {
+    let from = k.to_u64() - f.stride - 1
+    // The highest bit of every byte that is `stage`: none is over 2, so 127 more sets it for all but 0.
+    let above = (std.bytes.load_u32_le(f.done, from) ^ (stage * 0x0101_0101)) + 0x7f7f_7f7f
+    let level = (std.bytes.load_u32_le(f.done, from + f.stride) ^ (stage * 0x0101_0101)) + 0x7f7f_7f7f
+    let under = (std.bytes.load_u32_le(f.done, from + 2 * f.stride) ^ (stage * 0x0101_0101)) + 0x7f7f_7f7f
+    ((~above & 0x0080_8080) >> 7 | (~level & 0x0080_8080) >> 6 | (~under & 0x0080_8080) >> 5) & ~(1u32 << 9)
+}
+
+/// The neighbour of sample `k` the lowest of these bits leads to.
+@inline(always) @overflow(wrap)
+priv fn Flood.neighbour(f: Flood, k: u32, bits: u32) -> u32 { k + f.around[bits.trailing_zeros().to_u64()] }
+
+/// Rock beds of alternating hardness, on a [[Lattice]].
 priv struct Beds {
     /// The height from one bed to the next, the hard share of each and how readily that wears.
     spacing: f32
@@ -475,15 +714,18 @@ priv struct Beds {
     offset: Vec<f32>
 }
 
-/// The beds under the samples of `land`, `dx` metres apart from `origin`.
-priv fn Strata.beds(s: Strata, land: Grid<f32>, dx: f32, origin: ig.math.Vec2, seed: u64) -> Beds {
+/// The beds under the samples of `l`, `dx` metres apart from `origin`.
+priv fn Strata.beds(s: Strata, l: Lattice, dx: f32, origin: ig.math.Vec2, seed: u64) -> Beds {
     let noise = Fractal.fbm(derive(seed, salt("strata")).to_u32(), 3)
-    let offset: Vec<f32> = Vec.with_capacity(land.len())
-    for j in 0..land.nz {
-        for i in 0..land.nx {
+    let offset: Vec<f32> = Vec.filled(lattice_len(l), 0.0)
+    let xs = Vec.from_fn(l.nx, { i => (origin.x + i.to_f32() * dx) / s.warp.y })
+    for j in 0..l.nz {
+        let z = origin.y + j.to_f32() * dx
+        let row = offset.slice_mut(lattice_row(l, j), lattice_row(l, j) + l.nx)
+        noise.sample_many(xs, Vec.filled(l.nx, z / s.warp.y), mut row)
+        for i in 0..l.nx {
             let x = origin.x + i.to_f32() * dx
-            let z = origin.y + j.to_f32() * dx
-            offset.push(s.dip.x * x + s.dip.y * z + s.warp.x * noise.sample(x / s.warp.y, z / s.warp.y))
+            row[i] = s.dip.x * x + s.dip.y * z + s.warp.x * row[i]
         }
     }
     Beds { spacing: s.spacing, hard: s.hard, contrast: s.contrast, offset }
@@ -492,10 +734,20 @@ priv fn Strata.beds(s: Strata, land: Grid<f32>, dx: f32, origin: ig.math.Vec2, s
 /// How readily the rock at every height of `h` wears, into `out`: `contrast` in a hard bed, 1 in a soft one, eased
 /// across a tenth of a bed at each contact.
 priv fn Beds.wear(b: Beds, h: [f32], mut out: [f32]) {
-    for k in 0..h.len() {
-        let u = (h[k] + b.offset[k]) / b.spacing
-        let f = u - u.floor()
-        let hard = ig.math.smoothstep(0.0, 0.05, f) * (1.0 - ig.math.smoothstep(b.hard, b.hard + 0.1, f))
-        out[k] = 1.0 + hard * (b.contrast - 1.0)
+    let k: u64 = 0
+    while k < h.len() {
+        let u = (load8(h, k) + load8(b.offset, k)) / all(b.spacing)
+        let f = u - floor8(u)
+        let hard = smoothstep8(all(0.0), all(0.05), f) * (all(1.0) - smoothstep8(all(b.hard), all(b.hard + 0.1), f))
+        store8(all(1.0) + hard * all(b.contrast - 1.0), mut out, k)
+        k += LANES
     }
+}
+
+/// Eight numbers rounded down. Past 2²⁴ they are whole as they are.
+@inline(always)
+priv fn floor8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let whole = std.simd.i32x8.to_f32(std.simd.f32x8.to_i32(x))
+    let floor = whole - std.simd.f32x8.select(whole > x, all(1.0), all(0.0))
+    std.simd.f32x8.select(std.simd.f32x8.abs(x) < all(16777216.0), floor, x)
 }

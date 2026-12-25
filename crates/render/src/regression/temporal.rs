@@ -20,8 +20,13 @@ fn base() -> Settings {
     }
 }
 
+/// None where temporal anti-aliasing is not drawn: multisampling stands in for it below `High`.
 fn open(settings: Settings) -> Option<Renderer> {
     match pollster::block_on(Renderer::headless(SIZE.0, SIZE.1, settings)) {
+        Ok(renderer) if renderer.tier() < Tier::High => {
+            eprintln!("skipped: {:?} has no temporal anti-aliasing", renderer.tier());
+            None
+        }
         Ok(renderer) => {
             renderer.capture_errors();
             Some(renderer)

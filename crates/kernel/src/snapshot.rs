@@ -20,10 +20,9 @@
 //! - [`World::state_hash`]: a digest per column and one of the list of entities, each kept with
 //!   the stamp it was taken at, and one hash over them; equal to [`Snapshot::hash`] of the
 //!   world's snapshot, which digests every section of the bytes (see [`StateHash`]);
-//! - [`World::cached_snapshot`]: a filtered snapshot (a client's view) that copies, from a
-//!   [`ViewCache`] kept per viewer (or one several viewers share: [`World::shared_snapshot`]),
-//!   each column whose stamp, filter key and hidden entities are those it was made with, and
-//!   filters only the others;
+//! - [`World::cached_snapshot`]: a client's view that copies, from a [`ViewCache`](crate::ViewCache)
+//!   kept per viewer (or one several viewers share: [`World::shared_snapshot`]), each column that is
+//!   as it was and shown as it was, and cuts only the others;
 //! - [`World::restore`] in place: a column already holding the snapshot's rows is left alone (its
 //!   stamp too), one with the same ids has only its values overwritten;
 //! - [`Sections`]: a snapshot kept as pieces shared with the last one wherever the stamp is the
@@ -37,7 +36,6 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use xxhash_rust::xxh3::{Xxh3, xxh3_64, xxh3_128};
@@ -46,130 +44,6 @@ use crate::ComponentInfo;
 use crate::column::{AnyColumn, Entities, Rows};
 use crate::id::EntityId;
 use crate::world::World;
-
-/// A read-only projection of canonical storage. Returning alternate bytes allows a game to
-/// redact a component without copying the whole world. Component sizes must stay unchanged.
-///
-/// A filter that also says what it depends on ([`SnapshotFilter::hidden`] and
-/// [`SnapshotFilter::component_key`]) can be snapshotted through a [`ViewCache`], which keeps
-/// each column's filtered bytes and recomputes only the columns that changed or that the filter
-/// now treats differently ([`World::cached_snapshot`]).
-pub trait SnapshotFilter {
-    fn entity(&self, id: EntityId) -> bool;
-    fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]>;
-    /// True if component values in this column are retained byte-for-byte. Entity filtering
-    /// still applies: a hidden entity can never survive through an unchanged component column.
-    fn unchanged_column(&self, _info: &ComponentInfo) -> bool {
-        false
-    }
-    /// Every entity [`entity`](SnapshotFilter::entity) refuses, ascending, and none other; `None`
-    /// (the default) if the filter cannot list them, and then a [`ViewCache`] keeps nothing.
-    fn hidden(&self) -> Option<&[EntityId]> {
-        None
-    }
-    /// Everything [`component`](SnapshotFilter::component) does with `info`'s column depends on
-    /// besides a row's id and bytes, written to `key` (empty on entry): two filters that write
-    /// the same key give a row of the column the same answer. A [`ViewCache`] keeps a column's
-    /// bytes only while its contents, this key and which of its entities are hidden stay the
-    /// same, so a key that leaves something out sends stale bytes: put in all of it.
-    fn component_key(&self, _info: &ComponentInfo, _key: &mut Vec<u8>) {}
-}
-
-/// What a [`World::cached_snapshot`] kept of the last snapshot one filter (one client's view)
-/// made: the hidden entities, and each column's bytes with the column's stamp and the filter's
-/// key for it. Not state, and nothing in it ever reaches the bytes but what a fresh
-/// [`World::filtered_snapshot`] with the same filter would write.
-///
-/// One can also be kept for several filters at once ([`World::view_sections`]): what the views
-/// of a group of clients have in common, filtered once for all of them and lent to each
-/// ([`World::shared_snapshot`]).
-#[derive(Default)]
-pub struct ViewCache {
-    fingerprint: u64,
-    hidden: Vec<EntityId>,
-    /// The filtered entity list, for the stamp of the world's list (0: none kept).
-    entities: (u64, Vec<u8>),
-    /// Whether the last snapshot took the entity list from a shared cache instead.
-    lent: bool,
-    columns: Vec<Kept>,
-    /// Scratch: a filter's key for the column at hand.
-    key: Vec<u8>,
-    /// How many columns the last snapshot took from what was kept, and how many it filtered.
-    reused: usize,
-    filtered: usize,
-    /// The token of the filtered entity list as kept (0: none kept).
-    entities_token: u64,
-    /// The sections of the last snapshot made ([`ViewCache::take_marks`]), and its header (`None`:
-    /// nothing was kept of the last one, or the cache was last brought up without making one).
-    marks: Vec<SectionMark>,
-    marked: Option<[u8; HEADER]>,
-}
-
-/// One section of a snapshot a [`ViewCache`] made ([`ViewCache::take_marks`]): where it ends in the
-/// snapshot's bytes (it starts where the one before ends: the list of entities after the header,
-/// the first column four bytes after that list, each other column after the one before), and which
-/// bytes it holds, as a number: two sections with the same token hold the same bytes, whichever
-/// snapshots of this process they are in and whichever caches made them. Every token comes from
-/// one process-wide counter, taken when a cache writes a section and never handed out again, and
-/// a section a snapshot takes from a shared cache ([`World::shared_snapshot`]) has the token that
-/// cache wrote it under. The converse does not hold (a section filtered anew takes a new token,
-/// whatever came of it, and so does one a view keeps itself after a shared cache lent it, or the
-/// other way round), which costs whoever compares them a look at the bytes, never a wrong
-/// answer. Tokens are never 0, and are not state, as stamps are not: no snapshot or hash holds
-/// one, and a world restored or cloned brings none with it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SectionMark {
-    pub end: usize,
-    pub token: u64,
-}
-
-/// The next [`SectionMark::token`] handed out.
-static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
-
-fn fresh_token() -> u64 {
-    NEXT_TOKEN.fetch_add(1, Ordering::Relaxed)
-}
-
-impl ViewCache {
-    /// The sections of `snapshot` if it is the last snapshot [`World::cached_snapshot`] or
-    /// [`World::shared_snapshot`] made through this cache, as it returned it: its list of
-    /// entities, then each of its columns, in their order. A section the snapshot took from a
-    /// shared cache has the token that cache has for it: the same in every view cut through it,
-    /// and from one of a client's snapshots to the next for as long as the shared cache does not
-    /// write that section again. They are given once: `None` the next time, for any other bytes,
-    /// and after a snapshot the cache kept nothing of (a filter that does not list what it hides)
-    /// or a use that made none ([`World::view_sections`]), so marks never outlive the snapshot
-    /// they are of (a view that makes its next snapshot some other way has none). What a state
-    /// encoder goes by to tell which sections of two of a client's snapshots are the same without
-    /// reading them, so whoever changes a snapshot's bytes after it was made must not ask for its
-    /// marks.
-    pub fn take_marks(&mut self, snapshot: &[u8]) -> Option<Vec<SectionMark>> {
-        let header = self.marked.take()?;
-        let made = self.marks.last().is_some_and(|last| last.end == snapshot.len())
-            && snapshot.get(..HEADER) == Some(&header[..]);
-        made.then(|| std::mem::take(&mut self.marks))
-    }
-
-    /// How many columns the last [`World::cached_snapshot`] copied from a cache (this one or a
-    /// shared one), and how many it filtered anew.
-    pub fn last(&self) -> (usize, usize) {
-        (self.reused, self.filtered)
-    }
-}
-
-#[derive(Default)]
-struct Kept {
-    /// 0: nothing kept.
-    stamp: u64,
-    key: Vec<u8>,
-    section: Vec<u8>,
-    /// Whether the last snapshot took this column from a shared cache instead (and so kept none
-    /// of it here).
-    lent: bool,
-    /// Which bytes `section` holds ([`SectionMark::token`]): a new one each time it is written
-    /// (0: nothing kept).
-    token: u64,
-}
 
 #[cfg(target_endian = "big")]
 compile_error!("integra snapshots copy component bytes as-is and assume a little-endian target");
@@ -486,7 +360,7 @@ struct Digest(Xxh3);
 
 /// Where encoded bytes go: a buffer for snapshots, a hasher for a section's digest. One encoder
 /// for both guarantees that a world and its snapshot digest the same bytes.
-trait Sink {
+pub(crate) trait Sink {
     fn put(&mut self, bytes: &[u8]);
 }
 
@@ -517,7 +391,7 @@ fn encode(world: &World, out: &mut impl Sink) {
 }
 
 /// The 34 bytes every snapshot of `world` starts with (magic to the id counter).
-fn header(world: &World) -> [u8; HEADER] {
+pub(crate) fn header(world: &World) -> [u8; HEADER] {
     let mut out = [0; HEADER];
     let parts: [&[u8]; 6] = [
         MAGIC,
@@ -535,16 +409,22 @@ fn header(world: &World) -> [u8; HEADER] {
     out
 }
 
-const HEADER: usize = 34;
+pub(crate) const HEADER: usize = 34;
 /// Where the id counter starts in the header (it ends it).
 const SEQUENCE_AT: usize = HEADER - 8;
 
 /// What names a column in a snapshot: its name, version and value size.
-fn put_column_name(info: &ComponentInfo, out: &mut impl Sink) {
+pub(crate) fn put_column_name(info: &ComponentInfo, out: &mut impl Sink) {
     out.put(&(info.name.len() as u16).to_le_bytes());
     out.put(info.name.as_bytes());
     out.put(&info.version.to_le_bytes());
     out.put(&(info.size as u32).to_le_bytes());
+}
+
+/// How many bytes [`put_column`] puts.
+fn column_len(info: &ComponentInfo, column: &dyn AnyColumn) -> usize {
+    let rows = column.rows();
+    2 + info.name.len() + 8 + ids_len(rows) + rows.len() * info.size
 }
 
 /// One column as a snapshot holds it: its name, then its rows' ids, then their values.
@@ -560,42 +440,6 @@ fn put_column(info: &ComponentInfo, column: &dyn AnyColumn, out: &mut impl Sink)
                 out.put(value);
             }
         }
-    }
-}
-
-/// One column of a filtered snapshot ([`World::filtered_snapshot`]); `rows` is scratch.
-fn put_filtered_column<'a>(
-    info: &ComponentInfo,
-    column: &'a dyn AnyColumn,
-    filter: &'a impl SnapshotFilter,
-    rows: &mut Vec<(EntityId, &'a [u8])>,
-    out: &mut Vec<u8>,
-) {
-    put_column_name(info, out);
-    let ids = column.rows();
-    if !ids.dirty() && filter.unchanged_column(info) && ids.ids.iter().all(|&id| filter.entity(id)) {
-        out.extend_from_slice(&(ids.ids.len() as u32).to_le_bytes());
-        out.extend_from_slice(bytemuck::cast_slice(&ids.ids));
-        out.extend_from_slice(column.bytes());
-        return;
-    }
-    // Evaluate the projection once per row. Canonical storage writes all ids before all values.
-    rows.clear();
-    for (i, &id) in ids.ids.iter().enumerate() {
-        if !ids.is_gone(i) && filter.entity(id) {
-            let bytes = &column.bytes()[i * info.size..(i + 1) * info.size];
-            if let Some(bytes) = filter.component(info, id, bytes) {
-                assert_eq!(bytes.len(), info.size, "filtered component size");
-                rows.push((id, bytes));
-            }
-        }
-    }
-    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    for (id, _) in rows.iter() {
-        out.extend_from_slice(&id.0.to_le_bytes());
-    }
-    for (_, bytes) in rows.iter() {
-        out.extend_from_slice(bytes);
     }
 }
 
@@ -664,31 +508,21 @@ fn differing_rows(a: &[u8], b: &[u8], at: usize, size: usize) -> Vec<EntityId> {
     out
 }
 
-/// The ids in exactly one of two ascending lists, ascending.
-fn either_not_both(a: &[EntityId], b: &[EntityId]) -> Vec<EntityId> {
-    let (mut i, mut j, mut out) = (0, 0, Vec::new());
-    while i < a.len() || j < b.len() {
-        match (a.get(i), b.get(j)) {
-            (Some(x), Some(y)) if x == y => {
-                i += 1;
-                j += 1;
-            }
-            (Some(x), Some(y)) if x < y => {
-                out.push(*x);
-                i += 1;
-            }
-            (Some(x), None) => {
-                out.push(*x);
-                i += 1;
-            }
-            (_, Some(y)) => {
-                out.push(*y);
-                j += 1;
-            }
-            (None, None) => unreachable!("the loop ends first"),
+/// Append the ids in exactly one of two ascending lists to `out`, ascending.
+pub(crate) fn put_in_one(a: &[EntityId], b: &[EntityId], out: &mut Vec<EntityId>) {
+    if a == b {
+        return;
+    }
+    let mut b = b.iter().copied().peekable();
+    for &id in a {
+        while let Some(before) = b.next_if(|&other| other < id) {
+            out.push(before);
+        }
+        if b.next_if_eq(&id).is_none() {
+            out.push(id);
         }
     }
-    out
+    out.extend(b);
 }
 
 /// A state hash being put together from its parts, in order: see [`StateHash`].
@@ -746,6 +580,11 @@ fn column_digest(info: &ComponentInfo, column: &dyn AnyColumn, section: &mut Vec
     xxh3_128(section)
 }
 
+/// How many bytes [`put_ids`] puts.
+fn ids_len(rows: &Rows) -> usize {
+    4 + rows.len() * 8
+}
+
 /// A count, then the ids of the rows that are not gone (little-endian `u64`s: on the
 /// little-endian targets snapshots require, the ids' own bytes).
 fn put_ids(rows: &Rows, out: &mut impl Sink) {
@@ -760,181 +599,12 @@ fn put_ids(rows: &Rows, out: &mut impl Sink) {
 }
 
 impl World {
-    pub fn filtered_snapshot(&self, filter: &impl SnapshotFilter) -> Snapshot {
-        let mut out = Vec::with_capacity(4096);
-        out.extend_from_slice(&header(self));
-        self.put_filtered_entities(filter, &mut out);
-        out.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
-        let mut rows = Vec::new();
-        for (info, column) in self.schema.components().iter().zip(&self.columns) {
-            put_filtered_column(info, &**column, filter, &mut rows, &mut out);
-        }
-        Snapshot(out)
-    }
-
-    fn put_filtered_entities(&self, filter: &impl SnapshotFilter, out: &mut Vec<u8>) {
-        let count = self.entities.iter().filter(|&id| filter.entity(id)).count();
-        out.extend_from_slice(&(count as u32).to_le_bytes());
-        for id in self.entities.iter() {
-            if filter.entity(id) {
-                out.extend_from_slice(&id.0.to_le_bytes());
-            }
-        }
-    }
-
-    /// [`World::filtered_snapshot`], the same bytes, made with what `cache` kept from the last
-    /// snapshot it made with a filter like `filter` (the same client's view, a few ticks ago):
-    /// a column whose contents have not changed since (its stamp), for which the filter writes
-    /// the same [key](SnapshotFilter::component_key) and none of whose entities was hidden then
-    /// and is not now or the other way round, is copied from the cache instead of filtered row
-    /// by row. What a snapshot costs then follows what changed, not what there is.
-    ///
-    /// A filter that does not list what it [hides](SnapshotFilter::hidden) is snapshotted in full.
-    pub fn cached_snapshot(&self, filter: &impl SnapshotFilter, cache: &mut ViewCache) -> Snapshot {
-        self.shared_snapshot(filter, None, cache)
-    }
-
-    /// Bring `cache` up to `filter`'s view of the world as it is now without making a snapshot of
-    /// it: every column filtered that [`World::cached_snapshot`] would filter. For a cache kept
-    /// for several filters at once: what a group of clients' views have in common, filtered once
-    /// and then lent to each of them ([`World::shared_snapshot`]) by any one of theirs. A filter
-    /// that does not list what it hides leaves `cache` holding nothing.
-    pub fn view_sections(&self, filter: &impl SnapshotFilter, cache: &mut ViewCache) {
-        match filter.hidden() {
-            Some(hidden) => self.refresh(filter, hidden, None, cache),
-            None => *cache = ViewCache::default(),
-        }
-        // No snapshot was made: the marks of the last one made, if any, are let go.
-        cache.marked = None;
-    }
-
-    /// [`World::cached_snapshot`], the same bytes, taking from `shared` (a cache another filter
-    /// brought up to this world: [`World::view_sections`]) every column it holds as this filter
-    /// would make it: the two hide the same entities, the column is as it was when `shared` kept
-    /// it (its stamp), and both filters write the same [key](SnapshotFilter::component_key) for
-    /// it, which is all a column's filtered bytes depend on. Those columns are neither filtered
-    /// nor kept in `cache`; the others (what this filter alone is shown: its key differs) are, as
-    /// ever. So the clients of one group cost one filtering of what they share, and each its own
-    /// of the little that is its alone. A `shared` that fits nowhere changes nothing.
-    ///
-    /// The snapshot's marks ([`ViewCache::take_marks`]) are `cache`'s to give, as ever: a section
-    /// taken from `shared` is marked with the token `shared` has for it.
-    pub fn shared_snapshot(
-        &self,
-        filter: &impl SnapshotFilter,
-        shared: Option<&ViewCache>,
-        cache: &mut ViewCache,
-    ) -> Snapshot {
-        let Some(hidden) = filter.hidden() else {
-            cache.marked = None;
-            return self.filtered_snapshot(filter);
-        };
-        self.refresh(filter, hidden, shared, cache);
-        // Each section from where it is: the shared cache's where it lends it, with the token it
-        // has for it there, and this cache's own otherwise.
-        let lender = |lent: bool| shared.filter(|_| lent);
-        let (entities, token) = match lender(cache.lent) {
-            Some(shared) => (&shared.entities.1, shared.entities_token),
-            None => (&cache.entities.1, cache.entities_token),
-        };
-        let sections = cache.columns.iter().enumerate().map(|(i, kept)| match lender(kept.lent) {
-            Some(shared) => &shared.columns[i],
-            None => kept,
-        });
-        // Size the output from the bytes it will actually hold. The entity list alone can exceed
-        // 4 KB, and changed columns can grow since the previous view.
-        let size = HEADER + entities.len() + 4 + sections.clone().map(|kept| kept.section.len()).sum::<usize>();
-        let mut out = Vec::with_capacity(size);
-        let header = header(self);
-        cache.marked = Some(header);
-        out.extend_from_slice(&header);
-        out.extend_from_slice(entities);
-        cache.marks.clear();
-        cache.marks.reserve_exact(1 + cache.columns.len());
-        cache.marks.push(SectionMark { end: out.len(), token });
-        out.extend_from_slice(&(self.columns.len() as u32).to_le_bytes());
-        for kept in sections {
-            out.extend_from_slice(&kept.section);
-            cache.marks.push(SectionMark { end: out.len(), token: kept.token });
-        }
-        debug_assert!(cache.marks.iter().all(|mark| mark.token != 0), "a section of a cached view has no token");
-        debug_assert_eq!(out, self.filtered_snapshot(filter).0, "a cached view differs from a fresh one");
-        Snapshot(out)
-    }
-
-    /// Bring `cache` up to `filter`'s view (which hides `hidden`) of the world as it is now:
-    /// every column either marked as lent by `shared` or kept, filtered anew (under a new token)
-    /// where what was kept no longer holds.
-    ///
-    /// What is kept holds for the entities the cache last hid (`ViewCache::hidden`), so a column
-    /// or the entity list taken from `shared` is dropped here, its token with it: left kept, it
-    /// would miss whoever came into or went out of sight while it was not looked at. Kept again
-    /// later, it is filtered anew.
-    fn refresh(
-        &self,
-        filter: &impl SnapshotFilter,
-        hidden: &[EntityId],
-        shared: Option<&ViewCache>,
-        cache: &mut ViewCache,
-    ) {
-        let components = self.schema.components();
-        let fingerprint = self.schema.fingerprint();
-        if cache.fingerprint != fingerprint || cache.columns.len() != components.len() {
-            *cache = ViewCache { fingerprint, ..ViewCache::default() };
-            cache.columns.resize_with(components.len(), Kept::default);
-        }
-        // A shared cache lends only to a filter that hides exactly whom it hid.
-        let shared = shared
-            .filter(|s| s.fingerprint == fingerprint && s.columns.len() == components.len() && s.hidden == hidden);
-        // Who was hidden then and is not now, or the other way round: a column holding any of
-        // them is filtered anew.
-        let flipped = either_not_both(&cache.hidden, hidden);
-        let entities = self.entities.stamp();
-        cache.lent = shared.is_some_and(|s| s.entities.0 == entities);
-        if cache.lent {
-            (cache.entities, cache.entities_token) = ((0, Vec::new()), 0);
-        } else if cache.entities.0 != entities || !flipped.is_empty() {
-            cache.entities.1.clear();
-            self.put_filtered_entities(filter, &mut cache.entities.1);
-            cache.entities.0 = entities;
-            cache.entities_token = fresh_token();
-        }
-        let (mut reused, mut filtered) = (0, 0);
-        let mut rows = Vec::new();
-        for (i, ((info, column), kept)) in components.iter().zip(&self.columns).zip(&mut cache.columns).enumerate() {
-            let stamp = column.stamp();
-            cache.key.clear();
-            filter.component_key(info, &mut cache.key);
-            kept.lent = shared.is_some_and(|s| s.columns[i].stamp == stamp && s.columns[i].key == cache.key);
-            if kept.lent {
-                reused += 1;
-                if kept.stamp != 0 {
-                    (kept.stamp, kept.token, kept.section) = (0, 0, Vec::new());
-                }
-                continue;
-            }
-            let same = kept.stamp == stamp
-                && kept.key == cache.key
-                && !flipped.iter().any(|&id| column.rows().position(id).is_some());
-            if same {
-                reused += 1;
-            } else {
-                filtered += 1;
-                kept.section.clear();
-                put_filtered_column(info, &**column, filter, &mut rows, &mut kept.section);
-                kept.stamp = stamp;
-                kept.token = fresh_token();
-                std::mem::swap(&mut kept.key, &mut cache.key);
-            }
-        }
-        cache.hidden.clear();
-        cache.hidden.extend_from_slice(hidden);
-        (cache.reused, cache.filtered) = (reused, filtered);
-    }
-
     pub fn snapshot(&self) -> Snapshot {
-        let mut bytes = Vec::with_capacity(4096);
+        let components = self.schema.components();
+        let columns: usize = components.iter().zip(&self.columns).map(|(info, column)| column_len(info, &**column)).sum();
+        let mut bytes = Vec::with_capacity(HEADER + ids_len(self.entities.rows()) + 4 + columns);
         encode(self, &mut bytes);
+        debug_assert_eq!(bytes.len(), bytes.capacity(), "a snapshot is as long as was reckoned");
         Snapshot(bytes)
     }
 
@@ -957,11 +627,8 @@ impl World {
             .collect();
         // The rest, encoded into one page.
         let len = |i: usize| match i {
-            0 => 4 + self.entities.len() * 8,
-            _ => {
-                let info = &components[i - 1];
-                2 + info.name.len() + 12 + self.columns[i - 1].rows().len() * (8 + info.size)
-            }
+            0 => ids_len(self.entities.rows()),
+            _ => column_len(&components[i - 1], &*self.columns[i - 1]),
         };
         let mut page = Vec::with_capacity((0..stamps.len()).filter(|&i| shared[i].is_none()).map(len).sum());
         let mut at = vec![0..0; stamps.len()];
@@ -1024,7 +691,7 @@ impl World {
         if sections.entities.stamp != self.entities.stamp() {
             let ids = ids_of(sections.entities.bytes());
             let alive: Vec<EntityId> = self.entities.rows().alive().collect();
-            differences.entities = either_not_both(&ids, &alive);
+            put_in_one(&ids, &alive, &mut differences.entities);
         }
         if sections.columns.len() != self.columns.len() {
             differences.tick = true;

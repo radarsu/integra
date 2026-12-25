@@ -38,7 +38,7 @@ use integra_math::trig::wrap_angle;
 use serde::{Deserialize, Serialize};
 
 use super::clip::{Clip, Sample};
-use super::humanoid::{BONE_COUNT, PARENTS, Rig, bone};
+use super::humanoid::{BONE_COUNT, Rig, bone};
 use super::ik;
 use crate::math::{Quat, Rigid, V3};
 use crate::pose::Pose;
@@ -395,6 +395,8 @@ struct Buffers {
     jump: Sample,
     second: Sample,
     posed: Sample,
+    /// An action's pose before it is laid over the gait's.
+    action: super::action::Weighted,
 }
 
 /// Scratch, not state: any two are alike.
@@ -582,18 +584,6 @@ fn shoulder_rhythm(rig: &Rig, globals: &mut [Quat; BONE_COUNT], amount: f32) {
         // The left clavicle lies along +X: up is a turn about +Z, forward one about −Y.
         let turn = Quat::from_axis_angle(V3::Y, -side * reach) * Quat::from_axis_angle(V3::Z, side * raise);
         globals[shoulder] = chest * turn * chest.conjugate() * globals[shoulder];
-    }
-}
-
-/// Give canonical bone `b` model-space rotation `q`, children following.
-fn set_global(locals: &mut [Quat], globals: &mut [Quat; BONE_COUNT], b: usize, q: Quat) {
-    let parent = PARENTS[b].map(|p| globals[p]).unwrap_or(Quat::IDENTITY);
-    locals[b] = parent.conjugate() * q;
-    for i in b..BONE_COUNT {
-        globals[i] = match PARENTS[i] {
-            Some(p) => globals[p] * locals[i],
-            None => locals[i],
-        };
     }
 }
 
@@ -1025,9 +1015,11 @@ impl Gait {
         self.sample(moveset, &mut s);
         self.relax_hands(style, &mut s);
         if let Some((layer, set)) = actions {
-            layer.apply(set, &mut s);
+            layer.apply(set, &mut s, &mut self.buffers.get_mut().action);
         }
-        let action_weight = |bone| actions.map_or(0.0, |(layer, set)| layer.weight(bone, set));
+        // How much of each bone the actions have taken over from the gait.
+        let owned = actions.map_or([0.0; BONE_COUNT], |(layer, set)| layer.weights(set));
+        let action_weight = |bone: usize| owned[bone];
         let ground = 1.0 - self.air;
         let (_, warp) = self.stride(moveset, leg);
         // An action that drives the legs (a lunge) authors its own strides: none of the gait's warp.
@@ -1155,18 +1147,24 @@ impl Gait {
         .clamp(0.0, 1.0);
         if arms > 0.0 {
             let sway = (self.phase * TAU).sin() * 0.05;
-            for (side, upper, fore, hand) in [
-                (1.0f32, bone::UPPER_ARM_L, bone::FOREARM_L, bone::HAND_L),
-                (-1.0, bone::UPPER_ARM_R, bone::FOREARM_R, bone::HAND_R),
-            ] {
+            for (side, upper) in [(1.0f32, bone::UPPER_ARM_L), (-1.0, bone::UPPER_ARM_R)] {
                 let along = V3::new(side, 0.0, 0.0);
                 let palms = Quat::from_axis_angle(along, side * FRAC_PI_2);
                 let trail = V3::new(0.24 * side, -0.12 + sway * side, -0.96).normalize();
                 let wrist = V3::new(0.18 * side, -0.02 + sway * side, -0.98).normalize();
-                for (b, direction) in [(upper, trail), (fore, wrist), (hand, wrist)] {
-                    let target = Quat::from_rotation_arc(along, direction) * palms;
-                    let blended = globals[b].nlerp(target, arms);
-                    set_global(&mut s.rotations, &mut globals, b, blended);
+                let trailing = Quat::from_rotation_arc(along, trail) * palms;
+                let folded = Quat::from_rotation_arc(along, wrist) * palms;
+                // The upper arm, the forearm and the hand follow one another, then the hand's
+                // thumb and fingers.
+                let mut above = globals[upper - 1];
+                for (b, target) in (upper..).zip([trailing, folded, folded]) {
+                    let turned = above.conjugate() * (above * s.rotations[b]).nlerp(target, arms);
+                    s.rotations[b] = turned;
+                    above = above * turned;
+                    globals[b] = above;
+                }
+                for digit in upper + 3..upper + 5 {
+                    globals[digit] = above * s.rotations[digit];
                 }
             }
         }
@@ -1384,7 +1382,7 @@ impl Gait {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anim::humanoid::BONES;
+    use crate::anim::humanoid::{BONES, PARENTS};
     use crate::recipe::{Bone, Skeleton};
 
     #[test]

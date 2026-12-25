@@ -23,7 +23,7 @@
 //! centre) for the game to turn into whatever falls; [`Island::lump`] packs one as a dense box
 //! (`lump`), what a falling mass is drawn from.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -32,8 +32,8 @@ use integra_kernel::{Component, EntityId, World};
 use serde::{Deserialize, Serialize};
 
 use crate::base::Base;
-use crate::state::Matter;
-use crate::{BEDROCK, BRICK, BRICK_VOXELS, FULL, MATERIALS, fill, index, material, split};
+use crate::state::{Matter, corner};
+use crate::{BEDROCK, BRICK, BRICK_VOXELS, FULL, MATERIALS, fill, index, material};
 
 /// A brick whose matter may have lost its hold (it was dug), waiting for [`settle`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Pod, Zeroable, Serialize, Deserialize)]
@@ -120,14 +120,11 @@ pub fn unsettle(world: &mut World, bricks: &[[i32; 3]]) {
     if bricks.is_empty() {
         return;
     }
-    let mut queued: Vec<[i32; 3]> = world.iter::<Unsettled>().map(|(_, u)| u.brick).collect();
-    queued.sort_unstable();
+    let mut queued: BTreeSet<[i32; 3]> = world.iter::<Unsettled>().map(|(_, u)| u.brick).collect();
     for &c in bricks {
-        if queued.binary_search(&c).is_err() {
+        if queued.insert(c) {
             let e = world.spawn();
             world.insert(e, Unsettled { brick: c, _pad: 0 });
-            let at = queued.partition_point(|q| *q < c);
-            queued.insert(at, c);
         }
     }
 }
@@ -167,45 +164,74 @@ pub fn settle(world: &mut World, base: &Arc<Base>, budget: Budget, tick: u64) ->
     out
 }
 
-const UNSEEN: u8 = 0;
-const ANCHORED: u8 = 1;
-const OPEN: u8 = 2;
-const FALLING: u8 = 3;
+/// What a pass knows of a voxel: empty (or beyond the top); holding what touches it (an anchor, or
+/// found to reach one); solid and not looked at; in the search under way; in an island.
+const EMPTY: u8 = 0;
+const HOLDS: u8 = 1;
+const UNSEEN: u8 = 2;
+const OPEN: u8 = 3;
+const FALLING: u8 = 4;
 
-/// A brick as one pass reads it: its voxels, what the pass found of each, and whether its column
-/// is untouched ground (anchored throughout).
+/// A brick as one pass reads it.
 struct Slot {
-    voxels: Arc<[u8]>,
-    state: Vec<u8>,
+    at: [i32; 3],
+    /// Whether its column is untouched ground, anchored throughout.
     ground: bool,
+    /// What is known of each voxel.
+    states: Box<[u8; BRICK_VOXELS]>,
+    /// Its voxels (none for ground, which never falls).
+    voxels: Option<Arc<[u8]>>,
+    /// The slots of the bricks over its faces, in the order of [`FACES`], plus one (0: not looked
+    /// up).
+    near: [u32; 6],
 }
+
+/// A voxel: its slot, and its place there ([`index`]).
+#[derive(Clone, Copy)]
+struct Place {
+    slot: u32,
+    at: u32,
+}
+
+/// A step over a face: to the brick `to` from the places that are `edge` under `mask`, and how
+/// far it is to the next voxel's place inside one.
+struct Face {
+    to: [i32; 3],
+    mask: u32,
+    edge: u32,
+    step: i32,
+}
+
+const fn face(to: [i32; 3], mask: u32, edge: u32, step: i32) -> Face {
+    Face { to, mask, edge, step }
+}
+
+/// Pushed in this order: the last (down) is searched first, so ground finds bedrock fast.
+const FACES: [Face; 6] = [
+    face([0, 1, 0], 0x00f, 0x00f, 1),
+    face([1, 0, 0], 0x0f0, 0x0f0, 16),
+    face([-1, 0, 0], 0x0f0, 0, -16),
+    face([0, 0, 1], 0xf00, 0xf00, 256),
+    face([0, 0, -1], 0xf00, 0, -256),
+    face([0, -1, 0], 0x00f, 0, -1),
+];
 
 struct Search<'a> {
     matter: &'a Matter,
-    base: &'a Base,
-    slots: BTreeMap<[i32; 3], Slot>,
+    slots: Vec<Slot>,
+    by_brick: BTreeMap<[i32; 3], u32>,
     limit: usize,
     visited: usize,
-    stack: Vec<[i32; 3]>,
-    found: Vec<[i32; 3]>,
-}
-
-/// What is at a voxel, for a search.
-enum At {
-    /// Empty, or beyond the top.
-    Empty,
-    /// Holds whatever touches it.
-    Anchor,
-    /// Solid, with what the pass knows of it.
-    Solid(u8),
+    stack: Vec<Place>,
+    found: Vec<Place>,
 }
 
 impl<'a> Search<'a> {
     fn new(matter: &'a Matter, limit: usize) -> Search<'a> {
         Search {
             matter,
-            base: matter.base(),
-            slots: BTreeMap::new(),
+            slots: Vec::new(),
+            by_brick: BTreeMap::new(),
             limit: limit.max(1),
             visited: 0,
             stack: Vec::new(),
@@ -213,128 +239,174 @@ impl<'a> Search<'a> {
         }
     }
 
-    fn slot(&mut self, c: [i32; 3]) -> &mut Slot {
-        let (matter, base) = (self.matter, self.base);
-        self.slots.entry(c).or_insert_with(|| {
-            let ground = !matter.slow(c[0] * BRICK, c[2] * BRICK);
-            let voxels = if ground { base.brick(c) } else { matter.brick(c) };
-            Slot { state: if ground { Vec::new() } else { vec![UNSEEN; BRICK_VOXELS] }, voxels, ground }
-        })
-    }
-
-    fn at(&mut self, v: [i32; 3]) -> At {
-        let e = self.base.extent;
-        if v[1] >= e.max[1] {
-            return At::Empty;
+    /// The slot of the brick at `c`, read if it was not.
+    fn slot(&mut self, c: [i32; 3]) -> u32 {
+        if let Some(&slot) = self.by_brick.get(&c) {
+            return slot;
         }
-        if v[1] < e.min[1] || v[0] < e.min[0] || v[0] >= e.max[0] || v[2] < e.min[2] || v[2] >= e.max[2] {
-            return At::Anchor;
-        }
-        let (bx, lx) = split(v[0]);
-        let (by, ly) = split(v[1]);
-        let (bz, lz) = split(v[2]);
-        let slot = self.slot([bx, by, bz]);
-        let i = index(lx, ly, lz);
-        let voxel = slot.voxels[i];
-        if fill(voxel) == 0 {
-            At::Empty
-        } else if slot.ground || material(voxel) == BEDROCK {
-            At::Anchor
+        let base = self.matter.base();
+        let extent = base.extent;
+        let ground = !self.matter.slow(c[0] * BRICK, c[2] * BRICK);
+        let mut states = Box::new([EMPTY; BRICK_VOXELS]);
+        let mut voxels = None;
+        let first = c.map(|a| a * BRICK);
+        let last = first.map(|a| a + BRICK - 1);
+        let beside = [0, 2].into_iter().any(|a| last[a] < extent.min[a] || first[a] >= extent.max[a]);
+        if beside {
+            // Beside the map, where only what lies over it is empty (below).
+        } else if ground {
+            for (n, column) in states.as_chunks_mut::<{ BRICK as usize }>().0.iter_mut().enumerate() {
+                let height = base.height(first[0] + n as i32 % BRICK, first[2] + n as i32 / BRICK);
+                for (state, j) in column.iter_mut().zip(first[1]..) {
+                    *state = if base.ground_fill(height, j) == 0 { EMPTY } else { HOLDS };
+                }
+            }
         } else {
-            At::Solid(slot.state[i])
+            let brick = self.matter.brick(c);
+            for (state, &v) in states.iter_mut().zip(&brick[..]) {
+                *state = match (fill(v), material(v)) {
+                    (0, _) => EMPTY,
+                    (_, BEDROCK) => HOLDS,
+                    _ => UNSEEN,
+                };
+            }
+            voxels = Some(brick);
         }
+        if !extent.contains(first) || !extent.contains(last) {
+            // Over the extent all is air; beside and under it, what holds.
+            for (i, state) in states.iter_mut().enumerate() {
+                let at = i as i32;
+                let v = [first[0] + (at >> 4 & 15), first[1] + (at & 15), first[2] + (at >> 8)];
+                if v[1] >= extent.max[1] {
+                    *state = EMPTY;
+                } else if !extent.contains(v) {
+                    *state = HOLDS;
+                }
+            }
+        }
+        let slot = self.slots.len() as u32;
+        self.slots.push(Slot { at: c, ground, states, voxels, near: [0; 6] });
+        self.by_brick.insert(c, slot);
+        slot
     }
 
-    fn mark(&mut self, v: [i32; 3], state: u8) {
-        let (bx, lx) = split(v[0]);
-        let (by, ly) = split(v[1]);
-        let (bz, lz) = split(v[2]);
-        let slot = self.slot([bx, by, bz]);
-        if !slot.ground {
-            slot.state[index(lx, ly, lz)] = state;
+    #[inline]
+    fn state(&self, p: Place) -> u8 {
+        self.slots[p.slot as usize].states[p.at as usize]
+    }
+
+    #[inline]
+    fn mark(&mut self, p: Place, state: u8) {
+        self.slots[p.slot as usize].states[p.at as usize] = state;
+    }
+
+    /// The voxel over face `f` of `p`.
+    #[inline]
+    fn over(&mut self, p: Place, f: usize) -> Place {
+        let face = &FACES[f];
+        if p.at & face.mask != face.edge {
+            return Place { slot: p.slot, at: p.at.wrapping_add_signed(face.step) };
         }
+        let near = match self.slots[p.slot as usize].near[f] {
+            0 => {
+                let at = self.slots[p.slot as usize].at;
+                let near = self.slot([at[0] + face.to[0], at[1] + face.to[1], at[2] + face.to[2]]) + 1;
+                self.slots[p.slot as usize].near[f] = near;
+                near
+            }
+            near => near,
+        };
+        // The other end of the row.
+        Place { slot: near - 1, at: p.at.wrapping_add_signed(-15 * face.step) }
     }
 
     /// Search from every solid voxel with an empty face in brick `c` and the shell around it.
     fn brick(&mut self, c: [i32; 3], islands: &mut Vec<Island>) {
-        if self.slot(c).ground {
+        let here = self.slot(c);
+        if self.slots[here as usize].ground {
             return;
         }
-        let o = [c[0] * BRICK, c[1] * BRICK, c[2] * BRICK];
-        for z in -1..=BRICK {
-            for x in -1..=BRICK {
-                for y in -1..=BRICK {
-                    let v = [o[0] + x, o[1] + y, o[2] + z];
-                    if !matches!(self.at(v), At::Solid(UNSEEN)) {
+        let mut around = [0; 27];
+        for (i, slot) in (0..).zip(&mut around) {
+            *slot = self.slot([c[0] + i / 3 % 3 - 1, c[1] + i % 3 - 1, c[2] + i / 9 - 1]);
+        }
+        for z in BRICK - 1..=2 * BRICK {
+            for x in BRICK - 1..=2 * BRICK {
+                for y in BRICK - 1..=2 * BRICK {
+                    let slot = around[((z >> 4) * 9 + (x >> 4) * 3 + (y >> 4)) as usize];
+                    let v = Place { slot, at: index(x & 15, y & 15, z & 15) as u32 };
+                    if self.state(v) != UNSEEN {
                         continue;
                     }
-                    let open = NEIGHBOURS
-                        .iter()
-                        .any(|d| matches!(self.at([v[0] + d[0], v[1] + d[1], v[2] + d[2]]), At::Empty));
-                    if open && let Some(island) = self.flood(v) {
-                        islands.push(island);
+                    let open = (0..FACES.len()).any(|f| {
+                        let n = self.over(v, f);
+                        self.state(n) == EMPTY
+                    });
+                    if open && !self.holds(v) {
+                        islands.push(self.island());
                     }
                 }
             }
         }
     }
 
-    /// The body of matter `seed` is in: `None` if it holds, else the island (marked as falling).
-    fn flood(&mut self, seed: [i32; 3]) -> Option<Island> {
+    /// Whether the body of matter `seed` is in holds; if not, it is what is `found`, marked as
+    /// falling.
+    fn holds(&mut self, seed: Place) -> bool {
         self.stack.clear();
         self.found.clear();
         self.stack.push(seed);
         self.found.push(seed);
         self.mark(seed, OPEN);
-        let mut anchored = false;
+        let mut holds = false;
         'search: while let Some(v) = self.stack.pop() {
-            for d in NEIGHBOURS {
-                let n = [v[0] + d[0], v[1] + d[1], v[2] + d[2]];
-                match self.at(n) {
-                    At::Empty | At::Solid(OPEN) | At::Solid(FALLING) => {}
-                    At::Anchor | At::Solid(ANCHORED) => {
-                        anchored = true;
+            for f in 0..FACES.len() {
+                let n = self.over(v, f);
+                match self.state(n) {
+                    HOLDS => {
+                        holds = true;
                         break 'search;
                     }
-                    At::Solid(_) => {
+                    UNSEEN => {
                         self.mark(n, OPEN);
                         self.stack.push(n);
                         self.found.push(n);
                         if self.found.len() > self.limit {
-                            anchored = true;
+                            holds = true;
                             break 'search;
                         }
                     }
+                    _ => {}
                 }
             }
         }
         self.visited += self.found.len();
-        let found = std::mem::take(&mut self.found);
-        let state = if anchored { ANCHORED } else { FALLING };
-        for &v in &found {
-            self.mark(v, state);
+        for i in 0..self.found.len() {
+            self.mark(self.found[i], if holds { HOLDS } else { FALLING });
         }
-        let island = (!anchored).then(|| self.island(&found));
-        self.found = found;
-        island
+        holds
     }
 
-    fn island(&mut self, voxels: &[[i32; 3]]) -> Island {
-        let s = self.base.config.voxel;
+    /// What was found, as an island.
+    fn island(&self) -> Island {
+        let base = self.matter.base();
+        let s = base.config.voxel;
         let unit = s * s * s / if integra_kernel::fault!("matter.island_volume_over_16") { 16.0 } else { FULL as f32 };
-        let (mut min, mut max) = (voxels[0], voxels[0]);
+        let (mut min, mut max) = ([i32::MAX; 3], [i32::MIN; 3]);
         let mut volume = [0.0f32; MATERIALS];
         let (mut sum, mut weight) = (Vec3::ZERO, 0.0f32);
-        let mut values = Vec::with_capacity(voxels.len());
-        for &v in voxels {
+        let mut voxels = Vec::with_capacity(self.found.len());
+        let mut values = Vec::with_capacity(self.found.len());
+        for p in &self.found {
+            let slot = &self.slots[p.slot as usize];
+            let at = p.at as i32;
+            let v = [slot.at[0] * BRICK + (at >> 4 & 15), slot.at[1] * BRICK + (at & 15), slot.at[2] * BRICK + (at >> 8)];
             for a in 0..3 {
-                min[a] = if v[a] < min[a] { v[a] } else { min[a] };
-                max[a] = if v[a] > max[a] { v[a] } else { max[a] };
+                min[a] = min[a].min(v[a]);
+                max[a] = max[a].max(v[a]);
             }
-            let (bx, lx) = split(v[0]);
-            let (by, ly) = split(v[1]);
-            let (bz, lz) = split(v[2]);
-            let voxel = self.slot([bx, by, bz]).voxels[index(lx, ly, lz)];
+            let voxel = slot.voxels.as_ref().expect("ground never falls")[p.at as usize];
+            voxels.push(v);
             values.push(voxel);
             let f = fill(voxel) as f32;
             volume[material(voxel) as usize] += f * unit;
@@ -343,18 +415,15 @@ impl<'a> Search<'a> {
             sum += middle * f;
             weight += f;
         }
-        let corner = |v: [i32; 3]| Vec3::new(v[0] as f32 * s, v[1] as f32 * s, v[2] as f32 * s);
         Island {
-            voxels: voxels.to_vec(),
+            voxels,
             values,
             min,
             max,
-            bounds: Aabb { min: corner(min), max: corner([max[0] + 1, max[1] + 1, max[2] + 1]) },
+            bounds: Aabb { min: corner(base, min), max: corner(base, max.map(|a| a + 1)) },
             volume,
-            center: if weight > 0.0 { sum * (1.0 / weight) } else { corner(min) },
+            // Every voxel of it has some fill, so it weighs something.
+            center: sum * (1.0 / weight),
         }
     }
 }
-
-/// Faces, pushed in this order: the last (down) is searched first, so ground finds bedrock fast.
-const NEIGHBOURS: [[i32; 3]; 6] = [[0, 1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, -1, 0]];

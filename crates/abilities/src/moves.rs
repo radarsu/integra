@@ -28,6 +28,8 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::timeline::Struck;
+
 /// A move's index in its [`Moveset`].
 pub type MoveId = u16;
 
@@ -427,8 +429,9 @@ impl<E> Moveset<E> {
 
     /// What is wrong with it, if anything: more moves than a [`Timeline`](crate::Timeline) tells
     /// apart (it keeps its move plus one), a move with no phase, or more hits or cues than a
-    /// [`Step`](crate::Step) tells apart, a charge on a phase that is not held (or a held phase with
-    /// no charge), a branch to no move, an anchor past its phases, a pace that goes back in time.
+    /// [`Step`](crate::Step) tells apart, a hit of a group past those a [`Struck`] does, a charge
+    /// on a phase that is not held (or a held phase with no charge), a branch to no move, an anchor
+    /// past its phases, a pace that goes back in time.
     pub fn check(&self) -> Result<(), String> {
         let count = self.moves.len();
         if count > MoveId::MAX as usize {
@@ -456,6 +459,9 @@ impl<E> Moveset<E> {
                 anchor(&h.at, "a hit")?;
                 if let Some(u) = &h.until {
                     anchor(u, "a hit's end")?;
+                }
+                if h.group >= Struck::GROUPS {
+                    return Err(format!("move `{n}`: a hit of group {} of the {} there are", h.group, Struck::GROUPS));
                 }
             }
             for c in &m.cues {

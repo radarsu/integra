@@ -42,7 +42,8 @@
 //!   hold this frame; an instance past it is counted out again, so no run is overrun.
 //! - **What stays on the CPU.** `Fallback`; sets smaller than [`MIN_INSTANCES`] (a dispatch costs
 //!   more than culling them); merged rigid sets (pretransformed, drawn by index ranges); water;
-//!   and whatever does not fit the output buffer's binding ([`MAX_OUT_BYTES`]) that frame.
+//!   whatever does not fit the output buffer's binding ([`MAX_OUT_BYTES`]) that frame; and a set
+//!   of more instances than a storage binding holds.
 //! - **What it counted.** The arguments are copied back (a frame or two late, without waiting),
 //!   for the frame stats ([`CullStats`], and the instances and triangles of every indirect draw).
 
@@ -73,15 +74,7 @@ impl Clusters {
     }
 
     pub(crate) fn replace(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, set: &InstanceSet) {
-        let data: Vec<_> = set
-            .clusters
-            .iter()
-            .map(|c| {
-                let (p, r) = c.sphere;
-                [p[0], p[1], p[2], r]
-            })
-            .collect();
-        self.0.upload(device, queue, &data);
+        self.0.upload(device, queue, &set.clusters);
     }
 
     /// Free its buffer now (gpu.rs, *What is let go is destroyed*).
@@ -94,14 +87,8 @@ impl Clusters {
             dirty.iter().map(|r| r.start / CLUSTER_SIZE as u32..r.end.div_ceil(CLUSTER_SIZE as u32)).collect();
         uploads::coalesce(&mut ranges, 16, 1);
         for range in ranges {
-            let data: Vec<_> = set.clusters[range.start as usize..range.end as usize]
-                .iter()
-                .map(|c| {
-                    let (p, r) = c.sphere;
-                    [p[0], p[1], p[2], r]
-                })
-                .collect();
-            uploads::write_buffer(queue, &self.0.buffer, range.start as u64 * 16, bytemuck::cast_slice(&data));
+            let data = &set.clusters[range.start as usize..range.end as usize];
+            uploads::write_buffer(queue, &self.0.buffer, range.start as u64 * 16, bytemuck::cast_slice(data));
         }
     }
 }
@@ -313,6 +300,8 @@ pub(crate) struct Culling {
     args_capacity: usize,
     out: wgpu::Buffer,
     out_capacity: u64,
+    /// The largest storage binding the device takes, bytes.
+    most_bound: u64,
     /// Set counters followed by one initial-visibility flag per input instance.
     visibility: wgpu::Buffer,
     visibility_capacity: u64,
@@ -409,6 +398,11 @@ const TEMPLATE_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::COPY_SRC.union(wg
 const PARAMS_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
 
 impl Culling {
+    /// The output buffer at most, bytes.
+    fn most_out(&self) -> u64 {
+        MAX_OUT_BYTES.min(self.most_bound)
+    }
+
     fn draw_slots(&self) -> u32 {
         self.slots + u32::from(self.two_phase)
     }
@@ -491,6 +485,7 @@ impl Culling {
             args_capacity: 1,
             out: buffer(device, "culled instances", size_of::<MeshInstance>() as u64, OUT_USAGE),
             out_capacity: 1,
+            most_bound: device.limits().max_storage_buffer_binding_size,
             visibility: buffer(
                 device,
                 "cull initial visibility",
@@ -662,7 +657,7 @@ impl Culling {
     /// Cull the instances of `set` (its own buffer `instances`) this frame, drawn as `levels`
     /// say (an LOD set's levels, remembering its picks in `state`; or whole); its mesh's sphere
     /// is the set's (centre, radius, mesh space). Its index among this frame's culled sets, or None
-    /// when the output buffer is full.
+    /// when the output buffer is full or the set's instances are more than a binding holds.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add(
         &mut self,
@@ -696,17 +691,22 @@ impl Culling {
             need += bound as u64 * stride as u64;
         }
         let size = size_of::<MeshInstance>() as u64;
-        if (self.out_used + need) * size > MAX_OUT_BYTES {
+        if (self.out_used + need) * size > self.most_out() || count as u64 * size > self.most_bound {
             return None;
         }
         if self.inputs.get(&retained).is_none_or(|(b, c, s, _)| b != instances || c != clusters || s != state) {
+            // (A buffer grown past what its set holds may be larger than a binding: the set is not.)
+            let bound = |buffer| {
+                let size = wgpu::BufferSize::new(wgpu::Buffer::size(buffer).min(self.most_bound / 16 * 16));
+                wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer, offset: 0, size })
+            };
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("cull input"),
                 layout: &self.input_layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: instances.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: clusters.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: state.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 0, resource: bound(instances) },
+                    wgpu::BindGroupEntry { binding: 1, resource: bound(clusters) },
+                    wgpu::BindGroupEntry { binding: 2, resource: bound(state) },
                 ],
             });
             self.inputs.insert(retained, (instances.clone(), clusters.clone(), state.clone(), group));
@@ -765,7 +765,7 @@ impl Culling {
             grown = true;
         }
         if self.out_used > self.out_capacity {
-            let most = MAX_OUT_BYTES / size_of::<MeshInstance>() as u64;
+            let most = self.most_out() / size_of::<MeshInstance>() as u64;
             self.out_capacity = self.out_used.next_power_of_two().min(most);
             self.out = buffer(device, "culled instances", self.out_capacity * size_of::<MeshInstance>() as u64, OUT_USAGE);
             grown = true;

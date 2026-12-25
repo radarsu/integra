@@ -34,7 +34,7 @@
 
 use std::sync::atomic::AtomicU32;
 
-use integra_protocol::ContentFrames;
+use integra_protocol::{ContentFrames, StateCompression};
 
 use super::*;
 

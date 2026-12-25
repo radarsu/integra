@@ -99,9 +99,10 @@ fn hash_sphere(h: &mut H, (c, r): Sphere) {
 fn hash_set(h: &mut H, set: &InstanceSet) {
     h.bytes(bytemuck::cast_slice(&set.data));
     set.data.iter().for_each(|i| hash_sphere(h, instance_sphere(i, BOUNDS)));
-    for c in &set.clusters {
-        h.words(&[c.range.start, c.range.end]);
-        hash_sphere(h, c.sphere);
+    for (c, &[x, y, z, r]) in set.clusters.iter().enumerate() {
+        let run = cluster_run(c, set.len());
+        h.words(&[run.start as u32, run.end as u32]);
+        hash_sphere(h, ([x, y, z], r));
     }
     hash_sphere(h, set.root);
     h.words(&[set.fades.dissolves as u32, set.fades.gives_way as u32]);
@@ -159,7 +160,8 @@ fn view_culls() {
             let list = views([2.0, 3.0, 40.0], count);
             out.clear();
             buckets.clear();
-            let stored = cull.cull(&data, |i| instance_sphere(i, BOUNDS), &list, 0x1fb, &mut out, &mut buckets);
+            let stored =
+                cull.cull(&data, |four| Spheres::of_instances(four, BOUNDS), &list, 0x1fb, &mut out, &mut buckets);
             h.words(&[stored as u32]);
             for (mask, range) in &buckets {
                 h.words(&[*mask as u32, range.start, range.end]);
@@ -521,7 +523,7 @@ pub(crate) fn bench(best: &mut dyn FnMut(&str, usize, usize, &mut dyn FnMut())) 
         best(&format!("a list for {count} views"), 10_000, 500, &mut || {
             out.clear();
             buckets.clear();
-            cull.cull(&data, |i| instance_sphere(i, BOUNDS), &list, u16::MAX, &mut out, &mut buckets);
+            cull.cull(&data, |four| Spheres::of_instances(four, BOUNDS), &list, u16::MAX, &mut out, &mut buckets);
             black_box(&out);
         });
         let set = InstanceSet::new(BOUNDS, &data);

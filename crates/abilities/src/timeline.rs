@@ -521,6 +521,8 @@ pub struct Struck {
 impl Struck {
     /// The most victims kept: past it, nobody more is struck by the move.
     pub const CAPACITY: usize = 8;
+    /// How many hit groups it tells apart ([`Moveset::check`] refuses more).
+    pub const GROUPS: u8 = 8;
 
     pub fn clear(&mut self) {
         *self = Struck::default();

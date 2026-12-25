@@ -483,10 +483,7 @@ impl LodSet {
     /// Whether `view` may see any instance at `level` (as last bounded, [`LodSet::bounds`]): one
     /// of the clusters that may hold it is in view (with `margin` round each, for sway).
     pub(super) fn seen_at(&self, set: &InstanceSet, level: usize, view: &MeshView, margin: f32) -> bool {
-        self.level_clusters[level].iter().any(|&c| {
-            let (centre, radius) = set.clusters[c as usize].sphere;
-            view.classify((centre, radius + margin)).is_some()
-        })
+        self.level_clusters[level].iter().any(|&c| view.sees_any(&set.clusters[c as usize..=c as usize], margin))
     }
 
     /// [`LodSet::bounds`] for eyes up to `slack` metres from `eyes`, worked out afresh, and the
@@ -501,8 +498,8 @@ impl LodSet {
         let offset = set.local_bounds.0.iter().map(|c| c * c).sum::<f32>().sqrt();
         let k = |scale: f32| (scale * lods.size[0]).max(lods.size[1]).min(lods.size[2]);
         let (wide, narrow) = (1.0 + 2.0 * LOD_BAND, 1.0 - 2.0 * LOD_BAND);
-        for (c, (cluster, extent)) in set.clusters.iter().zip(&self.extents).enumerate() {
-            let (centre, radius) = cluster.sphere;
+        for (c, (&[x, y, z, radius], extent)) in set.clusters.iter().zip(&self.extents).enumerate() {
+            let centre = [x, y, z];
             let spread = radius + extent.scale[1] * offset + slack;
             let (mut near, mut far) = (f32::INFINITY, 0.0f32);
             for &eye in eyes {
@@ -516,7 +513,7 @@ impl LodSet {
             let (kmin, kmax) = (k0.min(k1), k0.max(k1));
             let share = extent.share.max(0.0);
             let reach = lods.reach.min(FAR) * share * wide;
-            let count = cluster.range.end - cluster.range.start;
+            let count = cluster_run(c, set.len()).len() as u32;
             for (l, level) in lods.levels.iter().enumerate().take(n) {
                 // Its distances at the least and the greatest size, hysteresis and fade included.
                 let lo = if l == 0 {
@@ -563,11 +560,10 @@ impl LodSet {
             let offset = set.local_bounds.0.iter().map(|c| c * c).sum::<f32>().sqrt();
             let k = |scale: f32| (scale * self.lods.size[0]).max(self.lods.size[1]).min(self.lods.size[2]);
             let last = self.lods.levels[n - 1].until;
-            for (cluster, extent) in set.clusters.iter().zip(&self.extents) {
-                let (centre, radius) = cluster.sphere;
-                let near = distance(centre, eye) - radius - extent.scale[1] * offset;
+            for (c, (&[x, y, z, radius], extent)) in set.clusters.iter().zip(&self.extents).enumerate() {
+                let near = distance([x, y, z], eye) - radius - extent.scale[1] * offset;
                 let reach = (self.lods.reach.min(FAR) * extent.share).min(last.min(FAR) * k(extent.scale[0]).max(k(extent.scale[1])));
-                let range = cluster.range.start as usize..cluster.range.end as usize;
+                let range = cluster_run(c, set.len());
                 if near > reach * (1.0 + 2.0 * LOD_BAND) {
                     self.picked[range].fill(UNKNOWN);
                     continue;

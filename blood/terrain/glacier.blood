@@ -51,7 +51,7 @@ priv const SURFACE_FALL: f32 = 0.05
 /// The most passes the ice surface spreads in.
 priv const MOST_PASSES: u64 = 48
 
-/// The ice over the evolving land.
+/// The ice over the evolving land, with its working space, on a [[Lattice]].
 priv struct Glaciers {
     /// Ice passing through each sample.
     flux: Vec<f32>
@@ -60,67 +60,118 @@ priv struct Glaciers {
     reach: Vec<f32>
     /// Ice depth over each sample, metres.
     depth: Vec<f32>
+    /// 1 where ice spreading from a neighbour may have more to say than when it was last asked.
+    stale: Vec<u8>
 }
 
-/// No ice yet, over `n` samples.
-priv fn no_glaciers(n: u64) -> Glaciers {
-    let none: Vec<f32> = Vec.filled(n, 0.0)
-    Glaciers { flux: none.clone(), surface: none.clone(), reach: none.clone(), depth: none }
+/// No ice yet.
+priv fn glaciers_over(l: Lattice) -> Glaciers {
+    let none: Vec<f32> = Vec.filled(lattice_len(l), 0.0)
+    let stale: Vec<u8> = Vec.filled(lattice_len(l), 0u8)
+    Glaciers { flux: none.clone(), surface: none.clone(), reach: none.clone(), depth: none, stale }
 }
 
-/// Find the ice again over the land `heights`, `dx` metres between samples, which drains by `order` (every sample
-/// after the one it drains to) and `receiver`, under `rain`.
-priv fn settle_ice(
-    mut g: Glaciers, spec: Ice, heights: Grid<f32>, dx: f32, order: Vec<u32>, receiver: Vec<u32>, rain: Vec<f32>,
-) {
-    let h = heights.data
-    let n = h.len()
-    let span = span_of(h)
+/// Find the ice again over the land `h`, `dx` metres between samples, whose water runs as `d` says, under `rain`.
+priv fn settle_ice(mut g: Glaciers, spec: Ice, h: [f32], dx: f32, d: Descent, rain: [f32]) {
+    let l = d.lattice
+    let span = lattice_span(l, h)
     let relief = max(span.high - span.low, 1e-3)
     let line = span.low + spec.snowline * relief
-    let cell = dx * dx
     // Mass balance, passed down the drainage from the heads.
-    for k in 0..n {
-        let above = (h[k] - line) / relief
-        g.flux[k] = cell * (if above > 0.0 { above * rain[k] } else { spec.melt * above })
+    let cell = all(dx * dx)
+    let k: u64 = 0
+    while k < h.len() {
+        let above = (load8(h, k) - all(line)) / all(relief)
+        let gathers = std.simd.f32x8.select(above > all(0.0), above * load8(rain, k), all(spec.melt) * above)
+        store8(cell * gathers, mut g.flux, k)
+        k += LANES
     }
-    let most: f32 = 0.0
-    for back in 1..=n {
-        let k = order[n - back].to_u64()
-        let f = max(0.0, g.flux[k])
-        g.flux[k] = f
-        most = max(most, f)
-        let down = receiver[k].to_u64()
-        if down != k { g.flux[down] += f }
+    pass_down(d, mut g.flux, 0.0)
+    let most = lattice_span(l, g.flux).high
+    if most <= 0.0 {
+        for depth in mut g.depth { depth = 0.0 }
+        return
     }
     // Each sample's own ice, then the surface spread across the valleys.
-    let widest: f32 = 0.0
-    for k in 0..n {
-        g.surface[k] = std.f32.NEG_INFINITY
-        g.reach[k] = 0.0
-        if g.flux[k] > 0.0 && most > 0.0 {
+    for j in 0..l.nz {
+        let k = lattice_row(l, j)
+        let end = k + l.nx
+        while k < end {
+            let flux = load8(g.flux, k)
             // Powers by square roots only: share^0.3125 and share^0.375.
-            let quarter = (g.flux[k] / most).sqrt().sqrt()
-            let eighth = quarter.sqrt()
-            g.surface[k] = h[k] + spec.thickness * quarter * eighth.sqrt()
-            g.reach[k] = 0.5 * (spec.width * quarter * eighth)
-            widest = max(widest, g.reach[k])
+            let quarter = std.simd.f32x8.sqrt(std.simd.f32x8.sqrt(flux / all(most)))
+            let eighth = std.simd.f32x8.sqrt(quarter)
+            let thick = all(spec.thickness) * quarter * std.simd.f32x8.sqrt(eighth)
+            let flows = (flux > all(0.0)) & (load8(h, k) < all(std.f32.INFINITY))
+            store8(std.simd.f32x8.select(flows, load8(h, k) + thick, all(std.f32.NEG_INFINITY)), mut g.surface, k)
+            store8(std.simd.f32x8.select(flows, all(0.5) * (all(spec.width) * quarter * eighth), all(0.0)), mut g.reach, k)
+            k += LANES
         }
     }
-    for _ in 0..std.num.min((widest / dx).floor().to_u64() + 1, MOST_PASSES) {
+    let widest = max(0.0, lattice_span(l, g.reach).high)
+    g.spread(h, dx, l, std.num.min((widest / dx).floor().to_u64() + 1, MOST_PASSES))
+    k = 0
+    while k < h.len() {
+        store8(max8(all(0.0), load8(g.surface, k) - load8(h, k)), mut g.depth, k)
+        k += LANES
+    }
+}
+
+/// Spread the ice's surface over the ground `h` lower than it, in at most `passes` sweeps of the map, each sample taking the
+/// highest that reaches it from its neighbours as they stand.
+///
+/// Asked again, a sample answers as before unless a neighbour's ice has changed: only then is it.
+priv fn Glaciers.spread(mut g: Glaciers, h: [f32], dx: f32, l: Lattice, passes: u64) {
+    // From the sample above a sample's left to its neighbours: straight across, then aslant.
+    let around: [u64; 8] = [
+        l.stride, l.stride + 2, 1, 2 * l.stride + 1, 0, 2, 2 * l.stride, 2 * l.stride + 2,
+    ]
+    let aslant = SQRT_2 * dx
+    let steps: [f32; 8] = [dx, dx, dx, dx, aslant, aslant, aslant, aslant]
+    for stale in mut g.stale { stale = 0 }
+    for j in 0..l.nz {
+        let row = lattice_row(l, j)
+        for k in row..row + l.nx { if g.reach[k] >= dx { g.ask_round(k, around, l.stride) } }
+    }
+    for _ in 0..passes {
         let changed = false
-        for k in 0..n {
-            heights.around8(k, { from, length =>
-                let step = length * dx
-                let surface = g.surface[from] - SURFACE_FALL * step
-                if g.reach[from] >= step && surface > g.surface[k] && surface > h[k] {
-                    g.surface[k] = surface
-                    g.reach[k] = g.reach[from] - step
-                    changed = true
+        for j in 0..l.nz {
+            let k = lattice_row(l, j)
+            let end = k + l.nx
+            while k < end {
+                // Eight at a time while there is nothing to ask.
+                if std.bytes.load_u64_le(g.stale, k) == 0 {
+                    k += LANES
+                    continue
                 }
-            })
+                if g.stale[k] != 0 {
+                    g.stale[k] = 0
+                    let before = max(g.surface[k], h[k])
+                    let (highest, left): (f32, f32) = (before, 0.0)
+                    for n in 0..8 {
+                        let from = k - l.stride - 1 + around[n]
+                        let level = g.surface[from] - SURFACE_FALL * steps[n]
+                        if g.reach[from] >= steps[n] && level > highest {
+                            highest = level
+                            left = g.reach[from] - steps[n]
+                        }
+                    }
+                    if highest > before {
+                        g.surface[k] = highest
+                        g.reach[k] = left
+                        changed = true
+                        if left >= dx { g.ask_round(k, around, l.stride) }
+                    }
+                }
+                k += 1
+            }
         }
         if !changed { break }
     }
-    for k in 0..n { g.depth[k] = max(0.0, g.surface[k] - h[k]) }
+}
+
+/// Have the neighbours of sample `k` asked again.
+@inline(always)
+priv fn Glaciers.ask_round(mut g: Glaciers, k: u64, around: [u64; 8], stride: u64) {
+    for step in around { g.stale[k - stride - 1 + step] = 1 }
 }

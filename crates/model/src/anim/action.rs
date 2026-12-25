@@ -258,14 +258,65 @@ struct Playback {
     /// Fitted to a span ([`ActionLayer::play_fitted`]), or at the action's own rate.
     fit: Option<Fit>,
 }
+impl Playback {
+    fn new(id: usize, fit: Option<Fit>) -> Self {
+        Self { id, time: 0.0, age: 0.0, previous: -f32::EPSILON, fit }
+    }
+    /// On by `dt`, `event` told every event of its clip crossed.
+    fn step(&mut self, action: &Action, dt: f32, event: &mut impl FnMut(&str)) {
+        self.age += dt;
+        self.time = match self.fit {
+            Some(fit) => fit.clip_time(self.age, action.clip.duration(), action.spec.rate),
+            None => self.time + dt * action.spec.rate,
+        };
+        for (name, t) in &action.clip.events {
+            if action.clip.looping {
+                let d = action.clip.duration();
+                let first = ((self.previous - *t) / d).floor() as i64 + 1;
+                let last = ((self.time - *t) / d).floor() as i64;
+                for _ in first.max(0)..=last {
+                    event(name);
+                }
+            } else if *t > self.previous && *t <= self.time {
+                event(name);
+            }
+        }
+        self.previous = self.time;
+    }
+}
+/// A pose, and how much of each bone it owns (a caller of [`ActionLayer::apply`] keeps one for it to
+/// work in).
 #[derive(Clone, Debug)]
-struct Weighted {
+pub struct Weighted {
     sample: Sample,
     weights: [f32; BONE_COUNT],
 }
 impl Default for Weighted {
     fn default() -> Self {
         Self { sample: Sample::default(), weights: [0.0; BONE_COUNT] }
+    }
+}
+impl Weighted {
+    /// Lay it over `sample` (the gait's, or what an action below it made of that).
+    fn lay_over(&self, sample: &mut Sample) {
+        // Releasing hips to the running gait must not add its forward lean to an
+        // already-leaning punch. Transfer the missing action hip rotation into the
+        // spine, in proportion to the difference in ownership. Equal weights keep
+        // ordinary local-space blending, including full-body fades.
+        let spine = humanoid::bone::SPINE;
+        let own = &self.sample;
+        let ownership = self.weights[spine];
+        let transfer = if ownership > 0.0 { (ownership - self.weights[0]).max(0.0) / ownership } else { 0.0 };
+        let spine_target = own.rotations[spine]
+            .nlerp(sample.rotations[0].conjugate() * own.rotations[0] * own.rotations[spine], transfer);
+        let turned = sample.rotations.iter_mut().zip(&own.rotations).zip(&self.weights);
+        for (i, ((rotation, target), weight)) in turned.enumerate() {
+            *rotation = rotation.nlerp(if i == spine { spine_target } else { *target }, *weight);
+        }
+        sample.root = sample.root.lerp(own.root, self.weights[0]);
+        for f in 0..2 {
+            sample.contact[f] += (own.contact[f] - sample.contact[f]) * self.weights[humanoid::bone::THIGH_L + f * 4];
+        }
     }
 }
 /// A pose being faded out, and the velocity it left with.
@@ -290,7 +341,7 @@ impl Outgoing {
     /// or rated playback's velocity is the one that showed. A pose still fading out underneath
     /// it has spent most of its own velocity, which is let go.
     fn leaving(pose: Weighted, replaced: Option<Playback>, set: &ActionSet) -> Self {
-        let mut out = Self { pose, ..Self::default() };
+        let mut out = Self { pose, spin: [V3::ZERO; BONE_COUNT], drift: V3::ZERO };
         let Some(p) = replaced else { return out };
         let step = VELOCITY_STEP.min(p.age);
         if step <= 0.0 {
@@ -315,21 +366,126 @@ impl Outgoing {
         out
     }
 }
-#[derive(Clone, Debug, Default)]
-pub struct ActionLayer {
-    active: Option<Playback>,
-    held: Option<Playback>,
-    outgoing: Outgoing,
-    held_outgoing: Outgoing,
-    fade: f32,
-    held_fade: f32,
-    held_seconds: f32,
-    /// How long the pose a cut one-shot left fades out over, seconds ([`ActionLayer::cut`]).
-    cut_seconds: f32,
+
+/// How much of the legs an action that yields them keeps: how fast its figure moves (0..1), and
+/// how far it is in the air (0..1, the gait's; [`ActionSpec::aloft_lower`]).
+#[derive(Clone, Copy, Debug, Default)]
+struct Yielding {
     moving: f32,
-    /// How far its figure is in the air (0..1, the gait's), releasing the legs of an action that
-    /// yields them there ([`ActionSpec::aloft_lower`]).
     aloft: f32,
+}
+
+/// One of a figure's two channels of actions: what plays in it, and what it replaced fading out
+/// under it.
+#[derive(Clone, Debug, Default)]
+struct Slot {
+    playing: Option<Playback>,
+    outgoing: Outgoing,
+    /// Seconds since the last switch, and over how many what was replaced fades out (0: nothing
+    /// of it is left).
+    fade: f32,
+    seconds: f32,
+    /// What played out fades out over its blend-out (a one-shot's channel; a held action stays
+    /// at its end).
+    ending: bool,
+}
+impl Slot {
+    /// How much of each bone what plays in it owns by itself.
+    fn owned(&self, set: &ActionSet, yielding: Yielding) -> [f32; BONE_COUNT] {
+        let Some(p) = self.playing else { return [0.0; BONE_COUNT] };
+        let a = &set.actions[p.id];
+        // Eased like the fade it meets in `share_left`: together they are the share of the new pose.
+        let inside = if a.spec.blend_in == 0.0 { 1.0 } else { eased(p.age / a.spec.blend_in) };
+        let end = if self.ending && !a.clip.looping && p.time > a.clip.duration() {
+            1.0 - eased((p.time - a.clip.duration()) / (a.spec.blend_out * a.spec.rate).max(1e-6))
+        } else {
+            1.0
+        };
+        let yielded = (1.0 - yielding.moving * (1.0 - a.spec.moving_lower))
+            * (1.0 - yielding.aloft * (1.0 - a.spec.aloft_lower));
+        let mut out = a.mask;
+        for (i, w) in out.iter_mut().enumerate() {
+            let lower = i == 0 || i >= humanoid::bone::THIGH_L;
+            *w = *w * inside * end * if lower { yielded } else { 1.0 };
+        }
+        out
+    }
+    /// How much of what it replaced is left.
+    fn share_left(&self) -> f32 {
+        1.0 - if self.seconds == 0.0 { 1.0 } else { eased(self.fade / self.seconds) }
+    }
+    /// How much of each bone it owns, what it replaced with it.
+    fn weights(&self, set: &ActionSet, yielding: Yielding) -> [f32; BONE_COUNT] {
+        let mut out = self.owned(set, yielding);
+        let left = self.share_left();
+        for (w, old) in out.iter_mut().zip(&self.outgoing.pose.weights) {
+            *w = (old * left + *w).min(1.0);
+        }
+        out
+    }
+    /// Its pose now, and how much of each bone it owns, into `out`: what plays in it, over what it
+    /// replaced coasting out. Whether there is any of either.
+    fn blend(&self, set: &ActionSet, yielding: Yielding, out: &mut Weighted) -> bool {
+        let left = self.share_left();
+        match self.playing {
+            Some(p) => set.actions[p.id].clip.sample(p.time, &mut out.sample),
+            None if left == 0.0 => return false,
+            None => out.sample.reset(BONE_COUNT),
+        }
+        out.weights = self.owned(set, yielding);
+        if left == 0.0 {
+            return true;
+        }
+        let old = &self.outgoing.pose;
+        // How long the old pose has coasted at the velocity it left with, were that not dying
+        // away: it nears `COAST_TIME` and stops.
+        let coasted = COAST_TIME * (1.0 - (-self.fade.max(0.0) / COAST_TIME).exp());
+        for i in 0..BONE_COUNT {
+            let old_w = old.weights[i] * left;
+            let new_w = out.weights[i];
+            let total = old_w + new_w;
+            if old_w > 0.0 {
+                let spin = self.outgoing.spin[i];
+                let from = if spin == V3::ZERO {
+                    old.sample.rotations[i]
+                } else {
+                    old.sample.rotations[i] * Quat::from_scaled_axis(spin * coasted)
+                };
+                out.sample.rotations[i] = from.nlerp(out.sample.rotations[i], new_w / total);
+            }
+            if i == 0 && total > 0.0 {
+                let share = new_w / total;
+                out.sample.root = (old.sample.root + self.outgoing.drift * coasted).lerp(out.sample.root, share);
+                out.sample.contact = std::array::from_fn(|f| {
+                    old.sample.contact[f] + (out.sample.contact[f] - old.sample.contact[f]) * new_w / total
+                });
+            }
+            out.weights[i] = total.min(1.0);
+        }
+        true
+    }
+    /// Switched to `next`, what it replaces fading out over `seconds`, coasting as it was moving.
+    fn switch(&mut self, next: Option<Playback>, seconds: f32, set: &ActionSet, yielding: Yielding) {
+        let mut pose = Weighted::default();
+        self.blend(set, yielding, &mut pose);
+        self.outgoing = Outgoing::leaving(pose, self.playing, set);
+        self.playing = next;
+        self.fade = 0.0;
+        self.seconds = seconds;
+    }
+}
+
+/// A figure's actions: a held one in the background, and one-shots over it.
+#[derive(Clone, Debug)]
+pub struct ActionLayer {
+    shot: Slot,
+    held: Slot,
+    yielding: Yielding,
+}
+impl Default for ActionLayer {
+    fn default() -> Self {
+        Self { shot: Slot { ending: true, ..Slot::default() }, held: Slot::default(), yielding: Yielding::default() }
+    }
 }
 impl ActionLayer {
     /// Start a one-shot (or an explicit loop). Equal priority can retrigger; lower priority
@@ -347,23 +503,21 @@ impl ActionLayer {
     /// from this moment (its `from` set to the clip's present time), nothing restarted or blended.
     /// Whether it was playing.
     pub fn refit(&mut self, id: usize, fit: Fit) -> bool {
-        let Some(p) = self.active.as_mut().filter(|p| p.id == id) else { return false };
+        let Some(p) = self.shot.playing.as_mut().filter(|p| p.id == id) else { return false };
         p.fit = Some(Fit { from: p.time, ..fit });
         p.age = 0.0;
         true
     }
     fn start(&mut self, id: usize, set: &ActionSet, fit: Option<Fit>) -> bool {
         let Some(next) = set.actions.get(id) else { return false };
-        if self.active.is_some_and(|p| {
+        if self.shot.playing.is_some_and(|p| {
             let playing = &set.actions[p.id];
             let recovering = !playing.clip.looping && playing.clip.events.get(FOLLOW).is_some_and(|&f| p.time >= f);
             playing.spec.priority > next.spec.priority && !recovering
         }) {
             return false;
         }
-        self.outgoing = Outgoing::leaving(self.foreground(set), self.active, set);
-        self.fade = 0.0;
-        self.active = Some(Playback { id, time: 0.0, age: 0.0, previous: -f32::EPSILON, fit });
+        self.shot.switch(Some(Playback::new(id, fit)), next.spec.blend_in, set, self.yielding);
         true
     }
     /// Cut the one-shot playing short, if it is action `id`: it stops where it is (none of its
@@ -371,182 +525,75 @@ impl ActionLayer {
     /// over its action's blend-out, coasting on the way it was moving. The held action goes on
     /// underneath, and any action may start over it at once. Whether it was playing.
     pub fn cut(&mut self, id: usize, set: &ActionSet) -> bool {
-        if self.active.is_none_or(|p| p.id != id) {
+        if self.active() != Some(id) {
             return false;
         }
-        self.outgoing = Outgoing::leaving(self.foreground(set), self.active, set);
-        self.fade = 0.0;
-        self.cut_seconds = set.actions[id].spec.blend_out;
-        self.active = None;
+        self.shot.switch(None, set.actions[id].spec.blend_out, set, self.yielding);
         true
     }
     /// Change the sustained background action without restarting it every frame. `None`
     /// releases it with its own blend-out; shots and hit reactions still play over it.
     pub fn hold(&mut self, id: Option<usize>, set: &ActionSet) {
         let id = id.filter(|i| *i < set.actions.len());
-        if self.held.map(|p| p.id) == id {
+        if self.held() == id {
             return;
         }
-        self.held_outgoing = Outgoing::leaving(self.background(set), self.held, set);
-        self.held_fade = 0.0;
-        self.held_seconds = id
-            .map(|i| set.actions[i].spec.blend_in)
-            .or_else(|| self.held.map(|p| set.actions[p.id].spec.blend_out))
-            .unwrap_or(0.0);
-        self.held = id.map(|id| Playback { id, time: 0.0, age: 0.0, previous: -f32::EPSILON, fit: None });
+        let seconds = match (id, self.held()) {
+            (Some(next), _) => set.actions[next].spec.blend_in,
+            (None, Some(last)) => set.actions[last].spec.blend_out,
+            (None, None) => 0.0,
+        };
+        self.held.switch(id.map(|id| Playback::new(id, None)), seconds, set, self.yielding);
     }
     /// Advance wall time, its figure moving at `speed` (m/s over the ground) and `aloft` in the
     /// air (0..1). Events are emitted once per crossed cycle, including time zero on the first
     /// update. The callback borrows names from the shared clips (no event allocation).
     pub fn update(&mut self, dt: f32, speed: f32, aloft: f32, set: &ActionSet, mut event: impl FnMut(&str)) {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
-        self.moving = integra_math::ease::smoothstep(0.15, 0.9, speed);
-        self.aloft = if aloft.is_finite() { aloft.clamp(0.0, 1.0) } else { 0.0 };
-        self.fade += dt;
-        self.held_fade += dt;
-        for p in [&mut self.held, &mut self.active].into_iter().flatten() {
-            let action = &set.actions[p.id];
-            p.age += dt;
-            p.time = match p.fit {
-                Some(fit) => fit.clip_time(p.age, action.clip.duration(), action.spec.rate),
-                None => p.time + dt * action.spec.rate,
-            };
-            for (name, t) in &action.clip.events {
-                if action.clip.looping {
-                    let d = action.clip.duration();
-                    let first = ((p.previous - *t) / d).floor() as i64 + 1;
-                    let last = ((p.time - *t) / d).floor() as i64;
-                    for _ in first.max(0)..=last {
-                        event(name);
-                    }
-                } else if *t > p.previous && *t <= p.time {
-                    event(name);
-                }
-            }
-            p.previous = p.time;
-        }
-        if self.active.is_some_and(|p| {
-            let a = &set.actions[p.id];
-            !a.clip.looping && p.time >= a.clip.duration() + a.spec.blend_out * a.spec.rate
-        }) {
-            self.active = None;
-            self.outgoing = Outgoing::default();
-        }
-        // What a cut one-shot left has faded out.
-        if self.active.is_none() && self.fade >= self.cut_seconds {
-            self.outgoing = Outgoing::default();
-        }
-    }
-    fn sampled(&self, p: Playback, set: &ActionSet, ending: bool) -> Weighted {
-        let a = &set.actions[p.id];
-        let mut out = Weighted::default();
-        a.clip.sample(p.time, &mut out.sample);
-        // Eased like the fade it meets in `transition`: together they are the share of the new pose.
-        let inside = if a.spec.blend_in == 0.0 { 1.0 } else { eased(p.age / a.spec.blend_in) };
-        let end = if ending && !a.clip.looping && p.time > a.clip.duration() {
-            1.0 - eased((p.time - a.clip.duration()) / (a.spec.blend_out * a.spec.rate).max(1e-6))
-        } else {
-            1.0
+        self.yielding = Yielding {
+            moving: integra_math::ease::smoothstep(0.15, 0.9, speed),
+            aloft: if aloft.is_finite() { aloft.clamp(0.0, 1.0) } else { 0.0 },
         };
-        let yielded = (1.0 - self.moving * (1.0 - a.spec.moving_lower)) * (1.0 - self.aloft * (1.0 - a.spec.aloft_lower));
-        for (i, w) in out.weights.iter_mut().enumerate() {
-            let lower = i == 0 || i >= 17;
-            *w = a.mask[i] * inside * end * if lower { yielded } else { 1.0 };
+        for slot in [&mut self.held, &mut self.shot] {
+            slot.fade += dt;
+            let Some(p) = &mut slot.playing else { continue };
+            let action = &set.actions[p.id];
+            p.step(action, dt, &mut event);
+            // A one-shot played out leaves nothing, of itself or of what it replaced.
+            if slot.ending && !action.clip.looping && p.time >= action.clip.duration() + action.spec.blend_out * action.spec.rate {
+                slot.playing = None;
+                slot.seconds = 0.0;
+            }
+        }
+    }
+    /// Lay its actions over `sample` (the gait's): the held one, then the one-shot. `scratch` is
+    /// kept from frame to frame, so it allocates nothing.
+    pub fn apply(&self, set: &ActionSet, sample: &mut Sample, scratch: &mut Weighted) {
+        for slot in [&self.held, &self.shot] {
+            if slot.blend(set, self.yielding, scratch) {
+                scratch.lay_over(sample);
+            }
+        }
+    }
+    /// How much its actions own each bone (procedural overrides yield to them).
+    pub fn weights(&self, set: &ActionSet) -> [f32; BONE_COUNT] {
+        let mut out = self.held.weights(set, self.yielding);
+        for (w, over) in out.iter_mut().zip(self.shot.weights(set, self.yielding)) {
+            *w += (1.0 - *w) * over;
         }
         out
-    }
-    fn transition(
-        &self,
-        p: Option<Playback>,
-        leaving: &Outgoing,
-        elapsed: f32,
-        seconds: f32,
-        set: &ActionSet,
-        ending: bool,
-    ) -> Weighted {
-        let mut out = p.map_or_else(Weighted::default, |p| self.sampled(p, set, ending));
-        let t = if seconds == 0.0 { 1.0 } else { eased(elapsed / seconds) };
-        let old = &leaving.pose;
-        // How long the old pose has coasted at the velocity it left with, were that not dying
-        // away: it nears `COAST_TIME` and stops.
-        let coasted = COAST_TIME * (1.0 - (-elapsed.max(0.0) / COAST_TIME).exp());
-        for i in 0..BONE_COUNT {
-            let old_w = old.weights[i] * (1.0 - t);
-            let new_w = out.weights[i];
-            let total = old_w + new_w;
-            if old_w > 0.0 {
-                let spin = leaving.spin[i];
-                let from = if spin == V3::ZERO {
-                    old.sample.rotations[i]
-                } else {
-                    old.sample.rotations[i] * Quat::from_scaled_axis(spin * coasted)
-                };
-                out.sample.rotations[i] = from.nlerp(out.sample.rotations[i], new_w / total);
-            }
-            if i == 0 && total > 0.0 {
-                out.sample.root = (old.sample.root + leaving.drift * coasted).lerp(out.sample.root, new_w / total);
-                out.sample.contact = std::array::from_fn(|f| {
-                    old.sample.contact[f] + (out.sample.contact[f] - old.sample.contact[f]) * new_w / total
-                });
-            }
-            out.weights[i] = total.min(1.0);
-        }
-        out
-    }
-    fn foreground(&self, set: &ActionSet) -> Weighted {
-        self.transition(
-            self.active,
-            &self.outgoing,
-            self.fade,
-            // Nothing playing: what a cut one-shot left, fading out.
-            self.active.map_or(self.cut_seconds, |p| set.actions[p.id].spec.blend_in),
-            set,
-            true,
-        )
-    }
-    fn background(&self, set: &ActionSet) -> Weighted {
-        self.transition(self.held, &self.held_outgoing, self.held_fade, self.held_seconds, set, false)
-    }
-    pub fn apply(&self, set: &ActionSet, sample: &mut Sample) {
-        for layer in [self.background(set), self.foreground(set)] {
-            // Releasing hips to the running gait must not add its forward lean to an
-            // already-leaning punch. Transfer the missing action hip rotation into the
-            // spine, in proportion to the difference in ownership. Equal weights keep
-            // ordinary local-space blending, including full-body fades.
-            let spine = humanoid::bone::SPINE;
-            let ownership = layer.weights[spine];
-            let transfer = if ownership > 0.0 { (ownership - layer.weights[0]).max(0.0) / ownership } else { 0.0 };
-            let spine_target = layer.sample.rotations[spine].nlerp(
-                sample.rotations[0].conjugate() * layer.sample.rotations[0] * layer.sample.rotations[spine],
-                transfer,
-            );
-            for i in 0..BONE_COUNT {
-                let target = if i == spine { spine_target } else { layer.sample.rotations[i] };
-                sample.rotations[i] = sample.rotations[i].nlerp(target, layer.weights[i]);
-            }
-            sample.root = sample.root.lerp(layer.sample.root, layer.weights[0]);
-            for f in 0..2 {
-                sample.contact[f] += (layer.sample.contact[f] - sample.contact[f]) * layer.weights[17 + f * 4];
-            }
-        }
-    }
-    /// How much the action owns a bone (procedural overrides can yield to it).
-    pub fn weight(&self, bone: usize, set: &ActionSet) -> f32 {
-        let b = self.background(set).weights[bone];
-        let f = self.foreground(set).weights[bone];
-        b + (1.0 - b) * f
     }
     pub fn active(&self) -> Option<usize> {
-        self.active.map(|p| p.id)
+        self.shot.playing.map(|p| p.id)
     }
     /// The one-shot playing, and how far into its clip it is (clip seconds: its rate applied,
     /// so it compares with the clip's events).
     pub fn playing(&self) -> Option<(usize, f32)> {
-        self.active.map(|p| (p.id, p.time))
+        self.shot.playing.map(|p| (p.id, p.time))
     }
     /// The background action held, if any.
     pub fn held(&self) -> Option<usize> {
-        self.held.map(|p| p.id)
+        self.held.playing.map(|p| p.id)
     }
 }
 
@@ -727,7 +774,7 @@ mod tests {
             let mut layer = ActionLayer::default();
             layer.play(id, &set);
             layer.update(0.1, 0.0, aloft, &set, |_| {});
-            (layer.weight(thigh, &set), layer.weight(chest, &set), layer.weight(0, &set))
+            (layer.weights(&set)[thigh], layer.weights(&set)[chest], layer.weights(&set)[0])
         };
         assert_eq!(owned(1, 0.0), (1.0, 1.0, 1.0), "on the ground the blow is the whole body's");
         assert_eq!(owned(1, 1.0), (0.0, 1.0, 0.0), "in the air its arms cut, the jump keeps the legs");
@@ -825,7 +872,7 @@ mod tests {
     /// What the layer makes of a rest pose: [`ARM`]'s turn about its X, and the root's height.
     fn shown(layer: &ActionLayer, set: &ActionSet) -> (f32, f32) {
         let mut sample = Sample::default();
-        layer.apply(set, &mut sample);
+        layer.apply(set, &mut sample, &mut Weighted::default());
         (sample.rotations[ARM].to_scaled_axis().x, sample.root.y)
     }
 
@@ -868,7 +915,7 @@ mod tests {
         run(&mut layer, &set, dt, 30);
         let before = shown(&layer, &set).0;
         layer.play(1, &set);
-        assert!((layer.outgoing.spin[ARM].x - 4.0 * spin).abs() < 0.05, "{:?}", layer.outgoing.spin[ARM]);
+        assert!((layer.shot.outgoing.spin[ARM].x - 4.0 * spin).abs() < 0.05, "{:?}", layer.shot.outgoing.spin[ARM]);
         run(&mut layer, &set, dt, 1);
         let turned = (shown(&layer, &set).0 - before) / dt;
         assert!((turned - 4.0 * spin).abs() < 0.3 * 4.0 * spin, "{turned} rad/s");
@@ -887,19 +934,20 @@ mod tests {
         layer.play(0, &set);
         run(&mut layer, &set, dt, 31);
         layer.play(1, &set);
-        assert!((layer.outgoing.spin[ARM].length() - COAST_ANGLE / COAST_TIME).abs() < 1e-3, "capped");
+        assert!((layer.shot.outgoing.spin[ARM].length() - COAST_ANGLE / COAST_TIME).abs() < 1e-3, "capped");
         let (mut furthest, mut highest) = (0.0f32, 0.0f32);
         for _ in 0..48 {
             run(&mut layer, &set, dt, 1);
             let mut sample = Sample::default();
-            layer.apply(&set, &mut sample);
+            layer.apply(&set, &mut sample, &mut Weighted::default());
             furthest = furthest.max((pose.conjugate() * sample.rotations[ARM]).angle());
             highest = highest.max(sample.root.y - 40.0 * reached);
         }
         assert!(furthest > 0.1 && furthest <= COAST_ANGLE, "the bone coasted {furthest} rad");
         assert!(highest > 0.03 && highest <= COAST_ROOT, "the root coasted {highest} leg lengths");
         // The fade (0.2 s) is over: the new clip's pose, to the bit.
-        let blended = layer.foreground(&set);
+        let mut blended = Weighted::default();
+        assert!(layer.shot.blend(&set, layer.yielding, &mut blended));
         let mut own = Sample::default();
         set.actions[1].clip.sample(layer.playing().unwrap().1, &mut own);
         assert_eq!(blended.sample, own);
@@ -943,7 +991,7 @@ mod tests {
         assert!(events.is_empty(), "none of its later events is reported: {events:?}");
         assert!(furthest <= before.0 + COAST_ANGLE, "it never plays on to its contact: {furthest}");
         assert_eq!(shown(&layer, &set), (0.0, 0.0), "gone after its blend-out");
-        assert_eq!(layer.weight(ARM, &set), 0.0);
+        assert_eq!(layer.weights(&set)[ARM], 0.0);
         // Cut, an action of lower priority starts at once, over the pose it left.
         layer.play_fitted(0, &set, Fit { from: 0.0, hold: None, mark: 1.0, at: 1.0, end: 2.0 });
         run(&mut layer, &set, dt, 60);
@@ -960,29 +1008,29 @@ mod tests {
         // A first shot, over nothing.
         let mut layer = ActionLayer::default();
         layer.play(0, &set);
-        assert_eq!(layer.outgoing.spin, [V3::ZERO; BONE_COUNT]);
-        assert_eq!(layer.outgoing.drift, V3::ZERO);
+        assert_eq!(layer.shot.outgoing.spin, [V3::ZERO; BONE_COUNT]);
+        assert_eq!(layer.shot.outgoing.drift, V3::ZERO);
         // A shot started and replaced within the same frame has not moved yet.
         layer.play(1, &set);
-        assert_eq!(layer.outgoing.spin, [V3::ZERO; BONE_COUNT]);
+        assert_eq!(layer.shot.outgoing.spin, [V3::ZERO; BONE_COUNT]);
         // A held loop taken up over nothing, and one let go of after standing still.
         let mut layer = ActionLayer::default();
         layer.hold(Some(1), &set);
-        assert_eq!(layer.held_outgoing.spin, [V3::ZERO; BONE_COUNT]);
+        assert_eq!(layer.held.outgoing.spin, [V3::ZERO; BONE_COUNT]);
         run(&mut layer, &set, 1.0 / 60.0, 30);
         layer.hold(None, &set);
-        assert_eq!(layer.held_outgoing.spin, [V3::ZERO; BONE_COUNT]);
-        assert_eq!(layer.held_outgoing.drift, V3::ZERO);
+        assert_eq!(layer.held.outgoing.spin, [V3::ZERO; BONE_COUNT]);
+        assert_eq!(layer.held.outgoing.drift, V3::ZERO);
         // A shot that played out and faded leaves nothing behind either.
         let mut layer = ActionLayer::default();
         layer.play(0, &set);
         run(&mut layer, &set, 0.1, 30);
         assert_eq!(layer.playing(), None);
         layer.play(1, &set);
-        assert_eq!(layer.outgoing.spin, [V3::ZERO; BONE_COUNT]);
+        assert_eq!(layer.shot.outgoing.spin, [V3::ZERO; BONE_COUNT]);
         run(&mut layer, &set, 1.0 / 60.0, 1);
         let mut sample = Sample::default();
-        layer.apply(&set, &mut sample);
+        layer.apply(&set, &mut sample, &mut Weighted::default());
         assert_eq!(sample.root, V3::ZERO, "nothing drifts");
     }
 }

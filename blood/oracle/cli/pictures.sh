@@ -9,11 +9,11 @@
 # both wrote. What a town holds of `hooks` is not compared: the port keeps one for each piece of its look, the Rust one
 # for each closure. Nor are the renderer's `settings`: the port has none for what it always does.
 #
-# Needs the Rust built: ORACLE (default /tmp/oracle-target-cli/debug/oracle-cli). Its poses are the port's, both with
+# Needs the Rust built: ORACLE (default this checkout's; `scripts/oracle.sh cli help` makes it). Its poses are the port's, both with
 # the engine's sine; what it bakes is in the last bit another's (built with `--features platform` it is the other way about).
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
-rust=${ORACLE:-/tmp/oracle-target-cli/debug/oracle-cli}
+rust=${ORACLE:-$here/../target/oracle/debug/oracle-cli}
 blood=$(realpath "$1")
 only=${2:-}
 work=${KEEP:-$(mktemp -d)}

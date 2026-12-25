@@ -525,7 +525,7 @@ impl Renderer {
                 self.targets.bloom_down.len() as f32,
             ],
             balance: scene.balance,
-            ao: [projection.0[0][0], projection.0[1][1], lighting.occlusion_radius.max(0.01), 2.5],
+            ao: [projection.0[0][0], projection.0[1][1], lighting.occlusion_radius.max(0.01), 0.0],
             speed: [
                 frame.speed.amount.clamp(0.0, 1.0),
                 frame.speed.focus[0],
@@ -697,12 +697,11 @@ impl Renderer {
         let mut receivers = receivers.into_inner();
         // Drawn whole: for a still, whose jittered samples share one atlas; and wherever something is
         // looked up that is not known here (an impostor off the picture, a particle simulated on the
-        // GPU), or past its tile's edge (the air's volume filters over it, into the next tile).
+        // GPU).
         let corner = tan_half * (1.0 + aspect * aspect).sqrt();
         receivers.everywhere_from(self.meshes.nearest_impostor(frame.meshes) / (1.0 + corner * corner).sqrt());
         let (particles, sprites) = self.vfx.simulated_depths();
-        let whole =
-            still || !(particles.is_empty() && sprites.is_empty()) || air_plan.volume && receivers.reach_edge(2.0);
+        let whole = still || !(particles.is_empty() && sprites.is_empty());
         #[cfg(test)]
         let whole = whole || self.whole_cascades;
         // One that stayed where it was may be kept for the frames to come (shadow_cache.rs).

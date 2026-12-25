@@ -90,9 +90,9 @@ fn read(words: &[u32]) -> Frame {
                     offset: f(words[at + 5]),
                     params: Params::read(&words[at + 7..]).unwrap(),
                 });
-                15
+                7 + command::PARAMS
             }
-            command::SET => 10,
+            command::SET => 2 + command::PARAMS,
             command::STOP => 3,
             command::WORLD => {
                 frame.world = Some((f(words[at + 1]), f(words[at + 2])));
@@ -413,7 +413,7 @@ fn the_limiter_holds_the_ceiling_with_a_smooth_gain() {
     // Through the mixer: three full-scale transients summed never pass the ceiling.
     let mut mixer = Mixer::new(RATE);
     let mut commands = Commands::default();
-    let params = Params { rate: 1.0, gain: [1.0, 1.0], delay: [0.0; 2], cutoff: [OPEN; 2], send: 0.0 };
+    let params = Params::default();
     for (id, data) in transients().into_iter().enumerate() {
         mixer.load(id as u32, Pcm { channels: 1, rate: RATE, data });
         commands.play(id as u32, id as u32, 0, 0, 0.0, 0.0, &params);

@@ -51,7 +51,7 @@ pub(crate) struct Runtime {
     vertex_layouts: HashMap<VertexLayout, (u32, Arc<VertexLayout>)>,
     maps: Vec<PendingMap>,
     work_done: Vec<BoxSubmittedWorkDoneCallback>,
-    submissions: u64,
+    pub(crate) submissions: u64,
 }
 
 /// Texture writes of more than this many bytes go through a staging buffer. Chrome copies a
@@ -1131,6 +1131,11 @@ impl wgpu::custom::QueueInterface for Queue {
             }
             shared.collect_garbage(gl, rt);
             rt.staging.trim(gl, &mut rt.state);
+            for vao in rt.vaos.sweep(rt.submissions) {
+                rt.state.forget_vertex_array(vao);
+                // SAFETY: a vertex array of ours that the cache no longer holds.
+                unsafe { gl.delete_vertex_array(vao) };
+            }
             rt.submissions += 1;
             (rt.submissions, shared.finish_maps(gl, rt), std::mem::take(&mut rt.failures))
         });

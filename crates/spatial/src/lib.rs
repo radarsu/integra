@@ -101,7 +101,8 @@ impl Segment {
 /// Immutable hull hierarchy: boxes and cut solids share the same broad phase, with exact
 /// intersection tests at the leaves. Only an index: every query answers exactly what testing
 /// every hull in turn would (`clear` as [`Segment::crosses`] of each hull, `overlapping` as each
-/// box's `overlaps`), whatever the tree's shape.
+/// box's `overlaps`), whatever the tree's shape. (Of hulls that are solids: an inside-out box, or one
+/// with no number for a side, is in no order a tree could keep.)
 ///
 /// Built by binned surface-area heuristic (no more than [`HullIndex::BINS`] candidate splits per
 /// axis, leaves of up to [`HullIndex::LEAF`] hulls, median splits past [`HullIndex::DEEP`] levels

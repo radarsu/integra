@@ -1,0 +1,275 @@
+/// The boxes light meets, as a tree a ray goes through nearest first: four child boxes a node, told together, one a
+/// lane (Wald, Benthin and Boulos, *Getting Rid of Packets: Efficient SIMD Single-Ray Traversal using Multi-branching
+/// BVHs*, 2008). Built by the surface-area heuristic over [[TREE_BINS]] bins an axis (Wald, *On fast Construction of
+/// SAH-based Bounding Volume Hierarchies*, 2007) down to single boxes, then each node takes its largest inner child's
+/// children in its place until it holds four. A lane may answer for a box the ray just misses, never the other way
+/// round (Ize, *Robust BVH Ray Traversal*, 2013): what is met is for `Tracer.first_solid` to say, which walks it.
+namespace ig.render
+
+/// Candidate splits an axis.
+priv const TREE_BINS: u64 = 12
+/// Levels split by the heuristic; deeper ones at the median, so that a walk's stack is bounded.
+priv const TREE_DEEP: u32 = 24
+/// At most three waiting a level: [[TREE_DEEP]] levels, then the median ones over 2^32 boxes.
+priv const TREE_STACK: u64 = 169
+/// Set in a child that is a box, not a node.
+priv const TREE_LEAF: u32 = 0x8000_0000
+/// A lane that holds nothing.
+priv const TREE_NONE: u32 = 0xFFFF_FFFF
+/// What rounding may take off a lane's nearest or add to its farthest, as a share of it.
+priv const TREE_SLACK: f32 = 1.00000095367431640625
+/// How far outside a box a ray that does not move along an axis may be along it and still be said to meet it, metres:
+/// one along a face is (walls and rays both keep to round numbers).
+priv const TREE_GRAZE: f32 = 1e-3
+
+/// The children's lowest corners by axis, then their highest, and what they are.
+@derive(Copy)
+pub struct TreeNode { sides: [simd<f32, 4>; 6], child: [u32; 4] }
+
+/// Building: a node of two children (`a`, `b`), or the box `a`.
+@derive(Copy)
+pub struct TreePair { bounds: ig.math.Aabb, a: u32, b: u32 }
+
+/// Where a ray enters what a walk has still to look at.
+@derive(Copy)
+pub struct TreeEntry { child: u32, at: f32 }
+
+/// A box round nothing.
+priv const NOWHERE_BOX: ig.math.Aabb = ig.math.Aabb {
+    min: ig.math.Vec3 { x: std.f32.INFINITY, y: std.f32.INFINITY, z: std.f32.INFINITY }
+    max: ig.math.Vec3 { x: std.f32.NEG_INFINITY, y: std.f32.NEG_INFINITY, z: std.f32.NEG_INFINITY }
+}
+
+@inline(always)
+priv fn round_both(a: ig.math.Aabb, b: ig.math.Aabb) -> ig.math.Aabb {
+    ig.math.Aabb { min: a.min.min(b.min), max: a.max.max(b.max) }
+}
+
+/// Half a box's surface.
+priv fn half_surface(b: ig.math.Aabb) -> f32 {
+    let x = (b.max.x - b.min.x).max(0.0)
+    let y = (b.max.y - b.min.y).max(0.0)
+    let z = (b.max.z - b.min.z).max(0.0)
+    x * y + y * z + z * x
+}
+
+/// Twice a box's centre.
+@inline(always)
+priv fn twice_centre(b: ig.math.Aabb) -> [f32; 3] { [b.min.x + b.max.x, b.min.y + b.max.y, b.min.z + b.max.z] }
+
+/// The tree's nodes, its root the first; none over no boxes.
+priv fn box_tree(boxes: [ig.math.Aabb]) -> Vec<TreeNode> {
+    let nodes: Vec<TreeNode> = []
+    if boxes.is_empty() { return nodes }
+    let pairs: Vec<TreePair> = Vec.with_capacity(2 * boxes.len())
+    let order: Vec<u32> = Vec.with_capacity(boxes.len())
+    for i in 0..boxes.len() { order.push(i.to_u32()) }
+    let _ = split_boxes(boxes, mut order, 0, boxes.len(), 0, mut pairs)
+    let _ = gather_boxes(pairs, 0, mut nodes)
+    nodes
+}
+
+/// Where a split is made: along `axis`, before bin `at`.
+@derive(Copy)
+pub struct TreeSplit { cost: f32, axis: u64, at: u64 }
+
+/// Boxes `from..to` of `order` as pairs, the first pair round all of them.
+priv fn split_boxes(
+    boxes: [ig.math.Aabb], mut order: Vec<u32>, from: u64, to: u64, depth: u32, mut pairs: Vec<TreePair>,
+) -> u32 {
+    let index = pairs.len()
+    let bounds = NOWHERE_BOX
+    let low: [f32; 3] = [std.f32.INFINITY; 3]
+    let high: [f32; 3] = [std.f32.NEG_INFINITY; 3]
+    for at in from..to {
+        let b = boxes[order[at].to_u64()]
+        bounds = round_both(bounds, b)
+        let centre = twice_centre(b)
+        for k in 0..3 {
+            low[k] = low[k].min(centre[k])
+            high[k] = high[k].max(centre[k])
+        }
+    }
+    if to - from == 1 {
+        pairs.push(TreePair { bounds, a: order[from], b: TREE_NONE })
+        return index.to_u32()
+    }
+    pairs.push(TreePair { bounds, a: 0, b: 0 })
+    let best: Option<TreeSplit> = if depth < TREE_DEEP { cheapest_split(boxes, order[from..to], low, high) } else { .None }
+    // Those before the split first, each side in the order it was.
+    let before: Vec<u32> = Vec.with_capacity(to - from)
+    let after: Vec<u32> = []
+    if best is .Some(split) {
+        let k = split.axis
+        for at in from..to {
+            let i = order[at]
+            if tree_bin(twice_centre(boxes[i.to_u64()])[k], low[k], high[k]) < split.at { before.push(i) } else { after.push(i) }
+        }
+    } else {
+        let k: u64 = 0
+        for m in 1..3 { if high[m] - low[m] > high[k] - low[k] { k = m } }
+        for at in from..to { before.push(order[at]) }
+        std.slice.sort_by(mut before, |a, b| {
+            let x = twice_centre(boxes[a.to_u64()])[k]
+            let y = twice_centre(boxes[b.to_u64()])[k]
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        })
+        let half = before.len() / 2
+        for at in half..before.len() { after.push(before[at]) }
+        before.truncate(half)
+    }
+    let middle = from + before.len()
+    for k in 0..before.len() { order[from + k] = before[k] }
+    for k in 0..after.len() { order[middle + k] = after[k] }
+    let a = split_boxes(boxes, mut order, from, middle, depth + 1, mut pairs)
+    let b = split_boxes(boxes, mut order, middle, to, depth + 1, mut pairs)
+    pairs[index].a = a
+    pairs[index].b = b
+    index.to_u32()
+}
+
+@inline(always)
+priv fn tree_bin(centre: f32, low: f32, high: f32) -> u64 {
+    std.num.min(((centre - low) / (high - low) * TREE_BINS.to_f32()).to_u64(), TREE_BINS - 1)
+}
+
+/// The split of the boxes `held` that costs a ray least: what either side's surface times its boxes comes to. None
+/// where all are in one place. Their centres (twice) are from `low` to `high`.
+priv fn cheapest_split(boxes: [ig.math.Aabb], held: [u32], low: [f32; 3], high: [f32; 3]) -> Option<TreeSplit> {
+    let best: Option<TreeSplit> = .None
+    for k in 0..3 {
+        if !(high[k] > low[k]) { continue }
+        let round: [ig.math.Aabb; 12] = [NOWHERE_BOX; 12]
+        let count: [u32; 12] = [0; 12]
+        for i in held {
+            let b = boxes[i.to_u64()]
+            let bin = tree_bin(twice_centre(b)[k], low[k], high[k])
+            round[bin] = round_both(round[bin], b)
+            count[bin] += 1
+        }
+        let after: [f32; 12] = [0.0; 12]
+        let all = NOWHERE_BOX
+        let many: u32 = 0
+        for back in 1..TREE_BINS {
+            let at = TREE_BINS - back
+            all = round_both(all, round[at])
+            many += count[at]
+            after[at] = half_surface(all) * many.to_f32()
+        }
+        all = NOWHERE_BOX
+        many = 0
+        for at in 1..TREE_BINS {
+            all = round_both(all, round[at - 1])
+            many += count[at - 1]
+            if many == 0 || many.to_u64() == held.len() { continue }
+            let cost = half_surface(all) * many.to_f32() + after[at]
+            if best is .Some(b) && cost >= b.cost { continue }
+            best = .Some(TreeSplit { cost, axis: k, at })
+        }
+    }
+    best
+}
+
+/// Pair `root` as a node of up to four, and those under it.
+priv fn gather_boxes(pairs: [TreePair], root: u32, mut nodes: Vec<TreeNode>) -> u32 {
+    let index = nodes.len()
+    let held: [u32; 4] = [root, TREE_NONE, TREE_NONE, TREE_NONE]
+    let count: u64 = 1
+    while count < 4 {
+        // The largest that has two under it, the last of several.
+        let widest: Option<u64> = .None
+        let most: f32 = -1.0
+        for k in 0..count {
+            let pair = pairs[held[k].to_u64()]
+            if pair.b != TREE_NONE && half_surface(pair.bounds) >= most {
+                most = half_surface(pair.bounds)
+                widest = .Some(k)
+            }
+        }
+        let .Some(k) = widest else { break }
+        let pair = pairs[held[k].to_u64()]
+        held[k] = pair.a
+        held[count] = pair.b
+        count += 1
+    }
+    let sides: [[f32; 4]; 6] = [[std.f32.INFINITY; 4]; 6]
+    for k in 3..6 { sides[k] = [std.f32.NEG_INFINITY; 4] }
+    for lane in 0..count {
+        let b = pairs[held[lane].to_u64()].bounds
+        sides[0][lane] = b.min.x
+        sides[1][lane] = b.min.y
+        sides[2][lane] = b.min.z
+        sides[3][lane] = b.max.x
+        sides[4][lane] = b.max.y
+        sides[5][lane] = b.max.z
+    }
+    let node = TreeNode { sides: [std.simd.f32x4.splat(0.0); 6], child: [TREE_NONE; 4] }
+    for k in 0..6 { node.sides[k] = std.simd.f32x4.from_array(sides[k]) }
+    nodes.push(node)
+    for lane in 0..count {
+        let pair = pairs[held[lane].to_u64()]
+        nodes[index].child[lane] = if pair.b == TREE_NONE { pair.a | TREE_LEAF } else { gather_boxes(pairs, held[lane], mut nodes) }
+    }
+    index.to_u32()
+}
+
+/// A ray as a node's four boxes are told against it: its start negated, as the sides it meets first and those it meets
+/// last are told from it, and what it goes along each axis inverted, each in every lane; and which of a node's sides it
+/// meets first along each.
+@derive(Copy)
+pub struct TreeRay { first: [simd<f32, 4>; 3], last: [simd<f32, 4>; 3], by: [simd<f32, 4>; 3], near: [u64; 3] }
+
+/// An axis the ray does not move along: as if it did by so little that it crosses none of the slab it is in and
+/// reaches none it is not in.
+@inline(always)
+priv fn along_inverse(d: f32) -> f32 { if d.abs() < 1.0e-30 { 1.0e30 } else { 1.0 / d } }
+
+/// `o` negated, `off` further where the ray does not move along its axis, in every lane.
+@inline(always)
+priv fn tree_start(o: f32, d: f32, off: f32) -> simd<f32, 4> {
+    std.simd.f32x4.splat(if d.abs() < 1.0e-30 { off - o } else { -o })
+}
+
+pub fn TreeRay.of(o: ig.math.Vec3, d: ig.math.Vec3) -> TreeRay {
+    let x = along_inverse(d.x)
+    let y = along_inverse(d.y)
+    let z = along_inverse(d.z)
+    TreeRay {
+        first: [
+            tree_start(o.x, d.x, -TREE_GRAZE), tree_start(o.y, d.y, -TREE_GRAZE), tree_start(o.z, d.z, -TREE_GRAZE)
+        ]
+        last: [tree_start(o.x, d.x, TREE_GRAZE), tree_start(o.y, d.y, TREE_GRAZE), tree_start(o.z, d.z, TREE_GRAZE)]
+        by: [std.simd.f32x4.splat(x), std.simd.f32x4.splat(y), std.simd.f32x4.splat(z)]
+        near: [if x < 0.0 { 3 } else { 0 }, if y < 0.0 { 4 } else { 1 }, if z < 0.0 { 5 } else { 2 }]
+    }
+}
+
+/// Puts the children of `node` the ray enters within `limit` on the stack, the farthest first, so that the nearest is
+/// taken next; how many wait then.
+@inline(always)
+pub fn TreeRay.enter(ray: TreeRay, node: TreeNode, limit: f32, mut stack: [TreeEntry; 169], waiting: u64) -> u64 {
+    let x = (node.sides[ray.near[0]] + ray.first[0]) * ray.by[0]
+    let y = (node.sides[ray.near[1]] + ray.first[1]) * ray.by[1]
+    let z = (node.sides[ray.near[2]] + ray.first[2]) * ray.by[2]
+    let enter = std.simd.f32x4.max(std.simd.f32x4.max(std.simd.f32x4.max(x, y), z), std.simd.f32x4.splat(0.0))
+    let far_x = (node.sides[(ray.near[0] + 3) % 6] + ray.last[0]) * ray.by[0]
+    let far_y = (node.sides[(ray.near[1] + 3) % 6] + ray.last[1]) * ray.by[1]
+    let far_z = (node.sides[(ray.near[2] + 3) % 6] + ray.last[2]) * ray.by[2]
+    let leave = std.simd.f32x4.min(std.simd.f32x4.min(far_x, far_y), far_z) * std.simd.f32x4.splat(TREE_SLACK)
+    let met = (enter <= leave).bitmask() & (enter <= std.simd.f32x4.splat(limit * TREE_SLACK)).bitmask()
+    let entries = std.simd.f32x4.to_array(enter)
+    let top = waiting
+    while met != 0 {
+        let lane = met.trailing_zeros().to_u64()
+        met &= met - 1
+        let entry = TreeEntry { child: node.child[lane & 3], at: entries[lane & 3] }
+        let at = top
+        while at > waiting && stack[at - 1].at < entry.at {
+            stack[at] = stack[at - 1]
+            at -= 1
+        }
+        stack[at] = entry
+        top += 1
+    }
+    top
+}

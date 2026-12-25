@@ -209,8 +209,21 @@ fn cull<const E: usize>(p: &Prepared, input: &[Sphere], out: &mut [u8]) {
         6 => objects4::<2>(&p.planes, input, out),
         7 => objects4::<1>(&p.planes, input, out),
         8 => before_view_cull!(&p.before, input, out),
-        // Production: `ViewCull` culls each view with `Frustum::cull_spheres`.
-        10 => p.frustum.cull_spheres(input, out, |o, seen| *o = seen as u8),
+        // Production: `ViewCull` tells a list four at a time, the last again where one to three are
+        // left over.
+        10 => {
+            let (packets, rest) = input.as_chunks::<4>();
+            let (told, left) = out.as_chunks_mut::<4>();
+            let spread = |seen: u8| std::array::from_fn(|i| seen >> i & 1);
+            for (s, o) in packets.iter().zip(told) {
+                *o = spread(p.frustum.intersects_spheres4(s));
+            }
+            if let Some(&last) = rest.last() {
+                let four = std::array::from_fn(|i| rest.get(i).copied().unwrap_or(last));
+                let seen: [u8; 4] = spread(p.frustum.intersects_spheres4(&four));
+                left.copy_from_slice(&seen[..left.len()]);
+            }
+        }
         _ => {
             for (&s, o) in input.iter().zip(out) {
                 *o = match E {

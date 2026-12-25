@@ -85,7 +85,8 @@ fn mixing_spatial_voices_and_effects_never_allocates() {
     let mut commands = Commands::default();
     commands.reverb(1.6, 0.4, 0.3);
     commands.world(6000.0, 1.0);
-    let params = Params { rate: 1.1, gain: [0.2, 0.3], delay: [0.0003, 0.0], cutoff: [3000.0, 5000.0], send: 0.3 };
+    let params =
+        Params { rate: 1.1, gain: [0.2, 0.3], delay: [0.0003, 0.0], cutoff: 3000.0, highs: [0.5, 1.5], send: 0.3 };
     for slot in 0..64 {
         commands.play(slot, 0, 0, LOOP | SPATIAL, 0.0, 0.0, &params);
     }

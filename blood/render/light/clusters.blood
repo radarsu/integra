@@ -102,17 +102,13 @@ priv fn slice_starts(far: f32) -> [f32; 25] {
     starts
 }
 
-/// The slice of view depth `z`.
-@inline
-priv fn slice_of(z: f32, ln_far: f32) -> u32 {
-    if z <= SLICE_NEAR { return 0 }
-    let k = ig.math.ln(z / SLICE_NEAR) / ln_far * (CLUSTER_SLICES - 1).to_f32()
-    std.num.min(k.to_u32() + 1, CLUSTER_SLICES - 1)
+/// The slice of view depth `z`, all of them asked at once: less than the logarithm it takes to work it out.
+@overflow(wrap)
+priv fn slice_of(z: f32, starts: [f32; 25]) -> u32 {
+    let slice: u32 = 0
+    for k in 1u64..25 { slice += if starts[k] < z { 1 } else { 0 } }
+    slice
 }
-
-/// The tile of `v` (-1..1 across the picture): off its edge is the first or the last.
-@inline
-priv fn tile_of(v: f32, n: u32) -> u32 { std.num.min(((v + 1.0) * 0.5 * n.to_f32()).to_u32(), n - 1) }
 
 /// Bins `lights`, the most important first: which clusters each reaches, each cluster's room (its cap, the budget),
 /// then the listings, each cluster's in the order the lights came.
@@ -133,8 +129,14 @@ pub fn Clusters.bin(mut b: Clusters, lights: [GpuLight], camera: ClusterCamera) 
 
 priv fn Clusters.reach(mut b: Clusters, lights: [GpuLight], camera: ClusterCamera, starts: [f32; 25]) {
     b.reaches.clear()
-    let ln_far = ig.math.ln(camera.far / SLICE_NEAR)
+    // Of a light's four edges on the picture: which way each lies from its middle (left, right, down, up), what the
+    // picture's own are a metre away, and the tiles between those.
+    let ways = std.simd.f32x4.from_array([-1.0, 1.0, -1.0, 1.0])
     let wide = camera.tan_half_fov * camera.aspect
+    let extents = std.simd.f32x4.from_array([wide, wide, camera.tan_half_fov, camera.tan_half_fov])
+    let across = CLUSTERS_ACROSS.to_f32()
+    let up = CLUSTERS_UP.to_f32()
+    let tiles = std.simd.f32x4.from_array([across, across, up, up])
     for i in 0..lights.len() {
         let r = lights[i].radius
         let rel = lights[i].position.sub(camera.eye)
@@ -142,34 +144,36 @@ priv fn Clusters.reach(mut b: Clusters, lights: [GpuLight], camera: ClusterCamer
         if cz + r <= 0.0 { continue }
         let cx = rel.dot(camera.right)
         let cy = rel.dot(camera.up)
+        let middle = std.simd.f32x4.from_array([cx, cx, cy, cy])
         let z0 = (cz - r).max(0.0)
         let z1 = cz + r
-        for s: u32 in slice_of(z0, ln_far)..slice_of(z1, ln_far) + 1 {
-            let za = starts[s.to_u64()].max(z0).max(0.05)
-            let zb = starts[s.to_u64() + 1].min(z1).max(0.05)
-            if za > zb { continue }
+        for s: u32 in slice_of(z0, starts)..CLUSTER_SLICES {
+            if starts[s.to_u64()] >= z1 { break }
+            let za = greater(starts[s.to_u64()], greater(z0, 0.05))
+            let zb = greater(lesser(starts[s.to_u64() + 1], z1), 0.05)
             // The sphere's widest cross-section within the slab, as seen at its depths.
             let near = if cz >= za && cz <= zb { 0.0 } else { (za - cz).abs().min((zb - cz).abs()) }
             let w = (r * r - near * near).max(0.0).sqrt()
-            let (x0, x1) = span_seen(cx, w, za, zb, wide)
-            let (y0, y1) = span_seen(cy, w, za, zb, camera.tan_half_fov)
-            if x1 < -1.0 || x0 > 1.0 || y1 < -1.0 || y0 > 1.0 { continue }
-            let x = tile_of(x0, CLUSTERS_ACROSS)
-            let y = tile_of(y0, CLUSTERS_UP)
+            // Each edge is seen farthest out where it is nearest, if it is on its own side of the middle, and else where
+            // it is farthest.
+            let edges = middle + ways * std.simd.f32x4.splat(w)
+            let depths = std.simd.f32x4.select(
+                edges >= std.simd.f32x4.splat(0.0), std.simd.f32x4.from_array([zb, za, zb, za])
+                std.simd.f32x4.from_array([za, zb, za, zb]),
+            )
+            let seen = edges / depths / extents
+            if (seen * ways < std.simd.f32x4.splat(-1.0)).any() { continue }
+            // Off the picture's edge is its first or last tile.
+            let at = (seen + std.simd.f32x4.splat(1.0)) * std.simd.f32x4.splat(0.5) * tiles
+            let held = at.max(std.simd.f32x4.splat(0.0)).min(tiles - std.simd.f32x4.splat(1.0)).to_u32()
+            let x = held.lane(0)
+            let y = held.lane(2)
             b.reaches.push(.{
                 light: i.to_u16(), slice: s.to_u8(), x: x.to_u8(), y: y.to_u8()
-                across: (tile_of(x1, CLUSTERS_ACROSS) - x + 1).to_u8(), up: (tile_of(y1, CLUSTERS_UP) - y + 1).to_u8()
+                across: (held.lane(1) - x + 1).to_u8(), up: (held.lane(3) - y + 1).to_u8()
             })
         }
     }
-}
-
-/// What `c ± w` covers of a picture `extent` wide a metre away, seen at depths `za` to `zb`.
-@inline
-priv fn span_seen(c: f32, w: f32, za: f32, zb: f32, extent: f32) -> (f32, f32) {
-    let lo = c - w
-    let hi = c + w
-    ((if lo >= 0.0 { lo / zb } else { lo / za }) / extent, (if hi >= 0.0 { hi / za } else { hi / zb }) / extent)
 }
 
 /// A row and a column of corners more than there are tiles.
@@ -195,21 +199,29 @@ priv fn Clusters.mark(mut b: Clusters) -> u64 {
 }
 
 /// Sums the corners up into how many lights reach each cluster, holds that to its cap, and says where each cluster's
-/// listings begin; how many there are, and whether any cluster is full.
-priv fn Clusters.count(mut b: Clusters, starts: [f32; 25]) -> (u64, bool) {
-    let full = false
+/// listings begin; how many there are, and which slices have a cluster that more reach than that, a bit each.
+priv fn Clusters.count(mut b: Clusters, starts: [f32; 25]) -> (u64, u32) {
+    let full: u32 = 0
+    let at = CLUSTER_COUNT.to_u32()
     let across = CLUSTERS_ACROSS.to_u64()
     let up = CLUSTERS_UP.to_u64()
     for slice in 0..CLUSTER_SLICES.to_u64() {
         let cap = if starts[slice] >= CROWD_DEPTH { FAR_CLUSTER_LIGHTS } else { CLUSTER_LIGHTS }
         let columns: [i32; 24] = [0; 24]
+        let most: i32 = 0
         for y in slice * up..(slice + 1) * up {
             let corner = (y + slice) * CORNERS_ACROSS
-            let row = b.corners[corner..corner + across]
-            if sum_row(row, cap, mut columns, mut b.counts[y * across..(y + 1) * across]) { full = true }
+            let row = y * across
+            let (end, reaching) = count_row(
+                b.corners[corner..corner + across], cap.to_i32(), at, mut columns, mut b.counts[row..row + across]
+                mut b.cursors[row..row + across],
+            )
+            at = end
+            most = std.num.max(most, reaching)
         }
+        if most.to_u32() > cap { full |= 1u32 << slice.to_u32() }
     }
-    let end = lay_out(b.counts, mut b.cursors)
+    let end = at.to_u64()
     if end - CLUSTER_COUNT <= CLUSTER_INDICES { return (end - CLUSTER_COUNT, full) }
     // Over the budget: the nearest clusters take what the cap leaves over.
     let (cap, extra) = fill_cap(b.counts, CLUSTER_INDICES, mut b.above)
@@ -221,27 +233,33 @@ priv fn Clusters.count(mut b: Clusters, starts: [f32; 25]) -> (u64, bool) {
         }
         b.counts[i] = std.num.min(b.counts[i], allowed)
     }
-    (lay_out(b.counts, mut b.cursors) - CLUSTER_COUNT, true)
+    (lay_out(b.counts, mut b.cursors) - CLUSTER_COUNT, std.u32.MAX)
 }
 
-/// One row of clusters: `columns` holds what the rows before it come to; whether one is over `cap`.
-priv fn sum_row(corners: [i32], cap: u32, mut columns: [i32; 24], mut counts: [u32]) -> bool {
-    let along: [i32; 24] = [0; 24]
-    let sum: i32 = 0
+/// One row of clusters, whose listings begin `at`: `columns` holds what the rows before it come to. Where the next
+/// row's begin, and the most lights that reach one of them.
+@overflow(wrap)
+priv fn count_row(
+    corners: [i32], cap: i32, at: u32, mut columns: [i32; 24], mut counts: [u32], mut cursors: [u32],
+) -> (u32, i32) requires corners.len() == 24 && counts.len() == 24 && cursors.len() == 24 {
+    let next = at
+    let along: i32 = 0
+    let most: i32 = 0
     for x in 0u64..24 {
-        sum += corners[x]
-        along[x] = sum
+        along += corners[x]
+        let reaching = columns[x] + along
+        columns[x] = reaching
+        most = std.num.max(most, reaching)
+        let listed = std.num.min(reaching, cap).to_u32()
+        counts[x] = listed
+        cursors[x] = next
+        next += listed
     }
-    let most: u32 = 0
-    for x in 0u64..24 {
-        columns[x] += along[x]
-        most = std.num.max(most, columns[x].to_u32())
-    }
-    for x in 0u64..24 { counts[x] = std.num.min(columns[x].to_u32(), cap) }
-    most > cap
+    (next, most)
 }
 
 /// Each cluster's listings after those of the one before it, all after the clusters' own words; where they end.
+@overflow(wrap)
 priv fn lay_out(counts: [u32], mut cursors: [u32]) -> u64 {
     let at = CLUSTER_COUNT.to_u32()
     for i in 0..counts.len() {
@@ -272,7 +290,7 @@ priv fn fill_cap(counts: [u32], budget: u64, mut above: Vec<u32>) -> (u32, u64) 
 
 /// Writes each cluster's word, then the listings light by light: each cluster's come in the order the lights did, so
 /// a full one keeps its most important.
-priv fn Clusters.write(mut b: Clusters, listings: u64, full: bool) {
+priv fn Clusters.write(mut b: Clusters, listings: u64, full: u32) {
     b.used = CLUSTER_COUNT + listings
     write_heads(b.cursors, b.counts, mut b.words)
     let across = CLUSTERS_ACROSS.to_u64()
@@ -282,7 +300,7 @@ priv fn Clusters.write(mut b: Clusters, listings: u64, full: bool) {
         for row in 0..reach.up.to_u64() {
             let at = first + row * across
             let to = at + reach.across.to_u64()
-            if full {
+            if full >> reach.slice.to_u32() & 1 != 0 {
                 list_within(light, mut b.cursors[at..to], mut b.counts[at..to], mut b.words)
             } else {
                 list_light(light, mut b.cursors[at..to], mut b.words)
@@ -291,10 +309,12 @@ priv fn Clusters.write(mut b: Clusters, listings: u64, full: bool) {
     }
 }
 
+@overflow(wrap)
 priv fn write_heads(cursors: [u32], counts: [u32], mut words: [u32]) {
     for i in 0..cursors.len() { words[i] = cursors[i] << 8 | counts[i] }
 }
 
+@overflow(wrap)
 priv fn list_light(light: u32, mut cursors: [u32], mut words: [u32]) {
     for i in 0..cursors.len() {
         words[cursors[i].to_u64()] = light
@@ -303,6 +323,7 @@ priv fn list_light(light: u32, mut cursors: [u32], mut words: [u32]) {
 }
 
 /// The same where a cluster may have no `room` left.
+@overflow(wrap)
 priv fn list_within(light: u32, mut cursors: [u32], mut room: [u32], mut words: [u32]) {
     for i in 0..cursors.len() {
         if room[i] == 0 { continue }

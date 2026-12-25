@@ -11,12 +11,18 @@
 /// by the clamped cosine, as a surface facing that way is lit, so what is bright or dark changes only the sides that
 /// face it, and none goes below black (as harmonics of so low an order would). A surfel also takes the light of the
 /// probe in front of it and throws it on, `BOUNCES` times over: what comes in through a doorway lights the floor, and
-/// the floor the walls and the ceiling.
+/// the floor the walls and the ceiling. A light that changes little by little (weather coming) is taken a set or a few a
+/// frame (`RELIT`), the ones lit longest ago first; one that jumps (another place, a cut) is taken at once.
 ///
-/// The probes near the camera are written into a volume of the lattice, which every lit surface at `High` reads
-/// (indirect.wgsl) for its diffuse sky light and its sky reflections, faded out at the volume's edges. Cells left out
-/// are open sky; those inside solids take a neighbour's light (`ProbeSet.fills`), so that sampling between cells does
-/// not bleed the sky in. At `Fallback`, and with `Settings.probes` off, surfaces keep their own baked occlusion.
+/// The probes near the camera are in a volume of the lattice, which every lit surface at `High` reads (indirect.wgsl)
+/// for its diffuse sky light and its sky reflections, faded out at the volume's edges. A cell keeps its place in the
+/// texture, which goes round across and along (`probe_turn`), so where the camera walks only the cells it comes to are
+/// written, and of a set lit again only that set's.
+///
+/// Cells left out are open sky; those inside solids take a neighbour's light (`ProbeSet.fills`). Between two cells a
+/// wall may stand (`ProbeSet.walls`): a surface takes the light of the one on its own side of it and none of the
+/// other's, so a room does not glow with the noon outside where its walls are thinner than the lattice is wide. At
+/// `Fallback`, and with `Settings.probes` off, surfaces keep their own baked occlusion.
 namespace ig.render
 
 /// Rays a probe has; directions over the upper hemisphere a surfel's `sun` answers for.
@@ -29,11 +35,16 @@ pub const PROBE_SKY: u16 = 0xFFFF
 pub const PROBE_ALONE: u32 = 0xFFFF_FFFF
 /// Lattice cells of the volume round the camera.
 priv const PROBE_VOLUME: [u32; 3] = [96, 24, 96]
-/// Texels a cell takes: the cube's eighteen values, four to a texel, each texel in a slab of its own beside the
-/// others along x (`PROBE_SLABS` in indirect.wgsl).
+/// Texels a cell takes: the cube's eighteen values and its walls in two more, four to a texel, each texel in a slab of
+/// its own beside the others along x (`PROBE_SLABS` in indirect.wgsl).
 priv const PROBE_SLABS: u32 = 5
+/// A slab's width: the volume's cells across and the first column again, for what is filtered between the last and the
+/// first (the volume goes round: `probe_turn`).
+priv const PROBE_COLUMNS: u32 = 97
 /// Cells the camera may move from the volume's centre before that is moved.
 priv const PROBE_REACH: i32 = 8
+/// Probes lit again a frame while the light changes little by little, at least a set.
+priv const RELIT: u64 = 1024
 /// Times the gathered light is thrown on by the surfaces round, after the first bounce.
 priv const BOUNCES: u64 = 3
 /// Directions the open sky is averaged over a ray's share in (`sky_shares`).
@@ -92,8 +103,32 @@ pub struct Probe { cell: [i32; 3], rays: [u16; 32] }
 @derive(Copy, Eq)
 pub struct ProbeFill { cell: [i32; 3], probe: u32 }
 
+/// What stands between a cell's probe and those of the next cells along +x, +y and +z: where on the way to each, in
+/// `WALL_STEPS` steps of `PROBE_SPACING`, or 0 where nothing does. Of two sets that know walls of one cell, no two know
+/// the same one.
+@derive(Copy, Eq)
+pub struct Walls { cell: [i32; 3], at: [u8; 3] }
+
+/// Steps from a cell to the next: the last is the next cell's probe itself.
+pub const WALL_STEPS: u32 = 127
+
+/// The step a share `way` of the way to the next cell is, 0..1.
+pub fn Walls.step(way: f32) -> u8 { (way * WALL_STEPS.to_f32()).round().clamp(1.0, WALL_STEPS.to_f32()).to_u8() }
+
+/// The volume's word for it: 7 bits an axis, +x lowest.
+pub fn Walls.word(w: Walls) -> u32 {
+    let word: u32 = 0
+    for k in 0..3 { word |= std.num.min(w.at[k].to_u32(), WALL_STEPS) << (7 * k).to_u32() }
+    word
+}
+
 /// Probes placed and traced together (a town's chunk).
-pub struct ProbeSet { surfels: Vec<Surfel> = [], probes: Vec<Probe> = [], fills: Vec<ProbeFill> = [] }
+pub struct ProbeSet {
+    surfels: Vec<Surfel> = []
+    probes: Vec<Probe> = []
+    fills: Vec<ProbeFill> = []
+    walls: Vec<Walls> = []
+}
 
 /// The cell a world point is in.
 pub fn ProbeSet.cell_of(p: ig.math.Vec3) -> [i32; 3] {
@@ -108,21 +143,48 @@ pub fn ProbeSet.centre(cell: [i32; 3]) -> ig.math.Vec3 {
     ig.math.vec3(cell[0].to_f32(), cell[1].to_f32(), cell[2].to_f32()).scale(PROBE_SPACING)
 }
 
-/// Lattice cells, both ends included.
-@derive(Copy)
-priv struct CellBounds { lo: [i32; 3] = [std.i32.MAX; 3], hi: [i32; 3] = [std.i32.MIN; 3] }
+/// A box of lattice cells, from `lo` up to and without `hi`.
+@derive(Copy, Eq, Show)
+pub struct Cells { lo: [i32; 3] = [std.i32.MAX; 3], hi: [i32; 3] = [std.i32.MIN; 3] }
 
-priv fn CellBounds.include(mut b: CellBounds, cell: [i32; 3]) {
+pub fn Cells.include(mut b: Cells, cell: [i32; 3]) {
     for k in 0..3 {
         b.lo[k] = std.num.min(b.lo[k], cell[k])
-        b.hi[k] = std.num.max(b.hi[k], cell[k])
+        b.hi[k] = std.num.max(b.hi[k], cell[k] + 1)
     }
+}
+
+/// The volume's, its lowest cell `origin`.
+priv fn volume_cells(origin: [i32; 3]) -> Cells {
+    let b = Cells { lo: origin, hi: origin }
+    for k in 0..3 { b.hi[k] += PROBE_VOLUME[k].to_i32() }
+    b
+}
+
+/// What both hold; none if they hold no cell together.
+pub fn Cells.both(a: Cells, b: Cells) -> Option<Cells> {
+    let both = a
+    for k in 0..3 {
+        both.lo[k] = std.num.max(a.lo[k], b.lo[k])
+        both.hi[k] = std.num.min(a.hi[k], b.hi[k])
+        if both.lo[k] >= both.hi[k] { return .None }
+    }
+    .Some(both)
+}
+
+@inline(always)
+pub fn Cells.holds(b: Cells, c: [i32; 3]) -> bool {
+    c[0] >= b.lo[0] && c[0] < b.hi[0] && c[1] >= b.lo[1] && c[1] < b.hi[1] && c[2] >= b.lo[2] && c[2] < b.hi[2]
+}
+
+pub fn Cells.count(b: Cells) -> u64 {
+    ((b.hi[0] - b.lo[0]) * (b.hi[1] - b.lo[1]) * (b.hi[2] - b.lo[2])).to_u64()
 }
 
 /// Bytes it holds in memory.
 priv fn ProbeSet.bytes(set: ProbeSet) -> u64 {
     set.surfels.len() * std.mem.size_of<Surfel>() + set.probes.len() * std.mem.size_of<Probe>()
-        + set.fills.len() * std.mem.size_of<ProbeFill>()
+        + set.fills.len() * std.mem.size_of<ProbeFill>() + set.walls.len() * std.mem.size_of<Walls>()
 }
 
 /// Light on a surface facing +x, -x, +y, -y, +z, -z: irradiance / π, as `sh_irradiance` gives it.
@@ -139,7 +201,7 @@ pub fn LightCube.at(c: LightCube, n: ig.math.Vec3) -> ig.math.Vec3 {
 }
 
 /// Falls on it from unit direction `d`.
-@inline
+@inline(always)
 priv fn LightCube.receive(mut c: LightCube, d: ig.math.Vec3, light: ig.math.Vec3) {
     let x = if d.x > 0.0 { 0 } else { 1 }
     let y = if d.y > 0.0 { 2 } else { 3 }
@@ -177,9 +239,19 @@ pub fn ProbeKey.close(a: ProbeKey, b: ProbeKey) -> bool {
         && (a.lamps - b.lamps).abs() < 0.02
 }
 
-priv fn near_color(a: ig.math.Vec3, b: ig.math.Vec3) -> bool {
+/// The light at `b` follows on from that at `a`: the sun a few degrees on at most, no colour gone by a third. Else it is
+/// another place or hour, which must not fade in.
+pub fn ProbeKey.follows(a: ProbeKey, b: ProbeKey) -> bool {
+    a.sun.dot(b.sun) > 0.996 && within(a.sunlight, b.sunlight, 0.33) && within(a.zenith, b.zenith, 0.33)
+        && within(a.horizon, b.horizon, 0.33) && within(a.ground, b.ground, 0.33) && (a.lamps - b.lamps).abs() < 0.33
+}
+
+priv fn near_color(a: ig.math.Vec3, b: ig.math.Vec3) -> bool { within(a, b, 0.02) }
+
+/// They differ by a `share` of the brighter's brightest channel at most.
+priv fn within(a: ig.math.Vec3, b: ig.math.Vec3, share: f32) -> bool {
     let brightest = magnitudes(a).max(magnitudes(b))
-    let least = (1e-3f32).max(brightest.x).max(brightest.y).max(brightest.z) * 0.02
+    let least = (1e-3f32).max(brightest.x).max(brightest.y).max(brightest.z) * share
     let off = magnitudes(a.sub(b))
     off.x <= least && off.y <= least && off.z <= least
 }
@@ -340,10 +412,11 @@ priv struct HeldProbes {
     set: ProbeSet
     /// It was not removed.
     here: bool = true
-    /// Per probe, once `lit`.
+    /// Per probe, once lit.
     light: Vec<LightCube> = []
-    lit: bool = false
-    bounds: CellBounds
+    /// Which light it was lit for (`Probes.round`), 0 until lit.
+    lit: u64 = 0
+    bounds: Cells
 }
 
 /// The volume's uniform (`ProbeVolume` in indirect.wgsl).
@@ -353,6 +426,8 @@ priv struct ProbeVolumeUniform {
     origin: ig.math.Vec4
     /// Cells each way; w is 1 when it is read.
     size: ig.math.Vec4
+    /// Which cell of the texture cell (0, 0, 0) is.
+    turned: ig.math.Vec4
 }
 
 /// `High` only: the volume, or a cell's stand-in that keeps the bindings where the probes are off.
@@ -362,11 +437,13 @@ priv struct ProbeVolume { full: bool, cells: Tex }
 /// Every set of probes, their light and the volume.
 pub struct Probes {
     priv sets: Vec<HeldProbes> = []
+    /// The light the sets are lit for, what of it is told apart, and which it is: they count from 1.
     priv lighting: ProbeLighting
     priv key: Option<ProbeKey> = .None
-    /// The volume's lowest cell, and whether what is in it is out of date.
+    priv round: u64 = 0
+    /// The volume's lowest cell, and the cells whose light in it is out of date.
     priv origin: Option<[i32; 3]> = .None
-    priv dirty: bool = true
+    priv stale: Vec<Cells> = []
     priv relights: u64 = 0
     priv uploads: u64 = 0
     priv volume: Option<ProbeVolume> = .None
@@ -388,7 +465,7 @@ pub fn Probes.resize(mut p: Probes, mut core: Core) -> bool {
     let full = core.settings.probes
     if p.volume is .Some(volume) { if volume.full == full { return false } }
     p.held.release(mut core)
-    let size: [u32; 3] = if full { PROBE_VOLUME } else { [1, 1, 1] }
+    let size: [u32; 3] = if full { [PROBE_COLUMNS, PROBE_VOLUME[1], PROBE_VOLUME[2]] } else { [1, 1, 1] }
     p.volume = .Some(.{
         full
         cells: p.held.texture(mut core, .{
@@ -398,7 +475,6 @@ pub fn Probes.resize(mut p: Probes, mut core: Core) -> bool {
         })
     })
     p.origin = .None
-    p.dirty = true
     true
 }
 
@@ -406,7 +482,7 @@ pub fn Probes.resize(mut p: Probes, mut core: Core) -> bool {
 pub fn Probes.bind(p: Probes, core: Core, mut entries: Vec<ig.gpu.BindEntry>) {
     if p.volume is .Some(volume) {
         entries.push(buffer_at(14, p.block.buffer))
-        entries.push(sampler_of(15, core.samplers.linear))
+        entries.push(sampler_of(15, core.samplers.round))
         entries.push(volume.cells.at(16))
     }
 }
@@ -417,30 +493,31 @@ pub fn Probes.walk(p: Probes, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
 }
 
 pub fn Probes.add(mut p: Probes, move set: ProbeSet) -> ProbesId {
-    let bounds = CellBounds {}
+    let bounds = Cells {}
     for probe in set.probes { bounds.include(probe.cell) }
     for fill in set.fills { bounds.include(fill.cell) }
+    for walls in set.walls { bounds.include(walls.cell) }
     p.sets.push(HeldProbes { set, bounds })
-    p.dirty = true
     ProbesId { index: p.sets.len() - 1 }
 }
 
 /// Forgets a set; nothing if it was already.
 pub fn Probes.remove(mut p: Probes, id: ProbesId) {
     if id.index >= p.sets.len() || !p.sets[id.index].here { return }
-    p.sets[id.index] = HeldProbes { set: ProbeSet {}, here: false, bounds: CellBounds {} }
-    p.dirty = true
+    if p.sets[id.index].lit > 0 { p.stale.push(p.sets[id.index].bounds) }
+    p.sets[id.index] = HeldProbes { set: ProbeSet {}, here: false, bounds: Cells {} }
 }
 
 /// Takes the probes of `lost`, whose device is gone, as they were lit: written into this one's volume when that is
 /// next read.
 pub fn Probes.take_over(mut p: Probes, move lost: Probes) requires p.sets.is_empty() {
     p.key = lost.key
+    p.round = lost.round
     p.relights = lost.relights
     p.uploads = lost.uploads
     p.origin = .None
-    p.dirty = true
     std.mem.swap(mut p.sets, mut lost.sets)
+    std.mem.swap(mut p.lighting, mut lost.lighting)
 }
 
 pub fn Probes.stats(p: Probes) -> ProbeStats {
@@ -457,7 +534,7 @@ pub fn Probes.stats(p: Probes) -> ProbeStats {
 }
 
 priv fn probe_volume_bytes() -> u64 {
-    (PROBE_VOLUME[0] * PROBE_VOLUME[1] * PROBE_VOLUME[2] * PROBE_SLABS * 8).to_u64()
+    (PROBE_COLUMNS * PROBE_VOLUME[1] * PROBE_VOLUME[2] * PROBE_SLABS * 8).to_u64()
 }
 
 /// Brings the probes up to date with `lighting` (whose open sky's harmonics are `sky`) and the volume with the camera
@@ -470,51 +547,94 @@ pub fn Probes.prepare(
     if on {
         p.relight(mut models, lighting, sky)
         let origin = p.place(ProbeSet.cell_of(eye))
-        if p.origin != .Some(origin) {
-            p.origin = .Some(origin)
-            p.dirty = true
-        }
-        if p.dirty {
-            p.dirty = false
-            p.uploads += 1
-            p.upload(mut core, volume.cells.texture, origin)
-        }
+        p.move_to(origin)
+        let stale = p.take_stale(origin)
+        if !stale.is_empty() { p.uploads += 1 }
+        for part in stale { write_probes(mut core, volume.cells.texture, p.texels(origin, part), part) }
     }
     let origin = p.origin ?? [0, 0, 0]
+    let turned = probe_turn(origin)
     p.block.write(mut core, 0, ProbeVolumeUniform {
         origin: extended(ProbeSet.centre(origin), 1.0 / PROBE_SPACING)
         size: vec4(
             PROBE_VOLUME[0].to_f32(), PROBE_VOLUME[1].to_f32(), PROBE_VOLUME[2].to_f32(), if on { 1.0 } else { 0.0 }
         )
+        turned: vec4(turned[0].to_f32(), 0.0, turned[1].to_f32(), 0.0)
     })
 }
 
-/// Lights the sets that are not, or all of them where the light is no longer what it was.
-priv fn Probes.relight(mut p: Probes, mut models: AirModels, lighting: Lighting, sky: [ig.math.Vec4; 9]) {
+/// Lights the sets that are not, and those lit for another light: all of them where it jumped, else some (`RELIT`).
+pub fn Probes.relight(mut p: Probes, mut models: AirModels, lighting: Lighting, sky: [ig.math.Vec4; 9]) {
     let key = ProbeKey.of(lighting)
-    let same = if p.key is .Some(lit) { lit.close(key) } else { false }
-    if !same {
+    let (close, follows) = if p.key is .Some(lit) { (lit.close(key), lit.follows(key)) } else { (false, false) }
+    if !close {
         p.key = .Some(key)
-        for i in 0..p.sets.len() { p.sets[i].lit = false }
+        p.round += 1
+        p.lighting.set(mut models, lighting, sky)
     }
-    if !p.sets.any(|s| s.here && !s.lit) { return }
-    p.lighting.set(mut models, lighting, sky)
-    for i in 0..p.sets.len() {
-        if !p.sets[i].here || p.sets[i].lit { continue }
+    let at_once = !close && !follows
+    let lit: u64 = 0
+    let any = false
+    // Those lit longest ago first, the ones that never were before any.
+    while p.oldest() is .Some(i) {
+        let is_new = p.sets[i].lit == 0
+        if !is_new && lit >= RELIT && !at_once { break }
+        if !is_new { lit += p.sets[i].set.probes.len() }
         light_held(mut p.lighting, mut p.sets[i])
+        p.sets[i].lit = p.round
+        p.stale.push(p.sets[i].bounds)
+        any = true
     }
-    p.relights += 1
-    p.dirty = true
+    if any { p.relights += 1 }
 }
 
-priv fn light_held(mut lighting: ProbeLighting, mut held: HeldProbes) {
-    lighting.relight(held.set, mut held.light)
-    held.lit = true
+/// The set lit longest ago for another light than this one's, the first of several; none if all are lit for it.
+priv fn Probes.oldest(p: Probes) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    let least = p.round
+    for i in 0..p.sets.len() {
+        if p.sets[i].here && p.sets[i].lit < least {
+            least = p.sets[i].lit
+            oldest = .Some(i)
+        }
+    }
+    oldest
+}
+
+priv fn light_held(mut lighting: ProbeLighting, mut held: HeldProbes) { lighting.relight(held.set, mut held.light) }
+
+/// The volume's lowest cell is `origin` now: the cells it comes to are out of date.
+pub fn Probes.move_to(mut p: Probes, origin: [i32; 3]) {
+    let now = volume_cells(origin)
+    let old = p.origin
+    p.origin = .Some(origin)
+    if old == .Some(origin) { return }
+    // Upright it does not go round: it is moved seldom, and stays as it is while it is not.
+    let kept: Option<Cells> = if old is .Some(old) && old[1] == origin[1] {
+        now.both(volume_cells(old))
+    } else {
+        .None
+    }
+    let .Some(kept) = kept else {
+        p.stale.clear()
+        p.stale.push(now)
+        return
+    }
+    for k in [0u64, 2] {
+        // Along one axis what is come to, whole; along the other, only where that left some.
+        for (lo, hi) in [(now.lo[k], kept.lo[k]), (kept.hi[k], now.hi[k])] {
+            if lo >= hi { continue }
+            let come = if k == 0 { now } else { kept }
+            come.lo[k] = lo
+            come.hi[k] = hi
+            p.stale.push(come)
+        }
+    }
 }
 
 /// The volume's lowest cell for the camera in cell `at`: where it is while the camera is near its centre, else
 /// centred on it; upright, over the probes round the camera.
-priv fn Probes.place(p: Probes, at: [i32; 3]) -> [i32; 3] {
+pub fn Probes.place(p: Probes, at: [i32; 3]) -> [i32; 3] {
     let half: [i32; 3] = [PROBE_VOLUME[0].to_i32() / 2, 0, PROBE_VOLUME[2].to_i32() / 2]
     let old = p.origin ?? [std.i32.MAX / 2, 0, 0]
     let near = (at[0] - (old[0] + half[0])).abs() <= PROBE_REACH && (at[2] - (old[2] + half[2])).abs() <= PROBE_REACH
@@ -524,7 +644,7 @@ priv fn Probes.place(p: Probes, at: [i32; 3]) -> [i32; 3] {
     for s in p.sets {
         if s.here && covers(origin, s.bounds, 0) && covers(origin, s.bounds, 2) {
             lo = std.num.min(lo, s.bounds.lo[1])
-            hi = std.num.max(hi, s.bounds.hi[1])
+            hi = std.num.max(hi, s.bounds.hi[1] - 1)
         }
     }
     let tall = PROBE_VOLUME[1].to_i32()
@@ -536,47 +656,155 @@ priv fn Probes.place(p: Probes, at: [i32; 3]) -> [i32; 3] {
 }
 
 /// The volume from `origin` and `b` meet along axis `k`.
-priv fn covers(origin: [i32; 3], b: CellBounds, k: u64) -> bool {
-    b.hi[k] >= origin[k] && b.lo[k] < origin[k] + PROBE_VOLUME[k].to_i32()
+priv fn covers(origin: [i32; 3], b: Cells, k: u64) -> bool {
+    b.hi[k] > origin[k] && b.lo[k] < origin[k] + PROBE_VOLUME[k].to_i32()
 }
 
-/// Writes the probes in the volume from `origin`: a cell's cube, its sides' values in order, four to a texel. (Its 9
-/// MB are let go of again: the volume moves once in many metres.)
-priv fn Probes.upload(p: Probes, mut core: Core, texture: ig.gpu.Texture, origin: [i32; 3]) {
-    let texels: Vec<u8> = Vec.filled(probe_volume_bytes(), 0)
-    for s in p.sets {
-        if !s.here || !(covers(origin, s.bounds, 0) && covers(origin, s.bounds, 1) && covers(origin, s.bounds, 2)) {
-            continue
+/// Where the volume's lowest cell `origin` is in the texture, across and along: a cell keeps its place while the
+/// volume moves.
+priv fn probe_turn(origin: [i32; 3]) -> [u32; 2] { [turned_along(origin, 0), turned_along(origin, 2)] }
+
+@inline(always)
+priv fn turned_along(cell: [i32; 3], k: u64) -> u32 {
+    let n = PROBE_VOLUME[k].to_i32()
+    let r = cell[k] % n
+    (if r < 0 { r + n } else { r }).to_u32()
+}
+
+/// A box of the texture: its columns across within a slab, its rows and its layers, each from and up to.
+@derive(Copy, Eq, Show)
+pub struct Part { x: [u32; 2], y: [u32; 2], z: [u32; 2] }
+
+/// The images it is written as: how many, each one's texels across, and how far apart they start. Of whole slabs all
+/// five are one, of parts of them each is its own.
+pub fn Part.images(p: Part) -> (u32, u64, u64) {
+    let w = (p.x[1] - p.x[0]).to_u64()
+    if w == PROBE_COLUMNS.to_u64() { return (1, w * PROBE_SLABS.to_u64(), w) }
+    (PROBE_SLABS, w, w * (p.y[1] - p.y[0]).to_u64() * (p.z[1] - p.z[0]).to_u64())
+}
+
+/// The runs of the texture that hold `cells` along `k`: from where the first is, and what of it goes round.
+priv fn runs_along(cells: Cells, k: u64) -> Vec<[u32; 2]> {
+    let n = PROBE_VOLUME[k]
+    let length = (cells.hi[k] - cells.lo[k]).to_u32()
+    let from = turned_along(cells.lo, k)
+    if length == n { return [[0, n]] }
+    if from + length > n { return [[from, n], [0, from + length - n]] }
+    [[from, from + length]]
+}
+
+/// The boxes of the texture that hold `cells`, some of the volume from `origin`: one, or more where they go round.
+priv fn parts_of(origin: [i32; 3], cells: Cells) -> Vec<Part> {
+    let across = runs_along(cells, 0)
+    // The first column is there again after the last.
+    if across.any(|x| x[0] == 0) {
+        let last = across.find_index(|x| x[1] == PROBE_VOLUME[0])
+        if last is .Some(i) { across[i] = [across[i][0], PROBE_COLUMNS] } else { across.push([PROBE_VOLUME[0], PROBE_COLUMNS]) }
+    }
+    let y: [u32; 2] = [(cells.lo[1] - origin[1]).to_u32(), (cells.hi[1] - origin[1]).to_u32()]
+    let parts: Vec<Part> = []
+    for z in runs_along(cells, 2) { for x in across { parts.push(Part { x, y, z }) } }
+    parts
+}
+
+/// The boxes of the texture that are out of date, the volume's lowest cell being `origin`: they are not after this.
+pub fn Probes.take_stale(mut p: Probes, origin: [i32; 3]) -> Vec<Part> {
+    let volume = volume_cells(origin)
+    let boxes: Vec<Cells> = []
+    let count: u64 = 0
+    for stale in p.stale {
+        if stale.both(volume) is .Some(cells) {
+            count += cells.count()
+            boxes.push(cells)
         }
-        for i in 0..s.set.probes.len() { put_cube(mut texels, origin, s.set.probes[i].cell, s.light[i]) }
+    }
+    p.stale.clear()
+    if count >= volume.count() { boxes = [volume] }
+    let parts: Vec<Part> = []
+    for cells in boxes { for part in parts_of(origin, cells) { parts.push(part) } }
+    parts
+}
+
+/// Where cell `c`'s first texel is among those of `part`, and where it is again in the column after the last;
+/// `NO_PLACE` where it is not.
+@inline(always)
+priv fn places_of(volume: Cells, part: Part, c: [i32; 3]) -> [u64; 2] {
+    if !volume.holds(c) { return [NO_PLACE; 2] }
+    let y = (c[1] - volume.lo[1]).to_u32()
+    let z = turned_along(c, 2)
+    if y < part.y[0] || y >= part.y[1] || z < part.z[0] || z >= part.z[1] { return [NO_PLACE; 2] }
+    let (_, row, _) = part.images()
+    let first = ((z - part.z[0]).to_u64() * (part.y[1] - part.y[0]).to_u64() + (y - part.y[0]).to_u64()) * row
+    let x = turned_along(c, 0)
+    [
+        if x >= part.x[0] && x < part.x[1] { first + (x - part.x[0]).to_u64() } else { NO_PLACE }
+        if x == 0 && part.x[1] == PROBE_COLUMNS { first + (PROBE_VOLUME[0] - part.x[0]).to_u64() } else { NO_PLACE }
+    ]
+}
+
+priv const NO_PLACE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What the sets put in one box of the volume, whose lowest cell is `origin`: a cell's cube, its sides' values in order,
+/// then its walls, four to a texel, each texel in its own slab (`Part.images`).
+pub fn Probes.texels(p: Probes, origin: [i32; 3], part: Part) -> Vec<u8> {
+    let volume = volume_cells(origin)
+    let (_, _, slab) = part.images()
+    let texels = (part.x[1] - part.x[0]) * (part.y[1] - part.y[0]) * (part.z[1] - part.z[0]) * PROBE_SLABS
+    let data: Vec<u8> = Vec.filled(texels.to_u64() * 8, 0)
+    // Of a cell between two sets each may know other walls.
+    let words: Map<u64, u32> = Map.new()
+    for s in p.sets {
+        if s.lit == 0 || s.bounds.both(volume) is .None { continue }
+        for i in 0..s.set.probes.len() {
+            put_cube(mut data, places_of(volume, part, s.set.probes[i].cell), slab, s.light[i])
+        }
         for fill in s.set.fills {
             if fill.probe.to_u64() < s.light.len() {
-                put_cube(mut texels, origin, fill.cell, s.light[fill.probe.to_u64()])
+                put_cube(mut data, places_of(volume, part, fill.cell), slab, s.light[fill.probe.to_u64()])
+            }
+        }
+        for walls in s.set.walls {
+            for at in places_of(volume, part, walls.cell) {
+                if at != NO_PLACE { words.insert(at, (words.lookup(at) ?? 0) | walls.word()) }
             }
         }
     }
-    core.write_texture(.{ texture }, texels, .{}, .{
-        width: PROBE_VOLUME[0] * PROBE_SLABS, height: PROBE_VOLUME[1], layers: PROBE_VOLUME[2]
-    })
+    for i in 0..words.len() {
+        let to = (words.keys_view()[i] + (PROBE_SLABS - 1).to_u64() * slab) * 8 + 4
+        let word = words.values_view()[i]
+        // As halves, which hold whole numbers up to 2048.
+        std.bytes.store_u16_le_slice(mut data, to, half_float((word & 0x7ff).to_f32()))
+        std.bytes.store_u16_le_slice(mut data, to + 2, half_float((word >> 11).to_f32()))
+    }
+    data
 }
 
-priv fn put_cube(mut texels: [u8], origin: [i32; 3], cell: [i32; 3], cube: LightCube) {
-    let at: [u64; 3] = [0; 3]
-    for k in 0..3 {
-        let c = cell[k] - origin[k]
-        if c < 0 || c >= PROBE_VOLUME[k].to_i32() { return }
-        at[k] = c.to_u64()
-    }
-    let across = PROBE_VOLUME[0].to_u64()
-    let row = (at[2] * PROBE_VOLUME[1].to_u64() + at[1]) * across * PROBE_SLABS.to_u64()
-    for side in 0..6 {
-        let c = cube.sides[side]
-        for k in 0..3 {
-            let i = side * 3 + k
-            let value = if k == 0 { c.x } else if k == 1 { c.y } else { c.z }
-            let to = (row + i / 4 * across + at[0]) * 8 + i % 4 * 2
-            std.bytes.store_u16_le_slice(mut texels, to, half_float(value))
+priv fn put_cube(mut texels: [u8], places: [u64; 2], slab: u64, cube: LightCube) {
+    for at in places {
+        if at == NO_PLACE { continue }
+        for side in 0..6 {
+            let c = cube.sides[side]
+            for k in 0..3 {
+                let i = side * 3 + k
+                let value = if k == 0 { c.x } else if k == 1 { c.y } else { c.z }
+                std.bytes.store_u16_le_slice(mut texels, (at + i / 4 * slab) * 8 + i % 4 * 2, half_float(value))
+            }
         }
+    }
+}
+
+/// Writes a box of the volume, `data` as `Probes.texels` gives it, to its texture.
+priv fn write_probes(mut core: Core, texture: ig.gpu.Texture, data: [u8], part: Part) {
+    let (images, row, apart) = part.images()
+    let height = part.y[1] - part.y[0]
+    let layers = part.z[1] - part.z[0]
+    let bytes = row * height.to_u64() * layers.to_u64() * 8
+    for image in 0..images {
+        let from = image.to_u64() * apart * 8
+        core.write_texture(
+            .{ texture, x: image * PROBE_COLUMNS + part.x[0], y: part.y[0], layer: part.z[0] }, data[from..from + bytes]
+            .{}, .{ width: row.to_u32(), height, layers },
+        )
     }
 }
 

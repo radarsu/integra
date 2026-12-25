@@ -72,12 +72,14 @@ fn skinned_world(model: mat4x4<f32>, s: Skin, normal: vec3<f32>, tangent: vec3<f
     out.position = (model * vec4<f32>(s.position, 1.0)).xyz;
     // Skinning is rigid; the instance may scale to fit a prop's collision bounds. Transform
     // normals by the inverse transpose (cofactors, with determinant magnitude cancelled by
-    // normalisation), so stretched instances keep correct lighting.
+    // normalisation), so stretched instances keep correct lighting. Of an instance scaled flat the
+    // cofactors hold only what faces the way it is flat; the rest keep the way they are turned.
     let x = model[0].xyz;
     let y = model[1].xyz;
     let z = model[2].xyz;
     let n = skin_rotate(s, normal);
-    out.normal = normalize((cross(y, z) * n.x + cross(z, x) * n.y + cross(x, y) * n.z) * sign(dot(x, cross(y, z))));
+    let square = (cross(y, z) * n.x + cross(z, x) * n.y + cross(x, y) * n.z) * select(-1.0, 1.0, dot(x, cross(y, z)) >= 0.0);
+    out.normal = normalize(select(x * n.x + y * n.y + z * n.z, square, dot(square, square) > 0.0));
     out.tangent = (model * vec4<f32>(skin_rotate(s, tangent), 0.0)).xyz;
     out.up = (model * vec4<f32>(skin_rotate(s, vec3<f32>(0.0, 1.0, 0.0)), 0.0)).xyz;
     return out;

@@ -169,7 +169,9 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   the mesh itself, per vertex by rays over its hemisphere (a uniform grid of its triangles, a few
   centimetres of reach) rasterised over its UVs into the occlusion channel, and a fine grain from
   noise in model space into its normal map, so a sculpted body's skin shows its creases and
-  breaks up highlights instead of reading as plastic.
+  breaks up highlights instead of reading as plastic. In the maps' levels, on the CPU
+  (`tiers.rs`) and on the GPU (`mipmaps.wgsl`) alike, what the normals of a texel part by is added
+  to its roughness, so bumps too small to see still spread a highlight as they did close by.
 - **Hair is strands grown from guides.** A recipe's `hair` groups (a patch of locks flowing from a
   scalp direction, a tail along a curve, hand-placed locks) grow guide curves over a scalp ellipsoid
   fitted to the head mesh, kept out of the body. Baking keeps them as a **groom** (`hair::Groom`:

@@ -41,7 +41,7 @@ fn fs_mesh_directional(in: PlainOut) -> @location(0) vec4<f32> {
     for (var i = 0; i < min(i32(scene.zenith.w), 3); i++) {
         color = color + direct_light(s, v, scene.light_dir[i].xyz, scene.light_color[i].rgb, 1.0);
     }
-    color = color + in.color * sh_irradiance(n) * occlusion;
+    color = color + in.color * under_the_surface(specular_albedo(roughness, n_v)) * sh_irradiance(n) * occlusion;
     let r = reflect(-v, n);
     let horizon = clamp(1.0 + dot(r, n), 0.0, 1.0);
     let spec_occlusion = clamp(pow(n_v + occlusion, exp2(-16.0 * roughness - 1.0)) - 1.0 + occlusion, 0.0, 1.0);

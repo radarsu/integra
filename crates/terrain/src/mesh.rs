@@ -9,10 +9,13 @@
 use integra_kernel::math::Vec3;
 use integra_math::color::{MISSING, hex_linear};
 use integra_math::ease::smoothstep;
+use integra_math::vec::UP;
 
+use crate::ecology::{Field, Site, TREE_REACH};
 use crate::grid::{Frame, Grid, Heightfield};
 use crate::noise::Fractal;
-use crate::num::{clamp01, derive, salt};
+use crate::num::{clamp01, derive, max, min, salt};
+use crate::recipe::Ecology;
 use crate::{Land, Prop, Props};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
@@ -143,30 +146,22 @@ fn soften<const N: usize>(grid: &Grid<[f32; N]>) -> Grid<[f32; N]> {
         soft.set(nx - 1, j, edge(nx - 1, j));
         // Inside, all nine are there: the same sum in the same order (weights 1 and 2 are exact),
         // over a count of 10, without the per-sample bounds.
-        let (above, row, below) = (
-            &grid.data[(j - 1) * nx..j * nx],
-            &grid.data[j * nx..(j + 1) * nx],
-            &grid.data[(j + 1) * nx..(j + 2) * nx],
-        );
-        let out = &mut soft.data[j * nx + 1..(j + 1) * nx - 1];
-        for (i, o) in out.iter_mut().enumerate() {
-            let (a, b, c) = (&above[i..i + 3], &row[i..i + 3], &below[i..i + 3]);
-            *o = std::array::from_fn(|k| {
-                let mut sum = 0.0f32;
-                sum += a[0][k];
-                sum += a[1][k];
-                sum += a[2][k];
-                sum += b[0][k];
-                sum += b[1][k] * 2.0;
-                sum += b[2][k];
-                sum += c[0][k];
-                sum += c[1][k];
-                sum += c[2][k];
-                sum / 10.0
-            });
-        }
+        let row = |j: usize| grid.data[j * nx..(j + 1) * nx].as_flattened();
+        let out = soft.data[j * nx + 1..(j + 1) * nx - 1].as_flattened_mut();
+        mean(out, [row(j - 1), row(j), row(j + 1)], N);
     }
     soft
+}
+
+/// The means of [`soften`] of a row's inner samples, `parts` numbers each, from the rows above it, its own and below.
+#[inline(never)]
+fn mean(out: &mut [f32], rows: [&[f32]; 3], parts: usize) {
+    let n = out.len();
+    let [a, b, c] = rows.map(|row| [&row[..n], &row[parts..][..n], &row[2 * parts..][..n]]);
+    for i in 0..n {
+        let sum = 0.0 + a[0][i] + a[1][i] + a[2][i] + b[0][i] + b[1][i] * 2.0 + b[2][i] + c[0][i] + c[1][i] + c[2][i];
+        out[i] = sum / 10.0;
+    }
 }
 
 /// How the ground looks, sample by sample: colour, material weights (`[rock, soil, grass, paving]`) and
@@ -200,7 +195,7 @@ pub fn appearance(land: &Land, props: Option<&Props>) -> Appearance {
     let convexity = convexity(land);
     for k in 0..colors.len() {
         let m = materials.data[k];
-        let bare = (m[0] + m[3] + 0.5 * m[1]).min(1.0);
+        let bare = min(m[0] + m[3] + 0.5 * m[1], 1.0);
         let t = (convexity.data[k] / 2.0).clamp(-1.0, 1.0);
         let gain = 1.0 + t * (0.1 + 0.2 * bare);
         colors.data[k] = colors.data[k].map(|c| c * gain);
@@ -257,7 +252,7 @@ pub fn appearance(land: &Land, props: Option<&Props>) -> Appearance {
         }
     }
     if !land.recipe.pigments.is_empty() {
-        paint(land, &crate::ecology::Field::new(land, props), &mut colors, &materials);
+        paint(land, props, &mut colors, &materials);
     }
     Appearance { colors, materials, occlusion }
 }
@@ -265,9 +260,16 @@ pub fn appearance(land: &Land, props: Option<&Props>) -> Appearance {
 /// The recipe's pigments, in order, painted over the ground's colours (see
 /// [`crate::recipe::Pigment`]): each sample's hue drawn towards the pigment's where its zone,
 /// site, material and patches agree.
-fn paint(land: &Land, field: &crate::ecology::Field, colors: &mut Grid<[f32; 3]>, materials: &Grid<[f32; 4]>) {
+fn paint(land: &Land, props: Option<&Props>, colors: &mut Grid<[f32; 3]>, materials: &Grid<[f32; 4]>) {
     let frame = land.ground.frame;
     let luma = |c: [f32; 3]| (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]).max(1e-5);
+    // The trees are gone through only for a pigment that asks after them.
+    let asks = |e: &Ecology| e.trees.is_some() || e.canopy.is_some();
+    let field = land.recipe.pigments.iter().any(|p| asks(&p.ecology)).then(|| Field::new(land, props));
+    // A row's samples where a pigment goes on, how much of it but for its patches, and where those are looked up.
+    let mut on_row: Vec<(usize, f32)> = Vec::with_capacity(frame.nx);
+    let (mut us, mut vs) = (Vec::with_capacity(frame.nx), Vec::with_capacity(frame.nx));
+    let mut patches = vec![0.0f32; frame.nx];
     for (index, pigment) in land.recipe.pigments.iter().enumerate() {
         let tone = hex_linear(&pigment.color).unwrap_or(MISSING);
         let zones: Vec<f32> = land
@@ -279,7 +281,11 @@ fn paint(land: &Land, field: &crate::ecology::Field, colors: &mut Grid<[f32; 3]>
             .collect();
         let noise = Fractal::fbm(derive(land.seed, salt(&format!("pigment {index} {}", pigment.name))) as u32, 4);
         let (sin, cos) = pigment.patches.as_ref().map_or(0.0, |p| p.angle.to_radians()).sin_cos();
+        let anywhere = pigment.ecology == Ecology::default();
         for j in 0..frame.nz {
+            on_row.clear();
+            us.clear();
+            vs.clear();
             for i in 0..frame.nx {
                 let k = colors.index(i, j);
                 let zone = zones[land.zones.data[k] as usize];
@@ -291,21 +297,34 @@ fn paint(land: &Land, field: &crate::ecology::Field, colors: &mut Grid<[f32; 3]>
                 if on <= 0.0 {
                     continue;
                 }
-                let suit = pigment.ecology.suit(&field.sample_site(land, i, j));
+                let suit = if anywhere {
+                    1.0
+                } else {
+                    pigment.ecology.suit(&unlit_site(land, field.as_ref().filter(|_| asks(&pigment.ecology)), i, j))
+                };
                 if suit <= 0.0 {
                     continue;
                 }
-                let patch = match &pigment.patches {
-                    Some(p) => {
-                        let [x, z] = frame.position(i, j);
-                        // Along the streaks' length the noise is stretched out.
-                        let (u, v) = (x * cos + z * sin, -x * sin + z * cos);
-                        let n = noise.sample(u / (p.scale * p.stretch), v / p.scale);
-                        smoothstep(p.cover[0], p.cover[1], n)
-                    }
-                    None => 1.0,
-                };
-                let t = pigment.amount * zone * on * suit * patch * land.ramp_weight(pigment.ramp, k);
+                on_row.push((k, pigment.amount * zone * on * suit));
+                if let Some(p) = &pigment.patches {
+                    let [x, z] = frame.position(i, j);
+                    // Along the streaks' length the noise is stretched out.
+                    let (u, v) = (x * cos + z * sin, -x * sin + z * cos);
+                    us.push(u / (p.scale * p.stretch));
+                    vs.push(v / p.scale);
+                }
+            }
+            // The noise of the whole row at once ([`Fractal::sample_many`]).
+            let patches = &mut patches[..on_row.len()];
+            match &pigment.patches {
+                Some(p) => {
+                    noise.sample_many(&mut us, &mut vs, patches);
+                    patches.iter_mut().for_each(|n| *n = smoothstep(p.cover[0], p.cover[1], *n));
+                }
+                None => patches.fill(1.0),
+            }
+            for (&(k, much), &patch) in on_row.iter().zip(&*patches) {
+                let t = much * patch * land.ramp_weight(pigment.ramp, k);
                 if t <= 0.0 {
                     continue;
                 }
@@ -318,32 +337,64 @@ fn paint(land: &Land, field: &crate::ecology::Field, colors: &mut Grid<[f32; 3]>
     }
 }
 
+/// What `land` offers at a sample of its own grid, for what is painted before a sun is known: open and flat to it
+/// (0.5), and with the trees of `field` where that is given.
+fn unlit_site(land: &Land, field: Option<&Field>, i: usize, j: usize) -> Site {
+    let [x, z] = land.ground.frame.position(i, j);
+    let k = land.moisture.index(i, j);
+    Site {
+        moisture: land.moisture.data[k],
+        slope: land.slope.data[k],
+        sun: 0.5,
+        shore: land.hydrology.shore.data[k],
+        trees: field.map_or(TREE_REACH, |f| f.trees(x, z)),
+        canopy: field.map_or(0.0, |f| f.canopy(x, z)),
+        height: land.ground.heights.data[k],
+        normal: UP,
+    }
+}
+
+/// The eight ways to a sample's neighbours, all round.
+const WAYS: [(i32, i32); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
+
 /// How far each sample stands above (positive: ridges, spurs, knolls) or below (gullies,
 /// hollows) the land around it, metres: its height less the mean of rings 2 m and 6 m out.
 pub fn convexity(land: &Land) -> Grid<f32> {
     let frame = land.ground.frame;
     let heights = &land.ground.heights;
-    let (nx, nz) = (frame.nx as i32, frame.nz as i32);
-    let mut out = Grid::new(frame.nx, frame.nz, 0.0f32);
-    let rings: Vec<(i32, f32)> =
-        [(2.0f32, 0.6f32), (6.0, 0.4)].iter().map(|&(d, w)| (((d / frame.cell).round() as i32).max(1), w)).collect();
-    for j in 0..nz {
-        for i in 0..nx {
-            let h = heights.get(i as usize, j as usize);
-            let mut sum = 0.0;
-            for &(r, weight) in &rings {
-                let mut mean = 0.0;
-                for (dx, dz) in [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)] {
-                    let a = (i + dx * r).clamp(0, nx - 1) as usize;
-                    let b = (j + dz * r).clamp(0, nz - 1) as usize;
-                    mean += heights.get(a, b);
-                }
-                sum += (h - mean / 8.0) * weight;
-            }
-            out.set(i as usize, j as usize, sum);
+    let (nx, nz) = (frame.nx, frame.nz);
+    let mut out = Grid::new(nx, nz, 0.0f32);
+    for (distance, weight) in [(2.0f32, 0.6f32), (6.0, 0.4)] {
+        let r = ((distance / frame.cell).round() as usize).max(1);
+        // Off the map, the nearest sample on it: every row with its ends drawn out by the ring's reach.
+        let wide = nx + 2 * r;
+        let mut rows = Vec::with_capacity(wide * nz);
+        for row in heights.data.chunks_exact(nx) {
+            rows.extend(std::iter::repeat_n(row[0], r));
+            rows.extend_from_slice(row);
+            rows.extend(std::iter::repeat_n(row[nx - 1], r));
+        }
+        for j in 0..nz {
+            let around = WAYS.map(|(dx, dz)| {
+                let there = (j as i32 + dz * r as i32).clamp(0, nz as i32 - 1) as usize * wide;
+                &rows[there + (r as i32 + dx * r as i32) as usize..][..nx]
+            });
+            ring(&mut out.data[j * nx..(j + 1) * nx], &heights.data[j * nx..(j + 1) * nx], around, weight);
         }
     }
     out
+}
+
+/// Add to each of `out` how far the ground `here` stands above the mean of the eight `around` it, times `weight`.
+#[inline(never)]
+fn ring(out: &mut [f32], here: &[f32], around: [&[f32]; 8], weight: f32) {
+    let n = out.len();
+    let here = &here[..n];
+    let [a, b, c, d, e, f, g, h] = around.map(|row| &row[..n]);
+    for i in 0..n {
+        let sum = 0.0 + a[i] + b[i] + c[i] + d[i] + e[i] + f[i] + g[i] + h[i];
+        out[i] += (here[i] - sum / 8.0) * weight;
+    }
 }
 
 /// How much of the sky each sample sees past the land around it: in eight directions, the
@@ -356,7 +407,6 @@ pub fn horizon_occlusion(land: &Land) -> Grid<f32> {
     let cell = frame.cell;
     let steps: Vec<i32> =
         [1.5f32, 3.0, 5.0, 8.0, 13.0, 20.0, 30.0].iter().map(|d| ((d / cell).round() as i32).max(1)).collect();
-    const DIRS: [(i32, i32); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
     let mut out = Grid::new(nx, nz, 1.0f32);
     // A row at a time, a direction at a time, a step at a time: the same samples, divisions and
     // maxima per sample in the same order as marching out from each sample in turn (a march stops
@@ -367,7 +417,7 @@ pub fn horizon_occlusion(land: &Land) -> Grid<f32> {
     for j in 0..nz {
         let here = &heights[j * nx..(j + 1) * nx];
         blocked.fill(0.0);
-        for (dx, dz) in DIRS {
+        for (dx, dz) in WAYS {
             let len = ((dx * dx + dz * dz) as f32).sqrt();
             best.fill(0.0);
             for &n in &steps {
@@ -387,7 +437,8 @@ pub fn horizon_occlusion(land: &Land) -> Grid<f32> {
                 let run = n as f32 * len * cell;
                 for ((best, &h), &t) in best[lo..hi].iter_mut().zip(&here[lo..hi]).zip(there) {
                     let rise = t - h;
-                    *best = best.max(rise / run);
+                    // Not `f32::max`: WebAssembly has no instruction for that one.
+                    *best = max(*best, rise / run);
                 }
             }
             // sin²θ from tanθ.
@@ -396,7 +447,7 @@ pub fn horizon_occlusion(land: &Land) -> Grid<f32> {
             }
         }
         for (o, &blocked) in out.data[j * nx..(j + 1) * nx].iter_mut().zip(&blocked) {
-            *o = 1.0 - blocked / DIRS.len() as f32;
+            *o = 1.0 - blocked / WAYS.len() as f32;
         }
     }
     out

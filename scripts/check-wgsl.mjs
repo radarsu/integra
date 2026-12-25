@@ -8,6 +8,7 @@
 //   node scripts/check-wgsl.mjs                 # every renderer module, both tiers, as assembled
 //   node scripts/check-wgsl.mjs a.wgsl dir/     # these files (every *.wgsl in a directory)
 //   node scripts/check-wgsl.mjs --self-test     # proves it catches the bug class (a fixture)
+//   scripts/soft.sh node scripts/check-wgsl.mjs --dawn DIR    # without a browser (below)
 //
 // With no paths it writes the renderer's modules exactly as `crates/render/src/tier.rs`
 // assembles them (`cargo run -p integra-render --example wgsl`) and checks those. Prints one
@@ -15,14 +16,18 @@
 // "warnings": [...]}; exits 1 when any shader has an error, 2 when it could not check at all.
 // Chromium: $CHROME, else Playwright's under ~/.cache/ms-playwright, else chromium or
 // google-chrome on the PATH. No npm dependencies: it speaks the DevTools protocol itself.
-// Where /dev/dxg exists (WSL, sharing the host's GPU) it launches nothing and exits 2, skipped.
+// Where /dev/dxg exists (WSL, sharing the host's GPU) it launches no browser and exits 2, skipped: there the
+// same compiler comes from Dawn's own binding for Node, the npm package `webgpu`, installed in a directory
+// that is no part of this repository (`npm i webgpu` there, then `--dawn` with it), on the CPU's rasteriser
+// (`scripts/soft.sh`, or it refuses).
 
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import http from 'node:http';
+import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const fixture = join(root, 'scripts', 'fixtures', 'nonuniform-fwidth.wgsl');
@@ -150,7 +155,8 @@ async function browser(chrome) {
     return { evaluate, close: () => (ws.close(), close()) };
 }
 
-async function check(files) {
+/** A browser's compiler: what it says of some code, and what it runs on. */
+async function inBrowser() {
     const chrome = findChrome();
     if (!chrome) fail('no Chromium: set CHROME, or install one (npx playwright install chromium)');
     const page = await browser(chrome);
@@ -162,16 +168,57 @@ async function check(files) {
             window.device = await adapter.requestDevice();
             return { vendor: adapter.info.vendor, architecture: adapter.info.architecture };
         })()`);
-        if (adapter.error) fail(adapter.error);
-        const errors = [];
-        const warnings = [];
-        for (const file of files) {
-            const code = readFileSync(file, 'utf8');
-            const messages = await page.evaluate(`(async () => {
+        if (adapter.error) throw new Error(adapter.error);
+        const compile = (code) =>
+            page.evaluate(`(async () => {
                 const module = device.createShaderModule({ code: ${JSON.stringify(code)} });
                 const info = await module.getCompilationInfo();
                 return info.messages.map((m) => ({ type: m.type, line: m.lineNum, column: m.linePos, message: m.message }));
             })()`);
+        return { adapter: `${adapter.vendor} ${adapter.architecture}`, compile, close: page.close };
+    } catch (e) {
+        page.close();
+        fail(e.message);
+    }
+}
+
+/** Dawn's binding for Node, installed in `dir`: the compiler of Chromium without a browser. */
+let dawn = null;
+async function inDawn(dir) {
+    if (!dawn) {
+        const found = createRequire(join(resolve(dir), 'x.js')).resolve('webgpu');
+        const { create, globals } = await import(pathToFileURL(found).href);
+        Object.assign(globalThis, globals);
+        const gpu = create([]);
+        const adapter = await gpu.requestAdapter();
+        if (!adapter) fail('no WebGPU adapter');
+        if (!/llvmpipe|swiftshader/i.test(`${adapter.info.description} ${adapter.info.device}`)) {
+            fail(`that is a GPU (${adapter.info.description}): run it under scripts/soft.sh`);
+        }
+        const device = await adapter.requestDevice();
+        // The binding lets go of what nothing holds, even in use.
+        dawn = { gpu, adapter, device, modules: [] };
+    }
+    const compile = async (code) => {
+        // An error no scope catches is printed ahead of the report; the messages say all of it.
+        dawn.device.pushErrorScope('validation');
+        const module = dawn.device.createShaderModule({ code });
+        await dawn.device.popErrorScope();
+        dawn.modules.push(module);
+        const { messages } = await module.getCompilationInfo();
+        return messages.map((m) => ({ type: m.type, line: m.lineNum, column: m.linePos, message: m.message }));
+    };
+    return { adapter: `Dawn, ${dawn.adapter.info.description}`, compile, close: () => {} };
+}
+
+async function check(files) {
+    const on = await (dawnIn ? inDawn(dawnIn) : inBrowser());
+    try {
+        const errors = [];
+        const warnings = [];
+        for (const file of files) {
+            const code = readFileSync(file, 'utf8');
+            const messages = await on.compile(code);
             const lines = code.split('\n');
             for (const m of messages) {
                 const entry = { file: basename(file), path: file, line: m.line, column: m.column, message: m.message, source: (lines[m.line - 1] ?? '').trim() };
@@ -181,19 +228,24 @@ async function check(files) {
                 else if (errors.length) (errors.at(-1).notes ??= []).push(`${m.line}:${m.column}: ${m.message}`);
             }
         }
-        return { ok: errors.length === 0, adapter: `${adapter.vendor} ${adapter.architecture}`, checked: files.length, errors, warnings };
+        return { ok: errors.length === 0, adapter: on.adapter, checked: files.length, errors, warnings };
     } finally {
-        page.close();
+        on.close();
     }
 }
 
 const args = process.argv.slice(2);
+const at = args.indexOf('--dawn');
+const [, dawnIn] = at < 0 ? [] : args.splice(at, 2);
+if (at >= 0 && !dawnIn) fail('--dawn takes the directory `webgpu` is installed in');
 if (args.includes('--help') || args.includes('-h')) {
-    console.log('usage: node scripts/check-wgsl.mjs [--self-test] [file.wgsl | dir]...');
+    console.log('usage: node scripts/check-wgsl.mjs [--self-test] [--dawn DIR] [file.wgsl | dir]...');
     process.exit(0);
 }
 // On WSL /dev/dxg shares the host's GPU, and a GPU hang there freezes the host: no browser here.
-if (existsSync('/dev/dxg')) fail('skipped: /dev/dxg exists (WSL shares the host GPU), so no Chromium is launched here; CI runs this check');
+if (!dawnIn && existsSync('/dev/dxg')) {
+    fail('skipped: /dev/dxg exists (WSL shares the host GPU), so no Chromium is launched here; --dawn DIR checks without one');
+}
 let report;
 if (args.includes('--self-test')) {
     // The fixture must fail, for the browser's reason; then the renderer's modules must pass.

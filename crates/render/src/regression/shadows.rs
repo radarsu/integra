@@ -98,6 +98,30 @@ fn kept_shadows_draw_what_drawing_everything_draws() {
     }
 }
 
+/// A lamp's kept tile is drawn again for what changes in the lamp's own light, not for what comes
+/// into or leaves another view: a camera turning past boxes that stand in the light draws it once.
+#[test]
+fn a_kept_tile_follows_what_its_own_view_sees() {
+    let settings = Settings { shadow_resolution: 64, image_samples: 1, hero_shadows: 1, shadow_cache: true, ..Settings::default() };
+    let Ok(mut renderer) = pollster::block_on(Renderer::headless(64, 64, settings)) else { return };
+    if renderer.tier() < Tier::High {
+        return;
+    }
+    let mut boxes = vec![Instance::new([0.0, -0.05, 0.0], [12.0, 0.05, 12.0], [0.5, 0.5, 0.45])];
+    boxes.extend((0..5).map(|i| Instance::new([i as f32 * 2.0 - 4.0, 0.5, -3.0], [0.4, 0.5, 0.3], [0.6; 3])));
+    let light = PointLight { position: [0.0, 3.0, -1.0], radius: 10.0, color: [1.0, 0.8, 0.5], intensity: 20.0 };
+    let lamps = [Lamp { shadow: true, ..Lamp::bare(light) }];
+    let drawn: Vec<bool> = (0..8)
+        .map(|k| {
+            let camera = Camera { target: [(k as f32 * 0.9).sin() * 3.0, 0.5, 0.0], eye: [0.0, 2.0, 6.0], fov_y: 0.6, near: 0.1, far: 60.0, up: Camera::UP };
+            let effects = Effects { lamps: &lamps, ..Effects::NONE };
+            renderer.draw(&Frame { camera, boxes: &boxes, lighting: Lighting::default(), effects, ..frame(&[]) }).expect("draws");
+            renderer.frame_stats().passes.iter().any(|p| p.pass == "hero shadows")
+        })
+        .collect();
+    assert_eq!(drawn, [true, false, false, false, false, false, false, false], "the frames that draw the lamp's tile");
+}
+
 /// A held cascade keeps its cached static layer while a nearer one is drawn into the cache anew:
 /// the camera turns a little and stands again (the near cascades follow and are cached again, the
 /// far ones hold), while a model walks between static casters a held cascade covers, so it
@@ -177,7 +201,7 @@ fn far_cascades_keep_what_sways_in_the_wind() {
         .collect();
     let indices: Vec<u32> = cube.indices.iter().map(|&i| i as u32).collect();
     let plant = renderer.upload_mesh(&vertices, &indices, Shading::Bark);
-    let far: Vec<MeshInstance> = (0..20).map(|i| placed((i % 5) as f32 * 3.0 - 6.0, 0.5, -70.0 - (i / 5) as f32 * 3.0)).collect();
+    let far: Vec<MeshInstance> = (0..20).map(|i| placed((i % 5) as f32 * 3.0 - 6.0, 0.5, -80.0 - (i / 5) as f32 * 3.0)).collect();
     let near: Vec<MeshInstance> = (0..20).map(|i| placed((i % 5) as f32 * 0.8 - 1.6, 0.5, -3.0 - (i / 5) as f32 * 0.8)).collect();
     let far = renderer.upload_mesh_instances(plant, &far);
     let near = renderer.upload_mesh_instances(plant, &near);
@@ -208,13 +232,15 @@ fn far_cascades_keep_what_sways_in_the_wind() {
 
 /// A cascade drawn for one frame is cut down to what that frame looks up of it
 /// (`shadow::Receivers`): the picture is what drawing the whole of every cascade gives, byte for
-/// byte, with a camera that turns and walks, casters beside, before and behind the picture, and
+/// byte, with a camera that turns and walks, casters beside, before and behind the picture, a mist
+/// whose shafts are looked up as far as the shadows reach (each cascade in its own tile alone), and
 /// what is lit at a point off the picture along its edges (puffs of either kind, an impostor).
 #[test]
 fn cascades_cut_down_to_what_is_looked_up_draw_the_same_picture() {
     let settings = Settings { shadow_resolution: 256, image_samples: 1, shadow_stagger: true, ..Settings::default() };
     let ground = [Instance::new([0.0, -0.05, 0.0], [60.0, 0.05, 60.0], [0.5, 0.5, 0.45])];
-    let mut lighting = Lighting { shadow_distance: 60.0, ..Lighting::default() };
+    let fog = Fog { sun_glow: 1.0, ..Fog::uniform(0.03) };
+    let mut lighting = Lighting { shadow_distance: 60.0, fog, ..Lighting::default() };
     lighting.sun.direction = [0.5, 0.35, 0.3];
     let mut runs: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut triangles = [0u64; 2];
@@ -296,6 +322,99 @@ fn cascades_cut_down_to_what_is_looked_up_draw_the_same_picture() {
     }
     // (The far cascades are held, and drawn whole.)
     assert!(triangles[0] * 20 < triangles[1] * 19, "casters are left out: {triangles:?}");
+}
+
+/// The edge of a shadow lying aslant over the map's texels fades alike all along it, and evenly across:
+/// the ground under a straight edge, seen from right above, so that a column of the picture is a
+/// line as far from the edge, and what light it lets by is that of the same picture without it. (Three by
+/// three comparisons weighed without regard to where between texels the point lies made it a row of steps:
+/// 0.19 of the shadow's depth from one to the next.)
+#[test]
+fn a_straight_edge_casts_a_smooth_shadow() {
+    const SIDE: usize = 192;
+    let settings =
+        Settings { shadows: true, cascades: 1, shadow_resolution: 256, image_samples: 1, ..all_off(Settings::default()) };
+    let Ok(mut renderer) = pollster::block_on(Renderer::headless(SIDE as u32, SIDE as u32, settings)) else {
+        return eprintln!("skipped: no adapter");
+    };
+    let mut lighting = Lighting { shadow_distance: 40.0, ..Lighting::default() };
+    lighting.sun.direction = [0.55, 0.75, 0.3];
+    let grey = [0.5; 3];
+    let boxes = [
+        Instance::new([0.0, -0.05, 0.0], [60.0, 0.05, 60.0], grey),
+        Instance::new([11.5, 5.5, 0.0], [10.0, 0.1, 40.0], grey),
+    ];
+    // (Its lower edge towards the sun's side is what the ground sees end: at x = 1.5 less the way the light
+    // goes across in 5.4 m of height.)
+    let edge = 1.5 - 5.4 * 0.55 / 0.75;
+    let camera = Camera { eye: [edge, 4.0, 0.0], target: [edge, 0.0, 0.0], fov_y: 1.0, near: 0.1, far: 60.0, up: [0.0, 0.0, -1.0] };
+    let drawn = |boxes: &[Instance]| {
+        renderer.draw(&Frame { camera, boxes, lighting, ..frame(&[]) }).expect("draws");
+        renderer.read_image().expect("reads back")
+    };
+    let [bare, picture] = [&boxes[..1], &boxes].map(drawn);
+    let light = |picture: &[u8], i: usize| integra_math::color::srgb_to_linear(f32::from(picture[i * 4 + 1]) / 255.0);
+    let at = |x: usize, y: usize| light(&picture, y * SIDE + x) / light(&bare, y * SIDE + x);
+    let column = |x: usize| (0..SIDE).map(|y| at(x, y)).collect::<Vec<_>>();
+    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+    let across: Vec<f32> = (0..SIDE).map(|x| mean(&column(x))).collect();
+    let (dark, lit) = across.iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v)));
+    assert!(lit > 1.5 * dark, "an edge of a shadow in view: {dark} to {lit}");
+    let uneven = (0..SIDE)
+        .map(|x| column(x).iter().fold((f32::MAX, 0.0f32), |(a, b), &v| (a.min(v), b.max(v))))
+        .fold(0.0f32, |most, (a, b)| most.max((b - a) / (lit - dark)));
+    eprintln!("along the edge: {uneven:.3} of the shadow's depth");
+    write_images("INTEGRA_SHADOW_IMAGES", &[("edge", &picture)], SIDE as u32, SIDE as u32);
+    assert!(uneven < 0.14, "along the edge the shadow varies by {uneven} of its depth");
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// The mist's shafts look a cascade up to its very edge and never past it: the tile beside it in the map is
+/// another cascade's.
+#[test]
+fn shafts_look_up_their_own_cascade_alone() {
+    let Some(gpu) = ask::computer() else { return };
+    // Four tiles of 4 texels, by turns all lit and all dark.
+    let size = wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 };
+    let map = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow map"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth16Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let texels: Vec<u16> = (0..64).map(|i| if (i % 8 / 4 + i / 32) % 2 == 0 { u16::MAX } else { 0 }).collect();
+    let rows = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: None };
+    gpu.queue.write_texture(map.as_image_copy(), bytemuck::cast_slice(&texels), rows, size);
+    let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        compare: Some(wgpu::CompareFunction::LessEqual),
+        ..Default::default()
+    });
+    let library = format!(
+        "struct Scene {{ sun_dir: vec4<f32>, shadow: vec4<f32>, splits: vec4<f32>, cascades: array<mat4x4<f32>, 4> }}
+         var<private> scene: Scene;
+         @group(0) @binding(1) var shadow_map: texture_depth_2d;
+         @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+         {}",
+        ask::function(include_str!("../shaders/air_luts.wgsl"), "volume_shadow"),
+    );
+    // Every cascade the same square of the world, each looked up from edge to edge.
+    let statements = "
+        let same = mat4x4<f32>(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+        scene = Scene(vec4<f32>(1.0), vec4<f32>(0.125, 4.0, 90.0, 99.0), vec4<f32>(1.0, 2.0, 3.0, 4.0),
+            array<mat4x4<f32>, 4>(same, same, same, same));
+        let world = vec3<f32>(vec2<f32>(id.xy) / 16.0 * 2.0 - 1.0, 0.5);
+        for (var c = 0; c < 4; c++) { out[c] = volume_shadow(world, f32(c) + 0.5); }";
+    let view = map.create_view(&Default::default());
+    let bound = [wgpu::BindingResource::TextureView(&view), wgpu::BindingResource::Sampler(&sampler)];
+    for (i, lit) in ask::answers(&gpu, &library, statements, 17, &bound).iter().enumerate() {
+        assert_eq!(lit, &[1.0, 0.0, 0.0, 1.0], "at {}, {} sixteenths of a tile", i % 17, i / 17);
+    }
 }
 
 /// An LOD set that casts nothing (`Lods::casts`) is drawn in the camera's view and in no shadow

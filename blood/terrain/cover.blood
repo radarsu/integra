@@ -32,15 +32,33 @@ pub struct Blade {
 /// Side of the cells each with its own random stream, metres. Squares asked for are made of them.
 pub const COVER_CELL: f32 = 1.0
 
-/// What a layer (of cover or of details) grows by zone: `density` a zone, per m², and the most any zone has.
-priv struct Sown { density: Vec<f32>, most: f32 }
+/// What a layer (of cover or of details) grows by zone: `density` a zone, per m², the most any zone has, and the zones
+/// that have any (as [[Over]] names them).
+priv struct Sown { density: Vec<f32>, most: f32, zones: u64 }
 
-/// The most of a list, 0 if none is more.
-@inline
-priv fn most_of(density: [f32]) -> f32 {
+priv fn sown(move density: Vec<f32>) -> Sown {
     let most: f32 = 0.0
-    for d in density { most = most.max(d) }
-    most
+    let zones: u64 = 0
+    for z in 0..density.len() {
+        most = most.max(density[z])
+        if density[z] > 0.0 { zones |= 1u64 << std.num.min(z, REST.to_u64()) }
+    }
+    Sown { density, most, zones }
+}
+
+/// A cell that the drawing-only layers scatter by, and the zones there may be in it ([[Over]]).
+@derive(Copy)
+priv struct SownCell { x: i32, z: i32, zones: u64 }
+
+/// The cells of side `cell` metres, `n` on a side from cell `(first_x, first_z)`, that overlap the map ([[Frame.each_cell]]).
+priv fn sown_cells(land: Land, first_x: i32, first_z: i32, n: i32, cell: f32) -> Vec<SownCell> {
+    let cells: Vec<SownCell> = []
+    land.ground.frame.each_cell(first_x, first_z, n, cell, { x, z =>
+        let low = ig.math.vec2(x.to_f32() * cell, z.to_f32() * cell)
+        let high = ig.math.vec2((x + 1).to_f32() * cell, (z + 1).to_f32() * cell)
+        cells.push(SownCell { x, z, zones: land.over(low, high).zones })
+    })
+    cells
 }
 
 /// A layer ready to generate from: `layer` of the recipe's, and what it is sown by.
@@ -58,10 +76,10 @@ pub struct Cover { layers: Vec<CoverSown> }
 /// The cover of `land`: what of it is worked out once.
 pub fn Cover.of(land: Land) -> Cover {
     let layers = land.recipe.cover.map({ spec =>
-        let density = land.recipe.zones.rules.map({ z => spec.density.lookup(z.name) ?? 0.0 })
         let seed = derive(land.seed, salt("cover ${spec.name}"))
         CoverSown {
-            sown: Sown { most: most_of(density), density }, seed, patches: Fractal.fbm(derive(seed, 1).to_u32(), 3),
+            sown: sown(land.recipe.zones.rules.map({ z => spec.density.lookup(z.name) ?? 0.0 })), seed,
+            patches: Fractal.fbm(derive(seed, 1).to_u32(), 3),
             tint: if spec.tint is .Some(t) { color_or_missing(t.color) } else { ig.math.MISSING },
         }
     })
@@ -82,99 +100,327 @@ pub fn Land.grows_cover(land: Land) -> bool { land.recipe.cover.any({ l => grown
 pub fn Cover.blades(cover: Cover, land: Land, look: Appearance, x: i32, z: i32, size: u32, density: f32) -> Vec<Blade> {
     let blades: Vec<Blade> = []
     let share = clamp01(density)
-    if share <= 0.0 { return blades }
+    if share <= 0.0 || !cover.layers.any({ l => l.sown.most > 0.0 }) { return blades }
+    let cells = sown_cells(land, x, z, size.to_i32(), COVER_CELL)
+    let strewn = Strewn {}
+    let sheaf = Sheaf {}
+    let roots: Vec<Root> = Vec.with_capacity(BATCH + SHEAF)
     for l in 0..cover.layers.len() {
-        if cover.layers[l].sown.most <= 0.0 { continue }
-        land.ground.frame.each_cell(x, z, size.to_i32(), COVER_CELL, { cx, cz =>
-            cover.layers[l].grow_cell(land.recipe.cover[l], land, look, cx, cz, share, mut blades)
-        })
+        let layer = cover.layers[l]
+        let spec = land.recipe.cover[l]
+        let tuft = spec.tufts ?? Tufts { blades: Count { least: 1, most: 1 }, radius: 0.0 }
+        strewn.least = tuft.blades.least.to_f32()
+        strewn.most = tuft.blades.most.to_f32()
+        // Candidate roots at the densest the layer gets, each kept by how dense it is here.
+        let expected = layer.sown.most * COVER_CELL * COVER_CELL / ((strewn.least + strewn.most) * 0.5)
+        for cell in cells {
+            // A cell where the layer cannot grow is not looked at: each draws numbers of its own.
+            if cell.zones & layer.sown.zones == 0 { continue }
+            let (rng, count) = cell_stream(layer.seed, cell.x, cell.z, expected)
+            for _ in 0..count {
+                if strewn.count == SHEAF { layer.keep(spec, land, look, share, mut strewn, mut roots) }
+                strewn.draw(mut rng, cell.x, cell.z)
+            }
+            if roots.len() >= BATCH { layer.grow(spec, land, look, share, mut roots, mut sheaf, mut blades) }
+        }
+        layer.keep(spec, land, look, share, mut strewn, mut roots)
+        layer.grow(spec, land, look, share, mut roots, mut sheaf, mut blades)
     }
     blades
 }
 
-/// One cell of one layer.
-priv fn CoverSown.grow_cell(
-    layer: CoverSown, spec: CoverLayer, land: Land, look: Appearance, cx: i32, cz: i32, density: f32, mut blades: Vec<Blade>,
+/// Where a tuft may root (or one blade, without tufts).
+@derive(Copy)
+priv struct Root {
+    x: f32
+    z: f32
+    blades: u32
+    seed: u64
+    /// It is kept where the cover is denser than this, 0..1.
+    keep: f32
+    /// The share of its layer's densest that grows here (before it is cut to 0..1).
+    here: f32
+}
+
+/// Roots are gone through about this many at a time.
+priv const BATCH: u64 = 512
+/// Candidate roots, and blades, worked on at once.
+priv const SHEAF: u64 = 64
+/// The most a [[Fractal.fbm]] comes to either way: a sum of noise is their mean, and one noise at most the corners'
+/// distances from the point by their weights, most in the middle of a cell, where it is 1; and a little for rounding.
+priv const MOST_NOISE: f32 = 1.01
+
+/// Those of `strewn` that are kept unless the layer's patches thin it there, into `roots`; `strewn` is left empty.
+priv fn CoverSown.keep(
+    layer: CoverSown, spec: CoverLayer, land: Land, look: Appearance, density: f32, mut strewn: Strewn, mut roots: Vec<Root>,
 ) {
-    let tuft = spec.tufts ?? Tufts { blades: Count { least: 1, most: 1 }, radius: 0.0 }
-    let least = tuft.blades.least.to_f32()
-    let most = tuft.blades.most.to_f32()
-    let radius = tuft.radius.max(0.0)
-    // Candidate roots at the densest the layer gets, each kept by how dense it is here.
-    let expected = layer.sown.most * COVER_CELL * COVER_CELL / ((least + most) * 0.5)
-    let (rng, count) = cell_stream(layer.seed, cx, cz, expected)
-    let frame = land.ground.frame
-    for _ in 0..count {
-        let x = (cx.to_f32() + rng.unit()) * COVER_CELL
-        let z = (cz.to_f32() + rng.unit()) * COVER_CELL
-        let keep = rng.unit()
-        let of_tuft = rng.range(least, most + 0.999).floor().to_u32()
-        // Every root draws the same numbers whether kept or not, so neighbours stay put.
-        let t = ig.math.Rng { state: rng.next_u64() }
-        if !frame.contains(x, z) { continue }
-        let here = layer.share_at(spec, land, look, x, z)
-        if keep >= here * density { continue }
-        let lush = here.sqrt()
-        let taller: f32 = 0.0
-        if spec.patches is .Some(p) { taller = layer.patches.sample(x / p.scale + 31.7, z / p.scale - 12.9) * p.height }
-        for k in 0..of_tuft {
-            // Around the tuft's root, leaning outwards.
-            let around = t.unit() * TAU
-            let out = t.unit().sqrt()
-            let bx = x
-            let bz = z
-            let facing: f32 = 0.0
-            if radius > 0.0 && k > 0 {
-                let (sin, cos) = ig.math.sin_cos(around)
-                bx = x + cos * (radius * out)
-                bz = z + sin * (radius * out)
-                out = radius * out / radius
-                facing = around + (t.unit() - 0.5) * 1.2
-            } else {
-                out = 0.0
-                facing = t.unit() * TAU
-            }
-            let height = t.range(spec.height.low, spec.height.high) * (1.0 + taller) * (0.75 + 0.25 * lush)
-            let width = t.range(spec.width.low, spec.width.high)
-            let bend = clamp01(t.range(spec.bend.low, spec.bend.high) + 0.25 * out)
-            let vary = (t.unit() - 0.5) * 2.0 * spec.variation
-            let hue = (t.unit() - 0.5) * 2.0 * spec.variation
-            let tinted: f32 = 0.0
-            if spec.tint is .Some(tint) { tinted = clamp01(t.range(tint.amount.low, tint.amount.high)) }
-            if !frame.contains(bx, bz) { continue }
-            // Never under water.
-            let at = frame.cell_at(bx, bz)
-            let ground = land.ground.height_in(at)
-            if land.water_in(at) is .Some(level) && level > ground - 0.05 { continue }
-            let color = blended_at(look.colors, at)
-            let shift = ig.math.vec3(1.0 + 0.6 * hue, 1.0 + 0.25 * hue, 1.0 - 0.5 * hue)
-            let tip = color.mul(spec.tip).scale(1.0 + vary).mul(shift)
-            if spec.tint is .Some(_) { tip = tip.lerp(layer.tint.scale(1.0 + 0.5 * vary), tinted) }
-            blades.push(Blade {
-                position: ig.math.vec3(bx, ground - 0.03, bz), facing, height: height.max(0.02), width, bend,
-                base: color.mul(spec.base).scale(1.0 + vary).mul(shift), tip, occlusion: look.occlusion.between(at),
-            })
-        }
+    let candidates = strewn.place(land.ground.frame)
+    // The most the patches make of a place.
+    let patch: f32 = 1.0
+    if spec.patches is .Some(p) { patch = 1.0 + MOST_NOISE * 2.0 * p.density.abs() }
+    while candidates != 0 {
+        let r = candidates.trailing_zeros()
+        candidates &= candidates - 1
+        let keep = strewn.keep[r]
+        // The share of the layer's densest that grows here is a product of shares: a root is out as soon as those found so
+        // far leave too little.
+        let at = strewn.at.spot(r)
+        let here = land.density_at(layer.sown.density, spec.ramp, at) / layer.sown.most
+        if here <= 0.0 || keep >= clamp01(here * patch) * density { continue }
+        let grass = at.blend({ i, j => look.materials.get(i, j).z })
+        here *= ig.math.smoothstep(spec.grass.low, spec.grass.high, grass)
+        if here <= 0.0 || keep >= clamp01(here * patch) * density { continue }
+        here *= 1.0 - ig.math.smoothstep(spec.max_slope * 0.7, spec.max_slope, land.slope.between(at))
+        if here <= 0.0 || keep >= clamp01(here * patch) * density { continue }
+        if spec.shore is .Some(range) && !range.holds(land.hydrology.shore.between(at)) { continue }
+        roots.push(Root { x: strewn.x[r], z: strewn.z[r], blades: strewn.blades[r], seed: strewn.seed[r], keep, here })
     }
 }
 
+/// The tufts of `roots` that are kept, grown into `blades`; `roots` is left empty.
+priv fn CoverSown.grow(
+    layer: CoverSown, spec: CoverLayer, land: Land, look: Appearance, density: f32, mut roots: Vec<Root>, mut sheaf: Sheaf,
+    mut blades: Vec<Blade>,
+) {
+    let taller: Vec<f32> = []
+    if spec.patches is .Some(p) {
+        let thinned = layer.patches.over(roots, p.scale, 0.0, 0.0)
+        let kept: u64 = 0
+        for r in 0..roots.len() {
+            let root = roots[r]
+            root.here *= 1.0 + thinned[r] * 2.0 * p.density
+            if root.keep >= clamp01(root.here) * density { continue }
+            roots[kept] = root
+            kept += 1
+        }
+        roots.truncate(kept)
+        taller = layer.patches.over(roots, p.scale, 31.7, -12.9)
+        for t in mut taller { t *= p.height }
+    }
+    let radius: f32 = 0.0
+    if spec.tufts is .Some(t) { radius = t.radius.max(0.0) }
+    for r in 0..roots.len() {
+        let root = roots[r]
+        let patch = 1.0 + (if r < taller.len() { taller[r] } else { 0.0 })
+        let lush = 0.75 + 0.25 * clamp01(root.here).sqrt()
+        let t = ig.math.Rng { state: root.seed }
+        for k in 0..root.blades {
+            if sheaf.count == SHEAF { layer.lay(spec, land, look, radius, mut sheaf, mut blades) }
+            sheaf.draw(mut t, root, patch, lush, radius > 0.0 && k > 0, spec.tint.is_some())
+        }
+    }
+    layer.lay(spec, land, look, radius, mut sheaf, mut blades)
+    roots.clear()
+}
+
+/// The noise at each of `roots`, `scale` metres to a feature, `(x, z)` features off.
+priv fn Fractal.over(noise: Fractal, roots: [Root], scale: f32, x: f32, z: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(roots.len(), 0.0)
+    let xs = Vec.from_fn(roots.len(), { r => roots[r].x / scale + x })
+    let zs = Vec.from_fn(roots.len(), { r => roots[r].z / scale + z })
+    noise.sample_many(xs, zs, mut out)
+    out
+}
+
+/// The blades of `sheaf`, those on dry ground of the map, into `blades`; the sheaf is left empty.
+priv fn CoverSown.lay(
+    layer: CoverSown, spec: CoverLayer, land: Land, look: Appearance, radius: f32, mut sheaf: Sheaf, mut blades: Vec<Blade>,
+) {
+    let on_map = sheaf.pose(spec, land.ground.frame, radius)
+    while on_map != 0 {
+        let b = on_map.trailing_zeros()
+        on_map &= on_map - 1
+        // Never under water.
+        let at = sheaf.at.spot(b)
+        let ground = land.ground.height_in(at)
+        if land.water_in(at) is .Some(level) && level > ground - 0.05 { continue }
+        let (vary, hue) = (sheaf.vary[b], sheaf.hue[b])
+        let color = blended_at(look.colors, at)
+        let shift = ig.math.vec3(1.0 + 0.6 * hue, 1.0 + 0.25 * hue, 1.0 - 0.5 * hue)
+        let tip = color.mul(spec.tip).scale(1.0 + vary).mul(shift)
+        if spec.tint is .Some(tint) {
+            tip = tip.lerp(layer.tint.scale(1.0 + 0.5 * vary), clamp01(tint.amount.at(sheaf.tint[b])))
+        }
+        blades.push(Blade {
+            position: ig.math.vec3(sheaf.x[b], ground - 0.03, sheaf.z[b]), facing: sheaf.facing[b], height: sheaf.height[b],
+            width: sheaf.width[b], bend: sheaf.bend[b], base: color.mul(spec.base).scale(1.0 + vary).mul(shift), tip,
+            occlusion: look.occlusion.between(at),
+        })
+    }
+}
+
+/// The cells of a frame a sheaf's points are in, and how far into them.
+priv struct Spots {
+    i: [i32; 64] = [0; 64]
+    j: [i32; 64] = [0; 64]
+    fx: [f32; 64] = [0.0; 64]
+    fz: [f32; 64] = [0.0; 64]
+}
+
+@inline(always)
+priv fn Spots.spot(s: Spots, k: u64) -> Spot { Spot { i: s.i[k].to_u64(), j: s.j[k].to_u64(), fx: s.fx[k], fz: s.fz[k] } }
+
+/// Find the cells of the points `(x, z)`, as [[Frame.cell_at]]: a bit for each that is on the map ([[Frame.contains]]).
+priv fn Spots.find(mut s: Spots, frame: Frame, xs: [f32; 64], zs: [f32; 64]) -> u64 {
+    let far = frame.far()
+    let on_map: u64 = 0
+    for run in 0..SHEAF / LANES {
+        let k = run * LANES
+        let (x, z) = (load8(xs, k), load8(zs, k))
+        let within = (x >= all(frame.origin.x)) & (x <= all(far.x)) & (z >= all(frame.origin.y)) & (z <= all(far.y))
+        on_map |= within.bitmask().to_u64() << k
+        let (i, fx) = cells_along(x, frame.origin.x, frame.cell, frame.nx)
+        let (j, fz) = cells_along(z, frame.origin.y, frame.cell, frame.nz)
+        std.simd.i32x8.store_slice(i, mut s.i, k)
+        std.simd.i32x8.store_slice(j, mut s.j, k)
+        store8(fx, mut s.fx, k)
+        store8(fz, mut s.fz, k)
+    }
+    on_map
+}
+
+/// Along an axis of `n` samples `cell` apart from `origin`: the cells `at` are in, and how far into them.
+@inline(always)
+priv fn cells_along(at: simd<f32, 8>, origin: f32, cell: f32, n: u64) -> (simd<i32, 8>, simd<f32, 8>) {
+    let g = min8(max8((at - all(origin)) / all(cell), all(0.0)), all((n - 1).to_f32()))
+    let i = std.simd.i32x8.min(std.simd.f32x8.to_i32(g), std.simd.i32x8.splat((n - 2).to_i32()))
+    (i, g - std.simd.i32x8.to_f32(i))
+}
+
+/// The first `n` bits.
+@inline priv fn first_bits(n: u64) -> u64 { if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 } }
+
+/// Candidate roots of a layer, strewn at the densest it gets, before anything is asked of the ground under them.
+priv struct Strewn {
+    /// The least and the most blades of a tuft.
+    least: f32 = 1.0
+    most: f32 = 1.0
+    count: u64 = 0
+    x: [f32; 64] = [0.0; 64]
+    z: [f32; 64] = [0.0; 64]
+    keep: [f32; 64] = [0.0; 64]
+    blades: [u32; 64] = [0; 64]
+    seed: [u64; 64] = [0; 64]
+    at: Spots = Spots {}
+}
+
+/// One more root in cell `(cx, cz)`. Every root draws the same numbers whether kept or not, so neighbours stay put.
+@inline(always)
+priv fn Strewn.draw(mut s: Strewn, mut rng: ig.math.Rng, cx: i32, cz: i32) {
+    let r = s.count
+    s.count += 1
+    s.x[r] = (cx.to_f32() + rng.unit()) * COVER_CELL
+    s.z[r] = (cz.to_f32() + rng.unit()) * COVER_CELL
+    s.keep[r] = rng.unit()
+    s.blades[r] = rng.range(s.least, s.most + 0.999).floor().to_u32()
+    s.seed[r] = rng.next_u64()
+}
+
+/// Find in which cell of `frame` each is: a bit for each that is on the map. None is left to be added to.
+priv fn Strewn.place(mut s: Strewn, frame: Frame) -> u64 {
+    let strewn = first_bits(s.count)
+    s.count = 0
+    s.at.find(frame, s.x, s.z) & strewn
+}
+
+/// Blades on their way from the numbers drawn for them (0..1) to how each stands, a step at a time for all of them.
+priv struct Sheaf {
+    count: u64 = 0
+    /// Roots of their tufts at first, then their own.
+    x: [f32; 64] = [0.0; 64]
+    z: [f32; 64] = [0.0; 64]
+    /// What their tuft's patch and its lushness make of their height.
+    patch: [f32; 64] = [0.0; 64]
+    lush: [f32; 64] = [0.0; 64]
+    /// 1 for a blade beside its tuft's root, leaning outwards; 0 for one at it.
+    leans: [f32; 64] = [0.0; 64]
+    /// At what angle it stands from the root, and how far.
+    angle: [f32; 64] = [0.0; 64]
+    away: [f32; 64] = [0.0; 64]
+    facing: [f32; 64] = [0.0; 64]
+    height: [f32; 64] = [0.0; 64]
+    width: [f32; 64] = [0.0; 64]
+    bend: [f32; 64] = [0.0; 64]
+    vary: [f32; 64] = [0.0; 64]
+    hue: [f32; 64] = [0.0; 64]
+    tint: [f32; 64] = [0.0; 64]
+    at: Spots = Spots {}
+}
+
+/// One more blade of the tuft at `root`, its numbers drawn from `t`.
+@inline(always)
+priv fn Sheaf.draw(mut s: Sheaf, mut t: ig.math.Rng, root: Root, patch: f32, lush: f32, leans: bool, tinted: bool) {
+    let b = s.count
+    s.count += 1
+    s.x[b] = root.x
+    s.z[b] = root.z
+    s.patch[b] = patch
+    s.lush[b] = lush
+    s.leans[b] = if leans { 1.0 } else { 0.0 }
+    s.angle[b] = t.unit()
+    s.away[b] = t.unit()
+    s.facing[b] = t.unit()
+    s.height[b] = t.unit()
+    s.width[b] = t.unit()
+    s.bend[b] = t.unit()
+    s.vary[b] = t.unit()
+    s.hue[b] = t.unit()
+    if tinted { s.tint[b] = t.unit() }
+}
+
+/// How each stands, up to `radius` round the root of its tuft, and in which cell of `frame`: a bit for each that is on the
+/// map. None is left to be added to.
+priv fn Sheaf.pose(mut s: Sheaf, spec: CoverLayer, frame: Frame, radius: f32) -> u64 {
+    let drawn = first_bits(s.count)
+    let runs = whole_lanes(s.count) / LANES
+    s.count = 0
+    for run in 0..runs {
+        let b = run * LANES
+        let leans = load8(s.leans, b) > all(0.0)
+        let angle = load8(s.angle, b) * all(TAU)
+        let away = std.simd.f32x8.select(leans, all(radius) * std.simd.f32x8.sqrt(load8(s.away, b)), all(0.0))
+        if leans.any() {
+            // Around the tuft's root, leaning outwards.
+            let (sin, cos) = sin_cos8(angle)
+            store8(std.simd.f32x8.select(leans, load8(s.x, b) + cos * away, load8(s.x, b)), mut s.x, b)
+            store8(std.simd.f32x8.select(leans, load8(s.z, b) + sin * away, load8(s.z, b)), mut s.z, b)
+        }
+        let facing = load8(s.facing, b)
+        let outward = angle + (facing - all(0.5)) * all(1.2)
+        store8(std.simd.f32x8.select(leans, outward, facing * all(TAU)), mut s.facing, b)
+        let height = spec.height.at8(load8(s.height, b)) * load8(s.patch, b) * load8(s.lush, b)
+        store8(max8(height, all(0.02)), mut s.height, b)
+        store8(spec.width.at8(load8(s.width, b)), mut s.width, b)
+        let bends = std.simd.f32x8.select(leans, away / all(radius), all(0.0))
+        let bend = spec.bend.at8(load8(s.bend, b)) + all(0.25) * bends
+        store8(min8(max8(bend, all(0.0)), all(1.0)), mut s.bend, b)
+        store8((load8(s.vary, b) - all(0.5)) * all(2.0) * all(spec.variation), mut s.vary, b)
+        store8((load8(s.hue, b) - all(0.5)) * all(2.0) * all(spec.variation), mut s.hue, b)
+    }
+    s.at.find(frame, s.x, s.z) & drawn
+}
+
+/// [[Range.at]].
+@inline(always)
+priv fn Range.at8(r: Range, t: simd<f32, 8>) -> simd<f32, 8> { all(r.low) + all(r.high - r.low) * t }
+
+/// `ig.math.sin_cos` of angles within a few turns.
+@inline(always)
+priv fn sin_cos8(angle: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    let a = std.simd.f32x8.to_array(angle)
+    let (low, high) = ([a[0], a[1], a[2], a[3]], [a[4], a[5], a[6], a[7]])
+    let sin = joined(ig.math.sines(low, [0; 4]), ig.math.sines(high, [0; 4]))
+    (sin, joined(ig.math.sines(low, [1; 4]), ig.math.sines(high, [1; 4])))
+}
+
+@inline(always)
+priv fn joined(a: [f32; 4], b: [f32; 4]) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
 /// A colour between its cell's samples.
-@inline
+@inline(always)
 priv fn blended_at(g: Grid<ig.math.Vec3>, at: Spot) -> ig.math.Vec3 {
     let k = g.index(at.i, at.j)
     g.data[k].lerp(g.data[k + 1], at.fx).lerp(g.data[k + g.nx].lerp(g.data[k + g.nx + 1], at.fx), at.fz)
-}
-
-/// The share of a layer's densest that grows at a point, 0..1.
-priv fn CoverSown.share_at(layer: CoverSown, spec: CoverLayer, land: Land, look: Appearance, x: f32, z: f32) -> f32 {
-    let at = land.ground.frame.cell_at(x, z)
-    let by_zone = land.density_at(layer.sown.density, spec.ramp, at)
-    if by_zone <= 0.0 { return 0.0 }
-    let grass = at.blend({ i, j => look.materials.get(i, j).z })
-    let turf = ig.math.smoothstep(spec.grass.low, spec.grass.high, grass)
-    let flat = 1.0 - ig.math.smoothstep(spec.max_slope * 0.7, spec.max_slope, land.slope.between(at))
-    if spec.shore is .Some(r) && !r.holds(land.hydrology.shore.between(at)) { return 0.0 }
-    let patch: f32 = 1.0
-    if spec.patches is .Some(p) { patch = 1.0 + layer.patches.sample(x / p.scale, z / p.scale) * 2.0 * p.density }
-    clamp01(by_zone / layer.sown.most * turf * flat * patch)
 }

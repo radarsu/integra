@@ -2,30 +2,40 @@
 
 @group(0) @binding(2) var shadow_map: texture_depth_2d;
 
+// How lit `world` (normal `n`) is in cascade `c`: the depths compared over five texels each way,
+// weighed by a tent centred on the point itself, in nine of the hardware's bilinear comparisons
+// (Castaño, "Shadow Mapping Summary", 2013). The tent rises to its middle and falls from it at every
+// place between texels, so an edge fades evenly, and it is wider than the sun's own half degree
+// blurs an edge for any caster nearer than some 15 m in the finest cascade.
 fn cascade_lookup(c: i32, world: vec3<f32>, n: vec3<f32>) -> f32 {
     let offset = world + n * scene.texel[c] * 1.8 + scene.sun_dir.xyz * scene.texel[c] * 0.6;
     let p = scene.cascades[c] * vec4<f32>(offset, 1.0);
-    var uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
-    let texel = scene.shadow.x;
-    uv = clamp(uv, vec2<f32>(texel * 5.0), vec2<f32>(1.0 - texel * 5.0));
-    let tile = vec2<f32>(f32(c % 2), f32(c / 2)) * 0.5;
-    let base = tile + uv * 0.5;
-    let depth = p.z;
-    if (depth >= 1.0) {
+    if (p.z >= 1.0) {
         return 1.0;
     }
-    // 3×3 taps of the hardware's bilinear comparison, tent-weighted: a soft 4×4-texel footprint.
+    var uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    // (Of the atlas: half a tile's.)
+    let texel = scene.shadow.x;
+    uv = clamp(uv, vec2<f32>(texel * 6.0), vec2<f32>(1.0 - texel * 6.0));
+    let at = (vec2<f32>(f32(c % 2), f32(c / 2)) + uv) * 0.5 / texel;
+    // The corner between texels nearest the point, and how far the point lies past the middle of the
+    // texel before that corner.
+    let corner = floor(at + 0.5);
+    let s = at + 0.5 - corner;
+    let weights = array<vec2<f32>, 3>(4.0 - 3.0 * s, vec2<f32>(7.0), 1.0 + 3.0 * s);
+    let offsets = array<vec2<f32>, 3>(
+        (3.0 - 2.0 * s) / weights[0] - 2.5,
+        (3.0 + s) / 7.0 - 0.5,
+        s / weights[2] + 1.5,
+    );
     var sum = 0.0;
-    var weight = 0.0;
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let w = (2.0 - abs(f32(x))) * (2.0 - abs(f32(y)));
-            let at = base + vec2<f32>(f32(x), f32(y)) * texel * 1.25;
-            sum = sum + w * textureSampleCompareLevel(shadow_map, shadow_sampler, at, depth);
-            weight = weight + w;
+    for (var y = 0; y < 3; y = y + 1) {
+        for (var x = 0; x < 3; x = x + 1) {
+            let tap = (corner + vec2<f32>(offsets[x].x, offsets[y].y)) * texel;
+            sum = sum + weights[x].x * weights[y].y * textureSampleCompareLevel(shadow_map, shadow_sampler, tap, p.z);
         }
     }
-    return sum / weight;
+    return sum / 144.0;
 }
 
 fn map_shadow(world: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {

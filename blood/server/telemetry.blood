@@ -17,7 +17,7 @@
 ///   that it waited for its network thread once handed over (`writer`), the encoding (`encode`) and until the system took
 ///   it (`write`); bytes on the wire and as whole snapshots (and of those the bytes the encoder did not have to read: of
 ///   the sections known unchanged), full states, states never sent for a newer one (`skipped`: replaced as that came;
-///   `coalesced`: found behind it when its turn came, or over what may wait), and the literal bytes the deltas carried
+///   `coalesced`: found behind it when its turn came, or over what may wait), and the bytes the deltas took
 ///   for each component type (`columns`: which mechanism the bytes are for).
 ///
 /// The network thread keeps what it measures of a client in the client's [[Outbox]] ([[Measures]]), plain sums and
@@ -164,8 +164,9 @@ pub struct Measures {
     pub encode: Vec<u32> = []
     pub write: Vec<u32> = []
     pub rtt: Vec<u32> = []
-    /// Each column's literal bytes in the deltas and its bytes in the snapshots, by its place in the layout.
-    pub columns: Vec<(u64, u64)> = []
+    /// The bytes the states' payloads took for each column and its bytes in the snapshots, by its place in the
+    /// layout.
+    pub columns: Vec<(f64, u64)> = []
     /// The columns' names, if the states since have another layout than those before.
     pub names: Option<Vec<str>> = .None
 }
@@ -176,7 +177,7 @@ fn micros(ns: u64) -> u32 { std.num.min(ns / 1000, std.u32.MAX.to_u64()).to_u32(
 /// Room for the bytes of `n` columns.
 fn Measures.widen(mut m: Measures, n: u64) {
     m.columns.clear()
-    for _ in 0..n { m.columns.push((0, 0)) }
+    for _ in 0..n { m.columns.push((0.0, 0)) }
 }
 
 /// A state weighed `weights`, held for `held` and of that `waited` for its thread.
@@ -189,7 +190,7 @@ fn Measures.state(mut m: Measures, weights: ig.protocol.Weights, held: u64, wait
     m.held.push(micros(held))
     m.writer.push(micros(waited))
     for i in 0..weights.columns.len() {
-        m.columns[i].0 += weights.columns[i].literal
+        m.columns[i].0 += weights.columns[i].payload
         m.columns[i].1 += weights.columns[i].snapshot
     }
 }
@@ -220,8 +221,8 @@ pub struct Peer {
     priv late_states: u64 = 0
     /// Each component type's bytes: of the layout its states have now by the column's place, and of all before by name.
     priv names: Vec<str> = []
-    priv columns: Vec<(u64, u64)> = []
-    priv earlier: std.BTreeMap<str, (u64, u64)>
+    priv columns: Vec<(f64, u64)> = []
+    priv earlier: std.BTreeMap<str, (f64, u64)>
     /// What the counters stood at when the last window ended: wire, snapshot, states, coalesced.
     priv window: [u64; 4] = [0; 4]
 }
@@ -243,11 +244,11 @@ pub fn Peer.take(mut p: Peer, move m: Measures) {
     p.write.record_all(m.write)
     if std.mem.take(mut m.names) is .Some(names) {
         for i in 0..p.names.len() {
-            let kept = p.earlier.get_cloned(p.names[i]) ?? (0, 0)
+            let kept = p.earlier.get_cloned(p.names[i]) ?? (0.0, 0)
             p.earlier.insert(p.names[i].clone(), (kept.0 + p.columns[i].0, kept.1 + p.columns[i].1))
         }
         p.names = names
-        p.columns = [(0, 0) for _ in 0..p.names.len()]
+        p.columns = [(0.0, 0) for _ in 0..p.names.len()]
     }
     for i in 0..std.num.min(p.columns.len(), m.columns.len()) {
         p.columns[i].0 += m.columns[i].0
@@ -323,26 +324,28 @@ fn Peer.take_window(mut p: Peer, seat: Option<ig.host.SeatState>) -> std.json.Va
     ])
 }
 
-/// The heaviest component types by literal bytes, each with its share of them and its estimated share of the wire
-/// (compression works on the whole payload: shared alike).
+/// The heaviest component types by the bytes the payloads took for them, each with its share of those and so of the
+/// wire (estimated: a whole state's payload is compressed as one, and a message has more in it than its payload).
 priv fn Peer.top_columns(p: Peer) -> std.json.Value {
     let named = p.earlier.clone()
     for i in 0..p.names.len() {
-        let kept = named.get_cloned(p.names[i]) ?? (0, 0)
+        let kept = named.get_cloned(p.names[i]) ?? (0.0, 0)
         named.insert(p.names[i].clone(), (kept.0 + p.columns[i].0, kept.1 + p.columns[i].1))
     }
     let heaviest = named.entries_cloned()
-    let literal: u64 = 0
-    for one in heaviest { literal += one.1.0 }
-    heaviest.sort_by { a, b => b.1.0.cmp(a.1.0).then(a.0.cmp(b.0)) }
+    let carried = 0.0f64
+    for one in heaviest { carried += one.1.0 }
+    // None is below zero, so their bits are in their order.
+    heaviest.sort_by { a, b => b.1.0.to_bits().cmp(a.1.0.to_bits()).then(a.0.cmp(b.0)) }
     heaviest.truncate(TOP_COLUMNS)
-    ig.kernel.json_list([column_value(one.0, one.1.0, one.1.1, literal, p.sums.wire) for one in heaviest])
+    ig.kernel.json_list([column_value(one.0, one.1.0, one.1.1, carried, p.sums.wire) for one in heaviest])
 }
 
-priv fn column_value(name: str, bytes: u64, snapshot: u64, literal: u64, wire: u64) -> std.json.Value {
-    let share = if literal == 0 { 0.0 } else { (bytes.to_f64() / literal.to_f64() * 1000.0).round() / 1000.0 }
+priv fn column_value(name: str, bytes: f64, snapshot: u64, carried: f64, wire: u64) -> std.json.Value {
+    let share = if carried == 0.0 { 0.0 } else { (bytes / carried * 1000.0).round() / 1000.0 }
     ig.kernel.json_object([
-        ("component", ig.kernel.json_str(name)), ("literal_bytes", count(bytes)), ("snapshot_bytes", count(snapshot)),
+        ("component", ig.kernel.json_str(name)), ("payload_bytes", count(bytes.round().to_u64())),
+        ("snapshot_bytes", count(snapshot)),
         ("share", real(share)), ("wire_bytes_estimated", real((share * wire.to_f64()).round())),
     ])
 }

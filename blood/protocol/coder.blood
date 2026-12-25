@@ -1,0 +1,162 @@
+/// An adaptive binary range coder: every decision is written with the probability its context has learned for
+/// it, in as many bits as it is worth, so one that nearly always goes the same way costs a hundredth of a bit.
+///
+/// The coder is the one of LZMA (Martin's range coder, 1979, over binary decisions, each context moving an 1/16
+/// of the way to what it saw) with 64 bits of range instead of 32: it takes four bytes at a time, and one look
+/// at the range after a decision is enough. All of it is integers, so both ends learn the same.
+namespace ig.protocol
+
+/// A probability of one half, in fifteen bits: what a context starts from. One moves by a sixteenth of what is
+/// left to what it saw, and never reaches certainty: 15 of 32768 are left on either side.
+const HALF: u16 = 0x4000
+/// The range is kept at or above this, so what a decision takes of it is never nothing.
+const LEAST_RANGE: u64 = 0x1_0000_0000
+
+struct CodeWriter { out: Vec<u8> = [], low: u64 = 0, range: u64 = std.u64.MAX }
+
+fn CodeWriter.start(mut w: CodeWriter) {
+    w.out.clear()
+    w.low = 0
+    w.range = std.u64.MAX
+}
+
+/// One decision, in the context `p` (the probability that it is no).
+@inline(always) @overflow(wrap)
+fn CodeWriter.bit(mut w: CodeWriter, mut p: u16, yes: bool) {
+    let no = (w.range >> 15) * p.to_u64()
+    if yes {
+        w.above(no)
+        w.range -= no
+        p -= p >> 4
+    } else {
+        w.range = no
+        p += (0x8000 - p) >> 4
+    }
+    w.settle()
+}
+
+/// The low `bits` of `value` (at most 32), each worth a bit.
+@inline(always) @overflow(wrap)
+fn CodeWriter.raw(mut w: CodeWriter, value: u32, bits: u32) {
+    w.range >>= bits
+    w.above(w.range * value.to_u64())
+    w.settle()
+}
+
+@inline(always) @overflow(wrap)
+fn CodeWriter.above(mut w: CodeWriter, by: u64) {
+    w.low += by
+    if w.low < by { w.carry() }
+}
+
+@inline(never)
+fn CodeWriter.carry(mut w: CodeWriter) {
+    let at = w.out.len()
+    while at > 0 {
+        at -= 1
+        if w.out[at] != 255 {
+            w.out[at] += 1
+            return
+        }
+        w.out[at] = 0
+        if ig.math.fault("protocol.carry_moves_one_byte") { return }
+    }
+}
+
+@inline(always)
+fn CodeWriter.settle(mut w: CodeWriter) {
+    if w.range < LEAST_RANGE {
+        w.out.push_u32_be((w.low >> 32).to_u32())
+        w.low = (w.low & 0xFFFF_FFFF) << 32
+        w.range <<= 32
+    }
+}
+
+/// The bytes written so far, to 1/256 of a bit.
+fn CodeWriter.told(w: CodeWriter) -> f64 {
+    // The range's logarithm: a square's is twice its own, so each says one bit more of it.
+    let zeros = w.range.leading_zeros()
+    let (log, top) = (63 - zeros, (w.range << zeros) >> 32)
+    for _ in 0..8 {
+        top = (top * top) >> 31
+        log = log << 1 | top >> 32
+        top >>= top >> 32
+    }
+    ((w.out.len() * 8 + 64) * 256 - log).to_f64() / 2048.0
+}
+
+/// End with the fewest bytes that still say all of it: a [[CodeReader]] reads zeros past them.
+@overflow(wrap)
+fn CodeWriter.finish(mut w: CodeWriter) {
+    for bytes in 0u64..5 {
+        let rest = std.u64.MAX >> (8 * bytes)
+        let sum = w.low + rest
+        let end = sum & (rest ^ std.u64.MAX)
+        if end - w.low < w.range {
+            if sum < rest { w.carry() }
+            for i in 0..bytes { w.out.push((end >> (56 - 8 * i) & 255).to_u8()) }
+            break
+        }
+    }
+    let kept = w.out.len()
+    while kept > 0 && w.out[kept - 1] == 0 { kept -= 1 }
+    w.out.truncate(kept)
+}
+
+/// Reads the decisions a [[CodeWriter]] wrote. Bytes that none wrote are read as some decisions too: who asks
+/// bounds what it makes of them. It is given the same bytes each time.
+struct CodeReader { at: u64, code: u64, range: u64 }
+
+fn CodeReader.new(bytes: [u8]) -> CodeReader {
+    let r = CodeReader { at: 0, code: 0, range: std.u64.MAX }
+    r.more(bytes)
+    r.more(bytes)
+    r
+}
+
+@inline(always)
+fn CodeReader.more(mut r: CodeReader, bytes: [u8]) {
+    let next = if r.at + 4 <= bytes.len() { std.bytes.load_u32_be(bytes, r.at) } else { last_word(bytes, r.at) }
+    r.code = (r.code & 0xFFFF_FFFF) << 32 | next.to_u64()
+    r.at += 4
+}
+
+@inline(never)
+priv fn last_word(bytes: [u8], at: u64) -> u32 {
+    let word: u32 = 0
+    for i in at..at + 4 { word = word << 8 | (if i < bytes.len() { bytes[i].to_u32() } else { 0 }) }
+    word
+}
+
+@inline(always) @overflow(wrap)
+fn CodeReader.bit(mut r: CodeReader, bytes: [u8], mut p: u16) -> bool {
+    let no = (r.range >> 15) * p.to_u64()
+    let yes = r.code >= no
+    if yes {
+        r.code -= no
+        r.range -= no
+        p -= p >> 4
+    } else {
+        r.range = no
+        p += (0x8000 - p) >> 4
+    }
+    r.settle(bytes)
+    yes
+}
+
+@inline(always) @overflow(wrap)
+fn CodeReader.raw(mut r: CodeReader, bytes: [u8], bits: u32) -> u32 {
+    r.range >>= bits
+    let value = std.num.min(r.code / r.range, (1u64 << bits) - 1)
+    r.code -= value * r.range
+    r.settle(bytes)
+    value.to_u32()
+}
+
+@inline(always)
+fn CodeReader.settle(mut r: CodeReader, bytes: [u8]) {
+    if r.range < LEAST_RANGE {
+        r.range <<= 32
+        r.more(bytes)
+    }
+}

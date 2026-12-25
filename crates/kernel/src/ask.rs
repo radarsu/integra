@@ -76,6 +76,7 @@ pub struct Asked {
     /// Which kind of ask it is ([`kind`]).
     pub kind: u32,
     /// The value, as postcard writes it.
+    #[serde(with = "crate::bytes")]
     pub body: Vec<u8>,
 }
 

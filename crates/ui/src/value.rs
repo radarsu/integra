@@ -516,13 +516,6 @@ impl Template {
     }
 
     /// What its holes bind, in order.
-    pub fn bounds(&self) -> impl Iterator<Item = &Bound> {
-        self.0.iter().filter_map(|piece| match piece {
-            Piece::Hole { bound, .. } => Some(bound),
-            Piece::Text(_) => None,
-        })
-    }
-
     pub fn bounds_mut(&mut self) -> impl Iterator<Item = &mut Bound> {
         self.0.iter_mut().filter_map(|piece| match piece {
             Piece::Hole { bound, .. } => Some(bound),
@@ -560,12 +553,12 @@ pub(crate) struct Lookup<'a> {
 
 impl<'a> Lookup<'a> {
     pub fn get(&self, bound: &Bound) -> Option<&'a Value> {
-        self.at[bound.slot].map(|at| self.values.at(at as usize))
+        self.at(bound.slot)
     }
 
-    /// A value named at paint time (a bound icon's `src`), looked up by its name.
-    pub fn named(&self, name: &str) -> Option<&'a Value> {
-        self.values.get(name)
+    /// The value of the binding whose slot is `slot`.
+    pub fn at(&self, slot: usize) -> Option<&'a Value> {
+        self.at[slot].map(|at| self.values.at(at as usize))
     }
 }
 

@@ -41,8 +41,8 @@ the rules, so nothing in it needs determinism. It is split where the threads are
   one per load step, at the speakers' own rate (Shinobi Society keeps only a few recipes, as a
   legacy that reads as a toy next to its recordings, replaced as each sound is reworked).
 - **The director decides, the mixer only mixes.** Each frame the director hears every voice from
-  the listener (`spatial::hear`: distance, both ears' gain, delay and low-pass, Doppler, the
-  way it comes) and ranks the audible by priority and loudness: the first `voices` (40) are mixed,
+  the listener (`spatial::hear`: distance, both ears' gain, delay and highs, the low-pass of
+  what is far or behind something, Doppler, the way it comes) and ranks the audible by priority and loudness: the first `voices` (40) are mixed,
   the rest are *virtual*, their place in their sound kept, and come back fading in where they
   would be. Loud sounds duck other buses by an envelope of their own (attack, hold, release,
   from when they are first heard, as deep as they are loud; the deepest wins on each bus), and
@@ -56,6 +56,22 @@ the rules, so nothing in it needs determinism. It is split where the threads are
   nothing clicks. Its limiter looks a few milliseconds ahead (the mix comes out that much late),
   so a blast is turned down smoothly before it lands instead of pumping everything at it. Natively (a game's `integra play --audio`) the same mixer runs in-process and writes
   what it renders to a WAV file.
+- **Two ears, a head between them.** A voice to one side reaches the far ear later (by up to
+  0.66 ms) and duller: each ear has a shelf of one pole and one zero at `spatial::HEAD_HZ`
+  (Brown and Duda, *A structural model for binaural sound synthesis*, 1998), the near ear's
+  highs raised and the far one's lowered as the voice comes round to the side, while the lows,
+  which go round a head, differ by the slight `PAN_WIDTH` alone. On average it is within 1.5 dB
+  of a rigid sphere (Duda and Martens, 1998) at either ear from 125 Hz to 8 kHz
+  (`tests/hearing.rs`), it costs a voice one state an ear, and on speakers it is still a pan.
+  No measured head (HRTF) is used: a convolution an ear for each voice costs many times as
+  much, for cues of height and of front and back that a head not the listener's own gives
+  poorly. The muffle of a wall or of distance comes before both ears and the reverb, so what is
+  behind a wall echoes dull as well.
+- **The reverb is dense from the start.** What the voices send is smeared by four all-pass
+  diffusers in a row (Dattorro, *Effect design*, 1997) before the eight lines of a feedback delay
+  network mixed by a Householder matrix (Jot and Chaigne, 1991), so a blast in a hall is a wash
+  within a tenth of a second (echo density after Abel and Huang, 2006, held by a test) instead of
+  separate slaps.
 - **A sound takes a way** (`integra_audio::ways`). What stands between a voice and the listener
   is not one number: the director asks for each voice's *way* (`Way`, `Copy`: how much it takes
   away, the point the sound seems to come from, how many metres longer it is than the straight

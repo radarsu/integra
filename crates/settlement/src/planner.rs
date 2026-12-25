@@ -113,6 +113,29 @@ impl Search {
     }
 }
 
+/// What is still to be looked at in a search: the cheapest first, then the lowest node (or state).
+#[derive(Default)]
+pub(crate) struct Frontier(BinaryHeap<Reverse<u64>>);
+
+impl Frontier {
+    pub fn put(&mut self, cost: f32, node: u32) {
+        self.0.push(Reverse(u64::from(order_key(cost)) << 32 | u64::from(node)));
+    }
+
+    /// The next to look at, if what it cost when it was put here is still what it costs by
+    /// `cost` (a node reached more cheaply since stands here twice), and that cost.
+    pub fn next(&mut self, cost: &[f32]) -> Option<(u32, f32)> {
+        loop {
+            let Reverse(top) = self.0.pop()?;
+            let node = top as u32;
+            let now = cost[node as usize];
+            if order_key(now) == (top >> 32) as u32 {
+                return Some((node, now));
+            }
+        }
+    }
+}
+
 /// The headings a squared search tells apart at a node: arrived along x, along z, off the axes,
 /// or free (a source, or outside the town's edge, where no heading counts).
 const HEADINGS: usize = 4;
@@ -163,6 +186,8 @@ pub struct Planner<'a> {
     pub original: &'a Land,
     pub seed: u64,
     pub nodes: Nodes,
+    /// Per node: its sample of the land, as an index into the land's grids.
+    samples: Vec<u32>,
     /// Per land sample.
     pub claim: Grid<u8>,
     /// Per land sample: how firmly its height is set by grading (1: a road's or a pad's own
@@ -263,6 +288,10 @@ impl<'a> Planner<'a> {
             cell: stride as f32 * frame.cell,
         };
         let n = nodes.len();
+        let sample_of = |n| {
+            let (i, j) = nodes.sample(n);
+            (j * frame.nx + i) as u32
+        };
         Planner {
             recipe,
             style,
@@ -270,6 +299,7 @@ impl<'a> Planner<'a> {
             original: land,
             seed,
             nodes,
+            samples: (0..n as u32).map(sample_of).collect(),
             claim: Grid::new(frame.nx, frame.nz, Claim::Free as u8),
             graded: Grid::new(frame.nx, frame.nz, 0.0),
             graded_by: Grid::new(frame.nx, frame.nz, 0),
@@ -433,26 +463,28 @@ impl<'a> Planner<'a> {
         self.nodes.node(a, b)
     }
 
+    /// What `grid` (one of the land's) holds at a node.
+    #[inline]
+    fn at<T: Copy>(&self, grid: &Grid<T>, n: u32) -> T {
+        grid.data[self.samples[n as usize] as usize]
+    }
+
     /// Ground height at a node.
     pub fn height(&self, n: u32) -> f32 {
-        let (i, j) = self.nodes.sample(n);
-        self.land.ground.heights.get(i, j)
+        self.at(&self.land.ground.heights, n)
     }
 
     /// Whether a node is under water.
     pub fn wet(&self, n: u32) -> bool {
-        let (i, j) = self.nodes.sample(n);
-        self.land.hydrology.lake.get(i, j) != 0
+        self.at(&self.land.hydrology.lake, n) != 0
     }
 
     pub fn slope(&self, n: u32) -> f32 {
-        let (i, j) = self.nodes.sample(n);
-        self.land.slope.get(i, j)
+        self.at(&self.land.slope, n)
     }
 
     pub fn claim_of(&self, n: u32) -> u8 {
-        let (i, j) = self.nodes.sample(n);
-        self.claim.get(i, j)
+        self.at(&self.claim, n)
     }
 
     /// The up to sixteen neighbours of a node, with the step's length in cells.
@@ -567,9 +599,9 @@ impl<'a> Planner<'a> {
         &self,
         kind: &RoadKind,
         sources: &[u32],
-        goal: &dyn Fn(u32) -> bool,
+        goal: impl Fn(u32) -> bool,
         limit: f32,
-        passable: &dyn Fn(u32) -> bool,
+        passable: impl Fn(u32) -> bool,
     ) -> (Search, Option<u32>) {
         let n = self.nodes.len();
         let squared = self.squared(kind);
@@ -581,20 +613,16 @@ impl<'a> Planner<'a> {
             from: vec![u32::MAX; n * states],
             states,
         };
-        let mut heap = BinaryHeap::new();
+        let mut front = Frontier::default();
         for &s in sources {
             let state = s as usize * states + free;
             if search.state_cost[state] != 0.0 {
                 search.state_cost[state] = 0.0;
                 search.cost[s as usize] = 0.0;
-                heap.push(Reverse((order_key(0.0), state as u32)));
+                front.put(0.0, state as u32);
             }
         }
-        while let Some(Reverse((key, state))) = heap.pop() {
-            let cost = search.state_cost[state as usize];
-            if order_key(cost) != key {
-                continue;
-            }
+        while let Some((state, cost)) = front.next(&search.state_cost) {
             let (node, at) = (state / states as u32, state as usize % states);
             if goal(node) {
                 return (search, Some(node));
@@ -603,30 +631,27 @@ impl<'a> Planner<'a> {
                 break;
             }
             for (next, length, da, db) in self.steps(node) {
-                if !passable(next) {
+                let square = squared.filter(|_| self.inside[next as usize]).map(|tolls| (tolls, heading(da, db)));
+                let next_state = next as usize * states + square.map_or(free, |(_, (h, _))| h);
+                // No step costs less than nothing: what was reached for as little stands.
+                if search.state_cost[next_state] <= cost || !passable(next) {
                     continue;
                 }
                 let Some(mut step) = self.step_cost(kind, node, next, length) else { continue };
-                let mut to = free;
-                if let Some((toll, turn)) = squared
-                    && self.inside[next as usize]
-                {
-                    let (h, off) = heading(da, db);
+                if let Some(((toll, turn), (h, off))) = square {
                     step += toll * off * self.nodes.cell * length;
                     if at != FREE && at != h {
                         step += turn;
                     }
-                    to = h;
                 }
                 let total = cost + step;
-                let next_state = next as usize * states + to;
                 if total < search.state_cost[next_state] {
                     search.state_cost[next_state] = total;
                     search.from[next_state] = state;
                     if total < search.cost[next as usize] {
                         search.cost[next as usize] = total;
                     }
-                    heap.push(Reverse((order_key(total), next_state as u32)));
+                    front.put(total, next_state as u32);
                 }
             }
         }
@@ -695,25 +720,21 @@ impl<'a> Planner<'a> {
 
     /// Mark nodes as on road `road` and update every node's distance to the roads.
     pub fn mark_road(&mut self, road: u32, nodes: &[u32]) {
-        let mut heap = BinaryHeap::new();
+        let mut front = Frontier::default();
         for &n in nodes {
             if self.on_road[n as usize] == 0 {
                 self.on_road[n as usize] = road + 1;
             }
             self.road_distance[n as usize] = 0.0;
-            heap.push(Reverse((order_key(0.0), n)));
+            front.put(0.0, n);
         }
         // Relax outwards, only while distances shrink.
-        while let Some(Reverse((key, node))) = heap.pop() {
-            let d = self.road_distance[node as usize];
-            if order_key(d) != key {
-                continue;
-            }
+        while let Some((node, d)) = front.next(&self.road_distance) {
             for (next, length) in self.neighbours(node) {
                 let total = d + self.nodes.cell * length;
                 if total < self.road_distance[next as usize] {
                     self.road_distance[next as usize] = total;
-                    heap.push(Reverse((order_key(total), next)));
+                    front.put(total, next);
                 }
             }
         }
@@ -724,21 +745,20 @@ impl<'a> Planner<'a> {
         let offroad = self.recipe.planning.offroad;
         let n = self.nodes.len();
         let mut cost = vec![f32::MAX; n];
-        let mut heap = BinaryHeap::new();
+        let mut front = Frontier::default();
         let core = self.node_at(self.core[0], self.core[2]);
         let plaza = self.recipe.core.plaza;
         for node in 0..n as u32 {
             if node == core || self.from_core(node) <= plaza {
                 cost[node as usize] = 0.0;
-                heap.push(Reverse((order_key(0.0), node)));
+                front.put(0.0, node);
             }
         }
-        while let Some(Reverse((key, node))) = heap.pop() {
-            let c = cost[node as usize];
-            if order_key(c) != key {
-                continue;
-            }
+        while let Some((node, c)) = front.next(&cost) {
             for (next, length) in self.neighbours(node) {
+                if cost[next as usize] <= c {
+                    continue;
+                }
                 let d = self.nodes.cell * length;
                 let along = self.on_road[node as usize] != 0 && self.on_road[next as usize] != 0;
                 let rate = if along {
@@ -751,7 +771,7 @@ impl<'a> Planner<'a> {
                 let total = c + d * rate;
                 if total < cost[next as usize] {
                     cost[next as usize] = total;
-                    heap.push(Reverse((order_key(total), next)));
+                    front.put(total, next);
                 }
             }
         }

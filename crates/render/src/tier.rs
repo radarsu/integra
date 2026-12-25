@@ -311,6 +311,7 @@ macro_rules! scene {
     };
     (@sources [$($lighting:expr),*], $($own:expr),* $(,)?) => {
         &[
+            wgsl!("brdf.wgsl"),
             wgsl!("common.wgsl"),
             // A storm's deck under the clouds, drawn with the sky on every tier.
             wgsl!("storm.wgsl"),
@@ -381,6 +382,7 @@ const POST: &[Source] = &[
     wgsl!("tone.wgsl"),
     wgsl!("look.wgsl"),
     wgsl!("post.wgsl"),
+    wgsl!("occlusion.wgsl"),
     wgsl!("lens_fallback.wgsl").when(When::Lens(false)),
     wgsl!("lens_high.wgsl", Tier::High).when(When::Lens(true)),
 ];

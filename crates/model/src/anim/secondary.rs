@@ -368,7 +368,7 @@ impl Secondary {
     /// Add the sway to `pose` (a skeleton bound as `rig`), on top of what it holds. `keep` says,
     /// per canonical bone ([`bone`]), how much of its sway to keep, 0..1: less where something
     /// that must stay precise owns the bone (an action's arm: a game might keep
-    /// `1 − 0.7 × ActionLayer::weight`), 1 elsewhere. It is asked only when there is something
+    /// `1 − 0.7 × ActionLayer::weights`), 1 elsewhere. It is asked only when there is something
     /// to add. A bone the rig lacks is skipped (its children still get their own).
     pub fn apply(&self, rig: &Rig, pose: &mut Pose, spec: &SecondarySpec, keep: impl Fn(usize) -> f32) {
         if self.settled() {

@@ -13,7 +13,7 @@
 //! Research alternatives measure branchless plane SIMD and four-object SIMD (including AoS
 //! transposition), to avoid assuming that fewer scalar operations or branches means less time,
 //! and `integra_scalar`: integra's exact test plane by plane with the engines' early exit.
-//! `integra_batch` is production: `Frustum::cull_spheres`, what `ViewCull` runs for each view
+//! `integra_batch` is production: `Frustum::intersects_spheres4`, what `ViewCull` runs for each view
 //! (`crates/render/src/visibility.rs`); `before_batch` the frozen kernel (`frustum_sphere/before.rs`)
 //! under the dispatch it shipped with (packets from four spheres, the tail sphere by sphere).
 //! A row's count is a list size: each timed call culls max(count, 4096) spheres as lists of

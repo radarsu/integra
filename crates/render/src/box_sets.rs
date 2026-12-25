@@ -27,7 +27,7 @@ use std::ops::Range;
 use integra_math::hash::Fnv64;
 use integra_math::vec::dot;
 
-use crate::visibility::{Cluster, Leaving, MeshView, Sphere, cluster_ranges, clusters, morton_order, refit, slots};
+use crate::visibility::{Leaving, MeshView, Sphere, cluster_ranges, clusters, morton_order, packed, refit, slots};
 use crate::{Instance, InstanceBuffer, MAX_DIRECT_RANGES, uploads};
 
 /// A retained box set ([`crate::Renderer::upload_boxes`]). Removed explicitly; never reused.
@@ -51,8 +51,8 @@ fn part_of(i: &Instance) -> usize {
 /// view the set was last planned for draws.
 struct Part {
     data: Vec<Instance>,
-    bounds: Vec<Sphere>,
-    clusters: Vec<Cluster>,
+    bounds: Vec<[f32; 4]>,
+    clusters: Vec<[f32; 4]>,
     root: Sphere,
     /// Whether any is drawn near only ([`Instance::near`]).
     near: bool,
@@ -66,7 +66,7 @@ impl Part {
         let centres: Vec<[f32; 3]> = boxes.iter().map(|b| b.center).collect();
         let order = morton_order(&centres);
         let data: Vec<Instance> = order.iter().map(|&k| boxes[k as usize]).collect();
-        let bounds: Vec<Sphere> = data.iter().map(sphere).collect();
+        let bounds: Vec<[f32; 4]> = data.iter().map(|b| packed(sphere(b))).collect();
         let (clusters, root) = clusters(&bounds);
         let mut gpu = sized(device, label, data.len());
         gpu.upload(device, queue, &data);
@@ -206,7 +206,7 @@ impl BoxSet {
             let part = &mut self.parts[p as usize];
             if bytemuck::bytes_of(b) != bytemuck::bytes_of(&part.data[at as usize]) {
                 part.data[at as usize] = *b;
-                part.bounds[at as usize] = sphere(b);
+                part.bounds[at as usize] = packed(sphere(b));
                 changed[p as usize].push(at);
             }
         }

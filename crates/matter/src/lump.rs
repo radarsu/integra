@@ -96,7 +96,8 @@ impl Lump {
         let side = |i: usize| u16::from_le_bytes(head[12 + i * 2..14 + i * 2].try_into().expect("two bytes")) as i32;
         let (min, size) = ([int(0), int(1), int(2)], [side(0), side(1), side(2)]);
         let voxels = &bytes[HEADER..];
-        (voxels.len() == size.iter().map(|&n| n as usize).product::<usize>())
+        // (Three sides of 16 bits are more than a browser's `usize` holds.)
+        (voxels.len() as u64 == size.iter().map(|&n| n as u64).product::<u64>())
             .then(|| Lump { min, size, voxels: voxels.to_vec(), step: 1 })
     }
 

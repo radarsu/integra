@@ -3,12 +3,13 @@ use std::iter::{Copied, Zip};
 use std::slice;
 use std::sync::Arc;
 
-use crate::column::{AnyColumn, Column, Entities, RowIndex, Rows};
+use crate::column::{AnyColumn, Column, Entities, Rows};
 use crate::component::{Component, Schema};
 use crate::derived::Derived;
 use crate::id::EntityId;
 use crate::query::{JoinCache, Matches, fold_run};
 use crate::random::Random;
+use crate::ranks::Word;
 use crate::signal::{Signal, Signals};
 
 /// All the state of one simulation: entities and their components.
@@ -164,6 +165,15 @@ impl World {
         removed.len()
     }
 
+    /// Put every column's rows in order, with none kept for what was removed, so that whoever reads the world next
+    /// reads whole slices. What the world holds is the same. Every step ends with it.
+    pub(crate) fn settle(&mut self) {
+        self.entities.settle();
+        for column in &mut self.columns {
+            column.settle();
+        }
+    }
+
     // ---- components -----------------------------------------------------------------------
 
     /// Attach (or replace) a component. Panics if the entity is not alive or the component is not
@@ -218,14 +228,17 @@ impl World {
         let column = self.column::<T>();
         let (rows, data) = column.physical();
         // A column holding every id from its first to its last, nothing removed, finds a row by
-        // subtracting; other columns prepare a direct row index once for this view.
+        // subtracting.
         let gapless = rows.sorted()
             && !rows.dirty()
             && rows.ids.last().zip(rows.ids.first()).is_some_and(|(l, f)| l.0 - f.0 == (rows.ids.len() - 1) as u64);
+        let (words, base) = rows.ranks().near();
         Lookup {
             rows,
             data,
-            index: if gapless { None } else { Some(rows.index()) },
+            words,
+            base,
+            whole: rows.sorted() && !rows.dirty(),
             first: if gapless { rows.ids.first().map(|f| f.0) } else { None },
         }
     }
@@ -508,21 +521,19 @@ fn row_of(id: EntityId, first: u64) -> Option<usize> {
 
 /// The rows of `rows` (nothing gone) whose ids are in `lo..=hi`.
 fn row_range(rows: &Rows, lo: EntityId, hi: EntityId) -> std::ops::Range<usize> {
-    let start = match rows.find(lo) {
-        Ok(row) | Err(row) => row,
-    };
-    let end = match rows.find(hi) {
-        Ok(row) => row + 1,
-        Err(row) => row,
-    };
-    start..end.max(start)
+    let ranks = rows.ranks();
+    ranks.before(lo)..ranks.before(hi) + usize::from(ranks.row(hi).is_some())
 }
 
 /// One component of a world, by entity id ([`World::lookup`]).
 pub struct Lookup<'w, T> {
     rows: &'w Rows,
     data: &'w [T],
-    index: Option<&'w RowIndex>,
+    /// Where most ids are found ([`Ranks::near`]).
+    words: &'w [Word],
+    base: u64,
+    /// Whether an id not found there is nowhere, and none found is gone.
+    whole: bool,
     /// The first id, when the column holds every id from it on (and nothing is gone).
     first: Option<u64>,
 }
@@ -532,7 +543,14 @@ impl<'w, T: Component> Lookup<'w, T> {
     pub fn get(&self, id: EntityId) -> Option<&'w T> {
         match self.first {
             Some(first) => usize::try_from(id.0.wrapping_sub(first)).ok().and_then(|row| self.data.get(row)),
-            None => self.index.unwrap().get(id).filter(|&row| !self.rows.is_gone(row)).map(|row| &self.data[row]),
+            None => {
+                let at = (id.0 / 64).wrapping_sub(self.base);
+                if self.whole && at < self.words.len() as u64 {
+                    let (word, bit) = (self.words[at as usize], 1 << (id.0 % 64));
+                    return (word.held & bit != 0).then(|| &self.data[word.row(bit)]);
+                }
+                self.rows.position(id).map(|row| &self.data[row])
+            }
         }
     }
 

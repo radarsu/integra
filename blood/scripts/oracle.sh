@@ -6,6 +6,7 @@ set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 package=$1; shift
 cp "$here/../Cargo.lock" "$here/oracle/$package/Cargo.lock"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/oracle-target}"
+# In this checkout: one shared by checkouts that are all mounted at the same path would mix their engines.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$here/../target/oracle}"
 cd "$here"
 exec cargo run -q -j 6 --offline --profile "${PROFILE:-dev}" --manifest-path "oracle/$package/Cargo.toml" -- "$@"

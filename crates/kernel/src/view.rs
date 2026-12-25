@@ -22,17 +22,14 @@
 //! sent only part of (a rival's hand with what they have not played blanked, a pursuer's memory
 //! without whom it pursues) is sent with that part changed, or not at all, to that viewer alone.
 //!
-//! The kernel only applies the policy: which entities a viewer may not see in full, what each
+//! The kernel only applies the policy: which entities a viewer may not see at all or in full, what each
 //! relation names for it and which rows it is shown otherwise are the game's to decide (sight,
-//! sides, teams, homes), and it hands them to a [`Redaction`], an [`Owners`] and a [`Rewrites`],
-//! which answer the [`SnapshotFilter`] questions for them (what a row keeps, whether a column is
-//! unchanged, what the answer depends on) and make a world the same view ([`World::redact`],
-//! [`World::keep_owned`], [`World::rewrite`]), so the view sent and the view as a world are made
-//! of one object each and cannot drift apart.
+//! sides, teams, homes). It says so as data, a [`Shown`], and both what a server sends
+//! ([`World::shared_snapshot`]) and the view as a world ([`World::shown`]) are made of it, so they
+//! cannot drift apart.
 //!
 //! [`SchemaBuilder::component`]: crate::SchemaBuilder::component
 //! [`Rules::component`]: crate::Rules::component
-//! [`SnapshotFilter`]: crate::SnapshotFilter
 
 use std::any::TypeId;
 use std::sync::Arc;
@@ -108,26 +105,6 @@ impl Owners {
     pub fn of(&self, relation: Ownership) -> Option<EntityId> {
         self.names.iter().find(|(r, _)| *r == relation).map(|(_, e)| *e)
     }
-
-    /// Whether entity `id`'s row of `info`'s column may go to this viewer, as far as ownership
-    /// goes: always, unless the component is owner-only and `id` is not what its relation names.
-    pub fn keeps(&self, info: &ComponentInfo, id: EntityId) -> bool {
-        info.view.ownership().is_none_or(|relation| self.of(relation) == Some(id))
-    }
-
-    /// Whether every row of `info`'s column is sent whole as far as ownership goes (see
-    /// `SnapshotFilter::unchanged_column`): not for an owner-only one, which keeps one row at most.
-    pub fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-        info.view.ownership().is_none()
-    }
-
-    /// What [`Owners::keeps`] reads for `info`'s column besides the row, for
-    /// `SnapshotFilter::component_key`: the entity its relation names, where it is owner-only.
-    pub fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-        if let Some(relation) = info.view.ownership() {
-            key.extend_from_slice(&self.of(relation).unwrap_or(EntityId::NONE).0.to_le_bytes());
-        }
-    }
 }
 
 /// The entities one view redacts, ascending: of each, only what is [`View::Always`] is sent.
@@ -157,37 +134,6 @@ impl Redaction {
     pub fn contains(&self, id: EntityId) -> bool {
         self.ids.binary_search(&id).is_ok()
     }
-
-    /// Whether entity `id`'s row of `info`'s column is sent at all.
-    pub fn keeps(&self, info: &ComponentInfo, id: EntityId) -> bool {
-        match info.view {
-            View::Always => true,
-            View::InSight | View::Owner(_) => !self.contains(id),
-            View::Never => false,
-        }
-    }
-
-    /// Whether every row of `info`'s column that is sent is sent whole (see
-    /// `SnapshotFilter::unchanged_column`), as far as the redaction goes.
-    pub fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-        match info.view {
-            View::Always => true,
-            View::InSight | View::Owner(_) => self.ids.is_empty(),
-            View::Never => false,
-        }
-    }
-
-    /// What [`Redaction::keeps`] reads for `info`'s column besides the row, for
-    /// `SnapshotFilter::component_key`: the redacted ids where the policy depends on them, count
-    /// first, so a game may write more after it.
-    pub fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-        if matches!(info.view, View::InSight | View::Owner(_)) && !crate::fault!("kernel.redaction_key_omits_ids") {
-            key.extend_from_slice(&(self.ids.len() as u32).to_le_bytes());
-            for id in &self.ids {
-                key.extend_from_slice(&id.0.to_le_bytes());
-            }
-        }
-    }
 }
 
 /// The rows one view shows otherwise than they are: of a component, an entity's row shown as
@@ -199,14 +145,6 @@ impl Redaction {
 /// once and shared, and each viewer's own lies over it, so a viewer's rewrites cost only what is
 /// theirs alone. A row is shown as the top-most layer that says anything of it says; within a
 /// layer, what it says of a row before what it says of the whole column.
-///
-/// **One object, every question.** The same lookup answers what a [`SnapshotFilter`] asks of a
-/// column (a row's bytes for this viewer, [`Rewrites::component`]; whether the column is sent
-/// whole, [`Rewrites::unchanged_column`]; what the answer depends on, for a view cache,
-/// [`Rewrites::component_key`]) and rewrites a world as that view shows it ([`World::rewrite`]),
-/// so the bytes a server sends and the world a game's `view` makes are the same view.
-///
-/// [`SnapshotFilter`]: crate::SnapshotFilter
 #[derive(Clone, Default, Debug)]
 pub struct Rewrites {
     /// The layers under this one, asked of a row this one says nothing of.
@@ -240,7 +178,8 @@ enum Row {
 }
 
 /// What [`Rewrites`] say of one row.
-enum Said<'a> {
+#[derive(Clone, Copy)]
+pub(crate) enum Said<'a> {
     Shown(&'a [u8]),
     Withheld,
     AsIs,
@@ -249,12 +188,16 @@ enum Said<'a> {
 impl Rewritten {
     fn said(&self, id: EntityId) -> Option<Said<'_>> {
         match self.rows.binary_search_by_key(&id, |&(e, _)| e) {
-            Ok(at) => Some(match self.rows[at].1 {
-                Row::Shown(from) => Said::Shown(&self.values[from as usize..from as usize + self.size]),
-                Row::Withheld => Said::Withheld,
-                Row::AsIs => Said::AsIs,
-            }),
+            Ok(at) => Some(self.says(self.rows[at].1)),
             Err(_) => self.all.then_some(Said::Withheld),
+        }
+    }
+
+    fn says(&self, row: Row) -> Said<'_> {
+        match row {
+            Row::Shown(from) => Said::Shown(&self.values[from as usize..from as usize + self.size]),
+            Row::Withheld => Said::Withheld,
+            Row::AsIs => Said::AsIs,
         }
     }
 
@@ -312,25 +255,35 @@ impl Rewrites {
         }
     }
 
-    /// Entity `id`'s row of `info`'s column as these rewrites show it, its bytes as they are
-    /// `bytes`: those, other bytes, or none (withheld). For `SnapshotFilter::component`.
-    pub fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        match self.said(info.type_id, id) {
-            None | Some(Said::AsIs) => Some(bytes),
-            Some(Said::Withheld) => None,
-            Some(Said::Shown(value)) => Some(value),
+    /// Every component a layer says anything of, some more than once.
+    pub(crate) fn components(&self) -> impl Iterator<Item = TypeId> + '_ {
+        self.layers().flat_map(|layer| layer.columns.iter().map(|column| column.type_id))
+    }
+
+    /// What the layers say of a component's rows, the top-most that says anything of one first: written to `said`,
+    /// ascending by entity, and whether every row they do not name is withheld.
+    pub(crate) fn resolve<'a>(&'a self, type_id: TypeId, said: &mut Vec<(EntityId, Said<'a>)>) -> bool {
+        said.clear();
+        for column in self.layers().filter_map(|layer| layer.rewritten(type_id)) {
+            let above = said.len();
+            for &(id, row) in &column.rows {
+                if said[..above].binary_search_by_key(&id, |&(e, _)| e).is_err() {
+                    said.push((id, column.says(row)));
+                }
+            }
+            if above > 0 {
+                said.sort_unstable_by_key(|&(id, _)| id);
+            }
+            if column.all {
+                return true;
+            }
         }
+        false
     }
 
-    /// Whether every row of `info`'s column is shown as it is, as far as these rewrites go (see
-    /// `SnapshotFilter::unchanged_column`): no layer says anything of it.
-    pub fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-        self.layers().all(|layer| layer.rewritten(info.type_id).is_none())
-    }
-
-    /// What [`Rewrites::component`] reads for `info`'s column besides the row, for
-    /// `SnapshotFilter::component_key`: what each layer that says anything of it says, top first.
-    pub fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
+    /// All these rewrites say of `info`'s column, appended to `key`: what each layer that says anything of it says, top
+    /// first. Two that write the same show its rows the same.
+    pub(crate) fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
         for column in self.layers().filter_map(|layer| layer.rewritten(info.type_id)) {
             key.push(if crate::fault!("kernel.rewrite_key_omits_withhold_all") { 0 } else { column.all as u8 });
             key.extend_from_slice(&(column.rows.len() as u32).to_le_bytes());
@@ -376,14 +329,57 @@ impl Rewrites {
     }
 }
 
+/// What one viewer is sent of a world, as its game decides it: the snapshot a server sends it
+/// ([`World::shared_snapshot`]) and the world as it sees it ([`World::shown`]) are made of this.
+/// By default everything that is not server-only or somebody's own.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown<'a> {
+    /// The entities it is sent nothing of, ascending, each once.
+    pub hidden: &'a [EntityId],
+    /// The entities it is sent only what is [`View::Always`] of.
+    pub redaction: &'a Redaction,
+    /// What each relation names for it: of an owner-only component it is sent that entity's row alone. None: every
+    /// row, whosoever it is (someone looking back at a world, who plays nobody in it).
+    pub owners: Option<&'a Owners>,
+    /// The rows it is shown otherwise than they are.
+    pub rewrites: &'a Rewrites,
+}
+
+impl Default for Shown<'_> {
+    fn default() -> Self {
+        const NOBODY: &Redaction = &Redaction { ids: Vec::new() };
+        const NOTHING: &Owners = &Owners { names: Vec::new() };
+        const AS_THEY_ARE: &Rewrites = &Rewrites { under: None, columns: Vec::new() };
+        Shown { hidden: &[], redaction: NOBODY, owners: Some(NOTHING), rewrites: AS_THEY_ARE }
+    }
+}
+
 impl World {
-    /// Show every row as `rewrites` show it ([`Rewrites::component`]): what a view made with them
-    /// is sent of the world.
-    pub fn rewrite(&mut self, rewrites: &Rewrites) {
+    /// This world as a viewer shown `shown` of it sees it: [`World::filtered_snapshot`] is its snapshot.
+    pub fn shown(&self, shown: &Shown<'_>) -> World {
+        let mut world = self.clone();
+        world.remove_components(|info| info.view == View::Never);
+        for (info, column) in self.schema.components().iter().zip(&mut world.columns) {
+            if info.view != View::Always {
+                column.remove_entities(shown.redaction.ids());
+            }
+            if let Some((relation, owners)) = info.view.ownership().zip(shown.owners) {
+                let owner = owners.of(relation);
+                let ids: Vec<EntityId> = column.rows().alive().filter(|id| Some(*id) != owner).collect();
+                column.remove_entities(if crate::fault!("kernel.owned_leaks") { &ids[ids.len().min(1)..] } else { &ids });
+            }
+        }
+        world.rewrite(shown.rewrites);
+        world.despawn_many(shown.hidden);
+        world
+    }
+
+    /// Show every row as `rewrites` show it.
+    fn rewrite(&mut self, rewrites: &Rewrites) {
         let schema = self.schema().clone();
         let (mut ids, mut values) = (Vec::new(), Vec::new());
         for (info, column) in schema.components().iter().zip(&mut self.columns) {
-            if rewrites.unchanged_column(info) {
+            if rewrites.layers().all(|layer| layer.rewritten(info.type_id).is_none()) {
                 continue;
             }
             ids.clear();
@@ -393,43 +389,23 @@ impl World {
                 if rows.is_gone(row) {
                     continue;
                 }
-                if let Some(value) = rewrites.component(info, id, &bytes[row * info.size..(row + 1) * info.size]) {
-                    ids.extend_from_slice(&id.0.to_le_bytes());
-                    values.extend_from_slice(value);
-                }
+                let value = match rewrites.said(info.type_id, id) {
+                    None | Some(Said::AsIs) => &bytes[row * info.size..(row + 1) * info.size],
+                    Some(Said::Shown(value)) => value,
+                    Some(Said::Withheld) => continue,
+                };
+                ids.extend_from_slice(&id.0.to_le_bytes());
+                values.extend_from_slice(value);
             }
             column.update(&ids, &values);
         }
     }
 
-    /// Take from `id` every component that is not [`View::Always`]: what a view that redacts it
-    /// is sent of it ([`Redaction`]).
-    pub fn redact(&mut self, id: EntityId) {
+    /// Take every component `gone` picks off every entity.
+    pub fn remove_components(&mut self, gone: impl Fn(&ComponentInfo) -> bool) {
         let schema = self.schema().clone();
         for (info, column) in schema.components().iter().zip(&mut self.columns) {
-            if info.view != View::Always {
-                column.remove_entity(id);
-            }
-        }
-    }
-
-    /// Take off every owner-only component ([`View::Owner`]) every row but the one its relation
-    /// names in `owners`: what a viewer with those owners is sent of them.
-    pub fn keep_owned(&mut self, owners: &Owners) {
-        let schema = self.schema().clone();
-        for (info, column) in schema.components().iter().zip(&mut self.columns) {
-            let Some(relation) = info.view.ownership() else { continue };
-            let owner = owners.of(relation);
-            let ids: Vec<EntityId> = column.rows().alive().filter(|id| Some(*id) != owner).collect();
-            column.remove_entities(if crate::fault!("kernel.owned_leaks") { &ids[ids.len().min(1)..] } else { &ids });
-        }
-    }
-
-    /// Take every [`View::Never`] component off every entity: what no view is sent.
-    pub fn remove_unsent(&mut self) {
-        let schema = self.schema().clone();
-        for (info, column) in schema.components().iter().zip(&mut self.columns) {
-            if info.view == View::Never {
+            if gone(info) {
                 let ids: Vec<EntityId> = column.rows().alive().collect();
                 column.remove_entities(&ids);
             }
@@ -444,7 +420,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{Component, Schema, SnapshotFilter, ViewCache};
+    use crate::{Component, Schema, ViewCache};
 
     #[derive(Clone, Copy, Default, Pod, Zeroable, Serialize, Deserialize, PartialEq, Debug)]
     #[repr(C)]
@@ -467,24 +443,8 @@ mod tests {
         const NAME: &'static str = "test.Plan";
     }
 
-    struct Redacting(Redaction);
-
-    impl SnapshotFilter for Redacting {
-        fn entity(&self, _: EntityId) -> bool {
-            true
-        }
-        fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-            self.0.keeps(info, id).then_some(bytes)
-        }
-        fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-            self.0.unchanged_column(info)
-        }
-        fn hidden(&self) -> Option<&[EntityId]> {
-            Some(&[])
-        }
-        fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-            self.0.component_key(info, key);
-        }
+    fn redacting(redaction: &Redaction) -> Shown<'_> {
+        Shown { redaction, ..Shown::default() }
     }
 
     fn world() -> (World, EntityId, EntityId) {
@@ -492,6 +452,7 @@ mod tests {
             .component::<Score>(View::Always)
             .component::<Pos>(View::InSight)
             .component::<Plan>(View::Never)
+            .component::<Purse>(View::Always)
             .build();
         let mut world = World::new(Arc::new(schema));
         let (a, b) = (world.spawn(), world.spawn());
@@ -499,6 +460,7 @@ mod tests {
             world.insert(e, Score(n));
             world.insert(e, Pos(n as f32));
             world.insert(e, Plan(n));
+            world.insert(e, Purse(n + 4));
         }
         (world, a, b)
     }
@@ -507,43 +469,41 @@ mod tests {
     fn a_redacted_entity_keeps_only_what_is_always_sent() {
         let (world, a, b) = world();
         let redaction = Redaction::of([b]);
-        let mut expected = world.clone();
-        expected.redact(b);
-        expected.remove_unsent();
+        let expected = world.shown(&redacting(&redaction));
         assert_eq!(expected.get::<Plan>(a), None);
         assert_eq!(expected.get::<Score>(b), Some(&Score(2)));
         assert_eq!(expected.get::<Pos>(b), None);
         assert_eq!(expected.get::<Pos>(a), Some(&Pos(1.0)));
-        assert_eq!(world.filtered_snapshot(&Redacting(redaction.clone())), expected.snapshot());
+        assert_eq!(world.filtered_snapshot(&redacting(&redaction)), expected.snapshot());
         // Through a cache, a redaction that changes changes the bytes.
         let mut cache = ViewCache::default();
-        assert_eq!(world.cached_snapshot(&Redacting(redaction), &mut cache), expected.snapshot());
+        assert_eq!(world.cached_snapshot(&redacting(&redaction), &mut cache), expected.snapshot());
         let mut neither = world.clone();
         for e in [a, b] {
             neither.remove::<Plan>(e);
         }
-        assert_eq!(world.cached_snapshot(&Redacting(Redaction::default()), &mut cache), neither.snapshot());
+        assert_eq!(world.cached_snapshot(&Shown::default(), &mut cache), neither.snapshot());
     }
 
-    /// A view cut through what another filter kept (`World::shared_snapshot`) is the view cut
-    /// alone, whether the other filter is like it, redacts someone else, or was brought up to a
+    /// A view cut through what another kept (`World::shared_snapshot`) is the view cut
+    /// alone, whether the other is like it, redacts someone else, or was brought up to a
     /// world that has changed since; and what it borrowed it does not keep past a change.
     #[test]
     fn a_view_through_a_shared_cache_is_the_view() {
         let (mut world, a, b) = world();
         let columns = world.schema().components().len();
-        let fresh =
-            |world: &World, of: &[EntityId]| world.filtered_snapshot(&Redacting(Redaction::of(of.iter().copied())));
-        let through = |world: &World, of: &[EntityId], shared: &ViewCache, cache: &mut ViewCache| {
-            world.shared_snapshot(&Redacting(Redaction::of(of.iter().copied())), Some(shared), cache)
+        let of = |ids: &[EntityId]| Redaction::of(ids.iter().copied());
+        let fresh = |world: &World, ids: &[EntityId]| world.filtered_snapshot(&redacting(&of(ids)));
+        let through = |world: &World, ids: &[EntityId], shared: &ViewCache, cache: &mut ViewCache| {
+            world.shared_snapshot(&redacting(&of(ids)), Some(shared), cache)
         };
         let mut shared = ViewCache::default();
-        world.view_sections(&Redacting(Redaction::of([b])), &mut shared);
+        world.view_sections(&redacting(&of(&[b])), &mut shared);
         let mut cache = ViewCache::default();
-        // The same filter: every column is the shared cache's.
+        // The same view: every column is the shared cache's.
         assert_eq!(through(&world, &[b], &shared, &mut cache), fresh(&world, &[b]));
         assert_eq!(cache.last(), (columns, 0));
-        // Another redaction: the column it reads is filtered here, the others borrowed.
+        // Another redaction: the column it takes rows of is cut here, the others borrowed.
         assert_eq!(through(&world, &[a], &shared, &mut cache), fresh(&world, &[a]));
         assert_eq!(cache.last(), (columns - 1, 1));
         // The world moved on and the shared cache did not: its stale column is not taken.
@@ -551,10 +511,10 @@ mod tests {
         assert_eq!(through(&world, &[b], &shared, &mut cache), fresh(&world, &[b]));
         assert_eq!(cache.last(), (columns - 1, 1));
         // Brought up again, it lends all of it; and alone again, the cache keeps nothing stale.
-        world.view_sections(&Redacting(Redaction::of([b])), &mut shared);
+        world.view_sections(&redacting(&of(&[b])), &mut shared);
         assert_eq!(through(&world, &[b], &shared, &mut cache), fresh(&world, &[b]));
         assert_eq!(cache.last(), (columns, 0));
-        assert_eq!(world.cached_snapshot(&Redacting(Redaction::of([b])), &mut cache), fresh(&world, &[b]));
+        assert_eq!(world.cached_snapshot(&redacting(&of(&[b])), &mut cache), fresh(&world, &[b]));
         assert_eq!(cache.last(), (0, columns));
     }
 
@@ -574,27 +534,6 @@ mod tests {
 
     const HOUSE: Ownership = Ownership("house");
 
-    struct Owning(Redaction, Owners);
-
-    impl SnapshotFilter for Owning {
-        fn entity(&self, _: EntityId) -> bool {
-            true
-        }
-        fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-            (self.0.keeps(info, id) && self.1.keeps(info, id)).then_some(bytes)
-        }
-        fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-            self.0.unchanged_column(info) && self.1.unchanged_column(info)
-        }
-        fn hidden(&self) -> Option<&[EntityId]> {
-            Some(&[])
-        }
-        fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-            self.0.component_key(info, key);
-            self.1.component_key(info, key);
-        }
-    }
-
     /// An owner-only component goes to the one viewer its relation names the entity for, and to
     /// nobody while that entity is redacted; through a cache, another owner changes the bytes.
     #[test]
@@ -612,55 +551,44 @@ mod tests {
         }
         world.insert(house, Chest(9));
         let owners = Owners::default().with(Ownership::SELF, a).with(HOUSE, house);
-        let mut expected = world.clone();
-        expected.keep_owned(&owners);
+        let owned = |owners| Shown { owners: Some(owners), ..Shown::default() };
+        let expected = world.shown(&owned(&owners));
         assert_eq!(expected.get::<Purse>(a), Some(&Purse(1)));
         assert_eq!(expected.get::<Purse>(b), None);
         assert_eq!(expected.get::<Chest>(house), Some(&Chest(9)));
-        assert_eq!(world.filtered_snapshot(&Owning(Redaction::default(), owners.clone())), expected.snapshot());
+        assert_eq!(world.filtered_snapshot(&owned(&owners)), expected.snapshot());
         // Homeless, b is sent its purse and no chest.
         let homeless = Owners::default().with(Ownership::SELF, b).with(HOUSE, EntityId::NONE);
         let mut cache = ViewCache::default();
-        let mut theirs = world.clone();
-        theirs.keep_owned(&homeless);
-        assert_eq!(theirs.get::<Chest>(house), None);
-        assert_eq!(world.cached_snapshot(&Owning(Redaction::default(), owners), &mut cache), expected.snapshot());
-        assert_eq!(world.cached_snapshot(&Owning(Redaction::default(), homeless.clone()), &mut cache), theirs.snapshot());
+        let theirs = world.shown(&owned(&homeless));
+        assert_eq!((theirs.get::<Purse>(b), theirs.get::<Chest>(house)), (Some(&Purse(2)), None));
+        assert_eq!(world.cached_snapshot(&owned(&owners), &mut cache), expected.snapshot());
+        assert_eq!(world.cached_snapshot(&owned(&homeless), &mut cache), theirs.snapshot());
         // Redacted, not even its owner is sent it.
-        let mut hidden = world.clone();
-        hidden.keep_owned(&homeless);
-        hidden.redact(b);
-        assert_eq!(world.filtered_snapshot(&Owning(Redaction::of([b]), homeless)), hidden.snapshot());
+        let redaction = Redaction::of([b]);
+        let redacted = Shown { redaction: &redaction, ..owned(&homeless) };
+        let hidden = world.shown(&redacted);
+        assert_eq!(hidden.count::<Purse>(), 0);
+        assert_eq!(world.filtered_snapshot(&redacted), hidden.snapshot());
+        assert_eq!(world.cached_snapshot(&redacted, &mut cache), hidden.snapshot());
+        // Whoever looks back at the world is sent everyone's.
+        let back = Shown { owners: None, ..Shown::default() };
+        assert_eq!(world.filtered_snapshot(&back), world.snapshot());
+        assert_eq!(world.cached_snapshot(&back, &mut cache), world.snapshot());
+        assert_eq!(world.shown(&back).snapshot(), world.snapshot());
     }
 
-    struct Rewriting(Rewrites);
-
-    impl SnapshotFilter for Rewriting {
-        fn entity(&self, _: EntityId) -> bool {
-            true
-        }
-        fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-            self.0.component(info, id, bytes)
-        }
-        fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-            self.0.unchanged_column(info)
-        }
-        fn hidden(&self) -> Option<&[EntityId]> {
-            Some(&[])
-        }
-        fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-            self.0.component_key(info, key);
-        }
+    /// Everything, owner-only state and all, but what `rewrites` say.
+    fn rewriting(rewrites: &Rewrites) -> Shown<'_> {
+        Shown { rewrites, owners: None, ..Shown::default() }
     }
 
-    /// `world` as `rewrites` show it, made both ways: as a world, and as the bytes a filter sends
+    /// `world` as `rewrites` show it, made both ways: as a world, and as the bytes sent
     /// (fresh, and through `cache`), held to be the same.
     fn rewritten(world: &World, rewrites: &Rewrites, cache: &mut ViewCache) -> World {
-        let mut shown = world.clone();
-        shown.rewrite(rewrites);
-        let filter = Rewriting(rewrites.clone());
-        assert_eq!(world.filtered_snapshot(&filter), shown.snapshot());
-        assert_eq!(world.cached_snapshot(&filter, cache), shown.snapshot());
+        let shown = world.shown(&rewriting(rewrites));
+        assert_eq!(world.filtered_snapshot(&rewriting(rewrites)), shown.snapshot());
+        assert_eq!(world.cached_snapshot(&rewriting(rewrites), cache), shown.snapshot());
         shown
     }
 
@@ -671,8 +599,6 @@ mod tests {
         let (mut world, a, b) = world();
         let c = world.spawn();
         world.insert(c, Score(3));
-        let schema = world.schema().clone();
-        let info = |name: &str| &schema.components()[schema.index_of_name(name).unwrap()];
         let mut group = Rewrites::default();
         group.show(a, Score(10));
         group.withhold::<Pos>(b);
@@ -686,18 +612,18 @@ mod tests {
         assert_eq!(group.shown::<Score>(a), Some(Some(Score(10))));
         assert_eq!(group.shown::<Pos>(b), Some(None));
         assert_eq!(group.shown::<Score>(b), None);
-        assert!(!group.unchanged_column(info(Score::NAME)) && group.unchanged_column(info(Plan::NAME)));
-        // A viewer's own layer: its `a` as it is, and none of `Plan`.
+        // A viewer's own layer: its `a` as it is, and none of `Purse` but `b`'s.
         let group = Arc::new(group);
         let mut mine = Rewrites::over(group.clone());
         mine.keep::<Score>(a);
-        mine.withhold_all::<Plan>();
+        mine.withhold_all::<Purse>();
+        mine.keep::<Purse>(b);
         let shown = rewritten(&world, &mine, &mut cache);
         assert_eq!(shown.get::<Score>(a), Some(&Score(1)));
         assert_eq!(shown.get::<Pos>(b), None, "what it says nothing of is as the group's");
-        assert_eq!(shown.count::<Plan>(), 0);
+        assert_eq!(shown.iter::<Purse>().map(|(e, p)| (e, p.0)).collect::<Vec<_>>(), [(b, 6)]);
         assert_eq!(mine.shown::<Score>(a), None);
-        assert_eq!(mine.shown::<Plan>(b), Some(None));
+        assert_eq!((mine.shown::<Purse>(a), mine.shown::<Purse>(b)), (Some(None), None));
         // Shown as something else, the bytes through the cache change with it.
         let mut other = Rewrites::default();
         other.show(a, Score(11));
@@ -724,18 +650,15 @@ mod tests {
         let mut second = Rewrites::over(group.clone());
         second.keep::<Score>(a);
         let mut shared = ViewCache::default();
-        world.view_sections(&Rewriting(first.clone()), &mut shared);
+        world.view_sections(&rewriting(&first), &mut shared);
         let mut cache = ViewCache::default();
-        let through = world.shared_snapshot(&Rewriting(first), Some(&shared), &mut cache);
+        let through = world.shared_snapshot(&rewriting(&first), Some(&shared), &mut cache);
         assert_eq!(cache.last(), (columns, 0), "the first is all shared");
-        let mut expected = world.clone();
-        expected.rewrite(&group);
-        assert_eq!(through, expected.snapshot());
+        assert_eq!(through, world.shown(&rewriting(&group)).snapshot());
         let mut cache = ViewCache::default();
-        let through = world.shared_snapshot(&Rewriting(second.clone()), Some(&shared), &mut cache);
-        assert_eq!(cache.last(), (columns - 1, 1), "the second filters its own `Score` alone");
-        let mut expected = world.clone();
-        expected.rewrite(&second);
+        let through = world.shared_snapshot(&rewriting(&second), Some(&shared), &mut cache);
+        assert_eq!(cache.last(), (columns - 1, 1), "the second cuts its own `Score` alone");
+        let expected = world.shown(&rewriting(&second));
         assert_eq!(through, expected.snapshot());
         assert_eq!(expected.get::<Score>(a), Some(&Score(1)));
         assert_eq!(expected.get::<Pos>(b), Some(&Pos(7.0)));
@@ -753,8 +676,7 @@ mod tests {
         let moved = Owners::default().with(HOUSE, old).with(HOUSE, new);
         assert_eq!(moved.of(HOUSE), Some(new));
         assert_eq!(moved, Owners::default().with(HOUSE, new));
-        let mut theirs = world.clone();
-        theirs.keep_owned(&moved);
+        let theirs = world.shown(&Shown { owners: Some(&moved), ..Shown::default() });
         assert_eq!(theirs.iter::<Chest>().map(|(e, c)| (e, *c)).collect::<Vec<_>>(), [(new, Chest(2))]);
         assert_eq!(moved.with(HOUSE, EntityId::NONE).of(HOUSE), None);
     }

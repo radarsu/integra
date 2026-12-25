@@ -710,6 +710,7 @@ pub struct GpuSim {
     step: crate::ComputePipeline,
     draw: crate::ComputePipeline,
     layout: wgpu::BindGroupLayout,
+    counter_layout: wgpu::BindGroupLayout,
     look_layout: wgpu::BindGroupLayout,
     steps: wgpu::Buffer,
     layers: wgpu::Buffer,
@@ -731,6 +732,7 @@ pub struct GpuSim {
     pub sprite_depths: Vec<f32>,
     none: wgpu::TextureView,
     group: Option<wgpu::BindGroup>,
+    counter_group: Option<wgpu::BindGroup>,
     look_group: Option<wgpu::BindGroup>,
     clears: Vec<[u32; 2]>,
     /// This frame's births: staged, then copied into their slots after the clears.
@@ -747,17 +749,17 @@ pub struct GpuSim {
     pub slots: u32,
 }
 
-/// What the step binds (group 0: the steps' uniforms, the layers, the pool, the counters, the
-/// ground grids, the blocks, the depth met), and what the draw reads besides (group 1: the looks,
-/// their rows, what it draws into).
-pub(crate) fn layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::BindGroupLayout) {
+/// What both passes bind (group 0: the steps' uniforms, the layers, the pool, the ground grids, the
+/// blocks, the depth met), and what each reads and writes besides (group 1): the step its counters,
+/// the draw the looks, their rows and what it draws into.
+pub(crate) fn layouts(device: &wgpu::Device) -> [wgpu::BindGroupLayout; 3] {
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
     let storage = |read_only| wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Storage { read_only },
         has_dynamic_offset: false,
         min_binding_size: None,
     };
-    let step = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    let both = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("vfx sim"),
         entries: &[
             entry(
@@ -770,12 +772,10 @@ pub(crate) fn layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Bi
             ),
             entry(1, storage(true)),
             entry(2, storage(false)),
-            entry(3, storage(false)),
-            entry(4, storage(false)),
-            entry(5, storage(true)),
-            entry(6, storage(true)),
+            entry(3, storage(true)),
+            entry(4, storage(true)),
             entry(
-                7,
+                5,
                 wgpu::BindingType::Texture {
                     sample_type: wgpu::TextureSampleType::Depth,
                     view_dimension: wgpu::TextureViewDimension::D2,
@@ -784,11 +784,15 @@ pub(crate) fn layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::Bi
             ),
         ],
     });
+    let counters = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("vfx sim counters"),
+        entries: &[entry(4, storage(false)), entry(5, storage(false))],
+    });
     let looks = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("vfx sim looks"),
         entries: &[entry(0, storage(true)), entry(1, storage(true)), entry(2, storage(false)), entry(3, storage(false))],
     });
-    (step, looks)
+    [both, counters, looks]
 }
 
 impl GpuSim {
@@ -796,7 +800,8 @@ impl GpuSim {
     /// with the renderer's pipelines (`compute`: `Pipelines::vfx_compute`).
     pub(crate) fn new(device: &wgpu::Device, compute: &crate::pipelines::VfxCompute) -> GpuSim {
         let (step, draw) = (compute.step.clone(), compute.draw.clone());
-        let (layout, look_layout) = (compute.layouts.sim.clone(), compute.layouts.looks.clone());
+        let crate::pipelines::VfxComputeLayouts { sim: layout, counters: counter_layout, looks: look_layout, .. } =
+            compute.layouts.clone();
         let buffer =|label, size: u64, usage| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: size.max(16), usage, mapped_at_creation: false });
         let copy = wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let storage_usage = wgpu::BufferUsages::STORAGE | copy;
@@ -817,6 +822,7 @@ impl GpuSim {
             step,
             draw,
             layout,
+            counter_layout,
             look_layout,
             steps: buffer("vfx sim steps", 256 * MAX_STEPS as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             layers: buffer("vfx sim layers", size_of::<VfxSimLayer>() as u64 * layers, storage_usage),
@@ -833,6 +839,7 @@ impl GpuSim {
             sprite_depths: Vec::new(),
             none,
             group: None,
+            counter_group: None,
             look_group: None,
             clears: Vec::new(),
             staging: buffer("vfx sim births", size_of::<VfxSimParticle>() as u64 * POOL as u64, storage_usage),
@@ -932,14 +939,20 @@ impl GpuSim {
                 },
                 wgpu::BindGroupEntry { binding: 1, resource: self.layers.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: self.particles.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.heads.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.fired.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.heights.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.blocks.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.heights.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: self.blocks.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(view) },
             ],
         }));
         if self.look_group.is_none() {
+            self.counter_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("vfx sim counters"),
+                layout: &self.counter_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 4, resource: self.heads.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.fired.as_entire_binding() },
+                ],
+            }));
             self.look_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("vfx sim looks"),
                 layout: &self.look_layout,
@@ -959,7 +972,9 @@ impl GpuSim {
     /// start to the last's end: a frame may run up to [`MAX_STEPS`] of them, more than a frame's
     /// timestamps hold), the draw as `vfx sim draw`.
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, profiler: &crate::timing::Profiler) {
-        let (Some(group), Some(looks)) = (&self.group, &self.look_group) else { return };
+        let (Some(group), Some(counters), Some(looks)) = (&self.group, &self.counter_group, &self.look_group) else {
+            return;
+        };
         if !self.fresh.replace(false) {
             return;
         }
@@ -994,6 +1009,7 @@ impl GpuSim {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("vfx sim"), timestamp_writes: writes });
             pass.set_pipeline(&self.step);
             pass.set_bind_group(0, group, &[256 * k]);
+            pass.set_bind_group(1, counters, &[]);
             pass.dispatch_workgroups(self.dispatched, 1, 1);
         }
         let stamp = profiler.pass("vfx sim draw");

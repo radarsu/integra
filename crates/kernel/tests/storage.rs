@@ -25,6 +25,14 @@ impl Component for B {
     const NAME: &'static str = "test.B";
 }
 
+/// Somebody's own.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Pod, Zeroable, Serialize, Deserialize)]
+#[repr(C)]
+struct Own(u32);
+impl Component for Own {
+    const NAME: &'static str = "test.Own";
+}
+
 /// What a tick said: not state.
 #[derive(Clone, Copy, PartialEq, Debug, Default, Pod, Zeroable, Serialize, Deserialize)]
 #[repr(C)]
@@ -39,8 +47,9 @@ impl Signal for Said {
 fn schema() -> Arc<Schema> {
     Arc::new(
         Schema::builder()
-            .component::<A>(integra_kernel::View::Always)
-            .component::<B>(integra_kernel::View::Always)
+            .component::<A>(View::Always)
+            .component::<B>(View::InSight)
+            .component::<Own>(View::Owner(Ownership::SELF))
             .signal::<Said>()
             .build(),
     )
@@ -242,32 +251,34 @@ fn storage_agrees_with_a_model_and_stays_canonical_under_any_history() {
     }
 }
 
-/// Hides the entities in `hidden` and, for those in `masked`, shows `A` as zero: a view of a
-/// world with what it depends on said ([`SnapshotFilter::hidden`], `component_key`).
+/// A view that hides some entities, redacts others and shows the `A` of some as zero.
+#[derive(Default)]
 struct Mask {
     hidden: Vec<EntityId>,
-    masked: Vec<EntityId>,
+    redaction: Redaction,
+    owners: Owners,
+    rewrites: Rewrites,
 }
 
-impl SnapshotFilter for Mask {
-    fn entity(&self, id: EntityId) -> bool {
-        self.hidden.binary_search(&id).is_err()
-    }
-    fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        if info.name == A::NAME && self.masked.binary_search(&id).is_ok() {
-            return Some(&[0; 4]);
+impl Mask {
+    fn of(hidden: &[EntityId], redacted: &[EntityId], masked: &[EntityId]) -> Mask {
+        let mut mask = Mask {
+            hidden: hidden.to_vec(),
+            redaction: Redaction::of(redacted.iter().copied()),
+            ..Default::default()
+        };
+        for &e in masked {
+            mask.rewrites.show(e, A(0));
         }
-        Some(bytes)
+        mask
     }
-    fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-        info.name != A::NAME || self.masked.is_empty()
-    }
-    fn hidden(&self) -> Option<&[EntityId]> {
-        Some(&self.hidden)
-    }
-    fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-        if info.name == A::NAME {
-            key.extend(self.masked.iter().flat_map(|id| id.0.to_le_bytes()));
+
+    fn shown(&self) -> Shown<'_> {
+        Shown {
+            hidden: &self.hidden,
+            redaction: &self.redaction,
+            owners: Some(&self.owners),
+            rewrites: &self.rewrites,
         }
     }
 }
@@ -288,7 +299,7 @@ fn stamps_follow_every_change_and_what_is_kept_by_them_is_the_full_answer() {
         // A world restored in place from every snapshot `world` passes through, as a client's
         // confirmed world is from every state.
         let mut client = World::new(schema());
-        let mut mask = Mask { hidden: Vec::new(), masked: Vec::new() };
+        let (mut hidden, mut redacted, mut masked) = (Vec::new(), Vec::new(), Vec::new());
         let mut snapshots = Vec::new();
         // The last views cut, with their marks.
         let mut views: Vec<(Vec<u8>, Vec<SectionMark>)> = Vec::new();
@@ -353,11 +364,7 @@ fn stamps_follow_every_change_and_what_is_kept_by_them_is_the_full_answer() {
                 }
                 14 if !alive.is_empty() => {
                     let e = pick(&mut rng, &alive);
-                    let list = if rng.below(2) == 0 { &mut mask.hidden } else { &mut mask.masked };
-                    match list.binary_search(&e) {
-                        Ok(at) => drop(list.remove(at)),
-                        Err(at) => list.insert(at, e),
-                    }
+                    toggle([&mut hidden, &mut redacted, &mut masked][rng.below(3) as usize], e);
                 }
                 _ => {
                     // Reads, and writes of nothing: nothing changes, whatever the stamps say.
@@ -368,8 +375,15 @@ fn stamps_follow_every_change_and_what_is_kept_by_them_is_the_full_answer() {
             assert_eq!(before.untracked(&world), Vec::<&str>::new(), "round {round} step {step}");
 
             let now = world.snapshot();
-            let view = world.cached_snapshot(&mask, &mut cache);
-            assert_eq!(view, world.filtered_snapshot(&mask), "round {round} step {step}: a cached view");
+            let mask = Mask::of(&hidden, &redacted, &masked);
+            let view = world.cached_snapshot(&mask.shown(), &mut cache);
+            assert_eq!(view, world.shown(&mask.shown()).snapshot(), "round {round} step {step}: a cached view");
+            assert_eq!(view, world.filtered_snapshot(&mask.shown()), "round {round} step {step}: a view cut afresh");
+            assert_eq!(
+                world.snapshot_without(&hidden),
+                world.shown(&Shown { hidden: &hidden, owners: None, ..Shown::default() }).snapshot(),
+                "round {round} step {step}: a world without some"
+            );
             // Its marks: where its sections end, and tokens that are the same only for the same
             // bytes, in whichever earlier view of this cache or another's.
             let marks = cache.take_marks(view.as_bytes()).expect("a cached view has its marks");
@@ -377,7 +391,7 @@ fn stamps_follow_every_change_and_what_is_kept_by_them_is_the_full_answer() {
             assert_eq!(marks.len(), 1 + world.schema().components().len(), "the entity list and each column");
             assert_eq!(marks.last().unwrap().end, view.as_bytes().len());
             if step % 7 == 0 {
-                let again = world.cached_snapshot(&mask, &mut cache);
+                let again = world.cached_snapshot(&mask.shown(), &mut cache);
                 assert!(cache.take_marks(&again.as_bytes()[1..]).is_none(), "marks are of the bytes made, no others");
                 assert!(cache.take_marks(again.as_bytes()).is_none(), "and gone once asked for");
             }
@@ -437,18 +451,11 @@ fn restored(snapshot: &Snapshot) -> World {
     world
 }
 
-/// [`Mask`] without the list of whom it hides: a view no [`ViewCache`] keeps anything of.
-struct Unlisted<'a>(&'a Mask);
-
-impl SnapshotFilter for Unlisted<'_> {
-    fn entity(&self, id: EntityId) -> bool {
-        self.0.entity(id)
-    }
-    fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        self.0.component(info, id, bytes)
-    }
-    fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-        self.0.unchanged_column(info)
+/// Put `e` in the list (ascending), or take it out if it is there.
+fn toggle(list: &mut Vec<EntityId>, e: EntityId) {
+    match list.binary_search(&e) {
+        Ok(at) => drop(list.remove(at)),
+        Err(at) => list.insert(at, e),
     }
 }
 
@@ -475,11 +482,11 @@ fn section<'a>(bytes: &'a [u8], marks: &[SectionMark], i: usize) -> &'a [u8] {
     &bytes[if i == 0 { 34 } else { marks[i - 1].end }..marks[i].end]
 }
 
-/// `filter`'s view of `world` cut through `shared` and `cache`, with its marks: the bytes a view
+/// `mask`'s view of `world` cut through `shared` and `cache`, with its marks: the bytes a view
 /// made with no cache at all has, marked where its sections end.
-fn cut(world: &World, filter: &Mask, shared: Option<&ViewCache>, cache: &mut ViewCache) -> (Vec<u8>, Vec<SectionMark>) {
-    let view = world.shared_snapshot(filter, shared, cache);
-    assert_eq!(view, world.filtered_snapshot(filter), "a view through caches is the view");
+fn cut(world: &World, mask: &Mask, shared: Option<&ViewCache>, cache: &mut ViewCache) -> (Vec<u8>, Vec<SectionMark>) {
+    let view = world.shared_snapshot(&mask.shown(), shared, cache);
+    assert_eq!(view, world.shown(&mask.shown()).snapshot(), "a view through caches is the view");
     let marks = cache.take_marks(view.as_bytes()).expect("a cached view has its marks");
     assert!(cache.take_marks(view.as_bytes()).is_none(), "given once");
     assert_eq!(marks.iter().map(|m| m.end).collect::<Vec<_>>(), section_ends(view.as_bytes()));
@@ -505,7 +512,7 @@ fn a_lent_section_has_the_token_its_shared_cache_wrote_it_under() {
     let column = |name: &str| 1 + world.schema().components().iter().position(|c| c.name == name).unwrap();
     let (a, b) = (column(A::NAME), column(B::NAME));
     let columns = world.schema().components().len();
-    let mask = |hidden: &[EntityId], masked: &[EntityId]| Mask { hidden: hidden.to_vec(), masked: masked.to_vec() };
+    let mask = |hidden: &[EntityId], masked: &[EntityId]| Mask::of(hidden, &[], masked);
     // Every token ever seen, with what it was seen on.
     let mut seen: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
     let mut note = |view: &(Vec<u8>, Vec<SectionMark>)| {
@@ -521,7 +528,7 @@ fn a_lent_section_has_the_token_its_shared_cache_wrote_it_under() {
 
     let group = mask(&e[3..], &[]);
     let mut shared = ViewCache::default();
-    world.view_sections(&group, &mut shared);
+    world.view_sections(&group.shown(), &mut shared);
     let (mut one, mut two) = (ViewCache::default(), ViewCache::default());
     // Two viewers of a group: every section is the shared cache's, under its tokens.
     let first = cut(&world, &group, Some(&shared), &mut one);
@@ -530,7 +537,7 @@ fn a_lent_section_has_the_token_its_shared_cache_wrote_it_under() {
     assert_eq!(one.last(), (columns, 0));
     assert_eq!(tokens(&first.1), tokens(&second.1), "a lent section has its lender's token");
     // The shared cache brought up with nothing changed and no snapshot made: the same tokens.
-    world.view_sections(&group, &mut shared);
+    world.view_sections(&group.shown(), &mut shared);
     assert!(shared.take_marks(&first.0).is_none(), "a cache brought up made no snapshot");
     assert_eq!(tokens(&cut(&world, &group, Some(&shared), &mut one).1), tokens(&first.1));
     // A viewer shown a column its own way keeps that one, under a token of its own.
@@ -543,19 +550,19 @@ fn a_lent_section_has_the_token_its_shared_cache_wrote_it_under() {
 
     // The shared cache writes a column again: that column's token is new, in every view.
     world.insert(e[0], B(99));
-    world.view_sections(&group, &mut shared);
+    world.view_sections(&group.shown(), &mut shared);
     let rewritten = cut(&world, &group, Some(&shared), &mut one);
     note(&rewritten);
     assert!(but(&rewritten.1, &first.1, b));
     assert!(but(&cut(&world, &own, Some(&shared), &mut two).1, &masked.1, b));
-    // The world moves on and the shared cache does not: the viewer filters the column itself.
+    // The world moves on and the shared cache does not: the viewer cuts the column itself.
     world.insert(e[0], B(100));
     let alone = cut(&world, &group, Some(&shared), &mut one);
     note(&alone);
     assert_eq!(one.last(), (columns - 1, 1));
     assert!(but(&alone.1, &rewritten.1, b));
     // Kept, then lent again: the shared cache's new token, not the one the viewer wrote under.
-    world.view_sections(&group, &mut shared);
+    world.view_sections(&group.shown(), &mut shared);
     let lent = cut(&world, &group, Some(&shared), &mut one);
     note(&lent);
     assert!(but(&lent.1, &alone.1, b));
@@ -578,14 +585,14 @@ fn a_lent_section_has_the_token_its_shared_cache_wrote_it_under() {
 
     // Another shared cache of the same view: its own tokens for the same bytes.
     let mut other = ViewCache::default();
-    world.view_sections(&group, &mut other);
+    world.view_sections(&group.shown(), &mut other);
     let through_other = cut(&world, &group, Some(&other), &mut one);
     note(&through_other);
     assert!(unlike(&through_other.1, &lent.1) && unlike(&through_other.1, &again.1));
     assert_eq!(through_other.0, lent.0);
     // A shared cache cleared and brought up again: new tokens.
     shared = ViewCache::default();
-    world.view_sections(&group, &mut shared);
+    world.view_sections(&group.shown(), &mut shared);
     let cleared = cut(&world, &group, Some(&shared), &mut one);
     note(&cleared);
     assert!(unlike(&cleared.1, &lent.1) && unlike(&cleared.1, &through_other.1));
@@ -596,26 +603,21 @@ fn a_lent_section_has_the_token_its_shared_cache_wrote_it_under() {
     // A viewer changes sides: its sections are the other side's shared cache's...
     let side = mask(&e[2..3], &[]);
     let mut theirs = ViewCache::default();
-    world.view_sections(&side, &mut theirs);
+    world.view_sections(&side.shown(), &mut theirs);
     let moved = cut(&world, &side, Some(&theirs), &mut one);
     note(&moved);
     assert!(unlike(&moved.1, &cleared.1));
     assert_eq!(tokens(&moved.1), tokens(&cut(&world, &side, Some(&theirs), &mut ViewCache::default()).1));
-    // ...and a shared cache that hides others lends it nothing.
+    // ...and a shared cache that hides others lends it only the columns none of those are in.
     let unfit = cut(&world, &side, Some(&shared), &mut one);
     note(&unfit);
-    assert_eq!(one.last(), (0, columns));
-    assert!(unlike(&unfit.1, &moved.1) && unlike(&unfit.1, &cleared.1));
+    assert_eq!(one.last(), (columns - 2, 2));
+    assert!(unlike(&unfit.1, &moved.1));
+    assert!((0..=columns).all(|i| (unfit.1[i].token == cleared.1[i].token) == (i != 0 && i != a && i != b)));
 
-    // A filter that does not list whom it hides is cut in full and has no marks, nor has the
-    // last marked snapshot any more, the same bytes though it is.
-    let marked = world.shared_snapshot(&group, Some(&shared), &mut one);
-    let unlisted = world.shared_snapshot(&Unlisted(&group), Some(&shared), &mut one);
-    assert_eq!(unlisted, marked);
-    assert!(one.take_marks(marked.as_bytes()).is_none());
-    // Nor has a snapshot whose cache was brought up without one since.
-    let marked = world.shared_snapshot(&group, Some(&shared), &mut one);
-    world.view_sections(&group, &mut one);
+    // A snapshot whose cache was brought up without one since has no marks to give.
+    let marked = world.shared_snapshot(&group.shown(), Some(&shared), &mut one);
+    world.view_sections(&group.shown(), &mut one);
     assert!(one.take_marks(marked.as_bytes()).is_none());
 
     // A clone of the world holds what it does (the same stamps): the shared cache lends it all,
@@ -633,9 +635,9 @@ fn a_lent_section_has_the_token_its_shared_cache_wrote_it_under() {
     assert_eq!(one.last(), (0, columns));
     assert!(unlike(&restored.1, &before.1));
     assert_eq!(restored.0, before.0);
-    world.view_sections(&group, &mut shared);
+    world.view_sections(&group.shown(), &mut shared);
     world.clone_from(&afresh);
-    world.view_sections(&group, &mut shared);
+    world.view_sections(&group.shown(), &mut shared);
     let brought = cut(&world, &group, Some(&shared), &mut one);
     note(&brought);
     assert_eq!(one.last(), (columns, 0));
@@ -648,24 +650,47 @@ fn a_lent_section_has_the_token_its_shared_cache_wrote_it_under() {
 /// two different sections' bytes, in any view of any cache, whenever it was cut.
 #[test]
 fn marks_through_shared_caches_name_the_same_bytes_under_any_history() {
+    #[derive(Default)]
     struct Group {
         hidden: Vec<EntityId>,
+        redacted: Vec<EntityId>,
         masked: Vec<EntityId>,
+        /// Whose `Own` the first of them is sent.
+        first: Option<EntityId>,
         shared: ViewCache,
     }
     struct Viewer {
         group: usize,
         /// Whom it masks its own way, if it does not mask as its group does.
         masked: Option<Vec<EntityId>>,
+        /// Whom it alone does not see.
+        redacted: Option<EntityId>,
+        /// Whose `Own` it is sent.
+        me: Option<EntityId>,
         cache: ViewCache,
         /// The last view it was sent, as a state encoder would keep it.
         last: Option<(Vec<u8>, Vec<SectionMark>)>,
     }
-    fn toggle(list: &mut Vec<EntityId>, e: EntityId) {
-        match list.binary_search(&e) {
-            Ok(at) => drop(list.remove(at)),
-            Err(at) => list.insert(at, e),
+    /// What someone of `group` is shown: masked as the group is, or over it by layers of its own.
+    fn mask(group: &Group, masked: Option<&[EntityId]>, redacted: Option<EntityId>, me: Option<EntityId>) -> Mask {
+        let mut mask = Mask::of(&group.hidden, &group.redacted, &group.masked);
+        mask.redaction = Redaction::of(group.redacted.iter().copied().chain(redacted));
+        mask.owners = Owners::default().with(Ownership::SELF, me.unwrap_or(EntityId::NONE));
+        if let Some(masked) = masked {
+            mask.rewrites = Rewrites::over(Arc::new(mask.rewrites));
+            for &e in group.masked.iter().filter(|e| !masked.contains(e)) {
+                mask.rewrites.keep::<A>(e);
+            }
+            for &e in masked {
+                mask.rewrites.show(e, A(0));
+            }
+            // And of `B` it is sent theirs alone.
+            mask.rewrites.withhold_all::<B>();
+            for &e in masked {
+                mask.rewrites.keep::<B>(e);
+            }
         }
+        mask
     }
     let mut rng = Random::seeded(23);
     // Every token of every view of every round, with the bytes it was first seen on, and whether
@@ -679,20 +704,29 @@ fn marks_through_shared_caches_name_the_same_bytes_under_any_history() {
         let mut spare = World::new(schema());
         let mut alive: Vec<EntityId> = Vec::new();
         let mut snapshots: Vec<Snapshot> = Vec::new();
-        let mut groups: Vec<Group> =
-            (0..3).map(|_| Group { hidden: Vec::new(), masked: Vec::new(), shared: ViewCache::default() }).collect();
+        let mut groups: Vec<Group> = (0..3).map(|_| Group::default()).collect();
         let mut viewers: Vec<Viewer> = (0..6)
-            .map(|v| Viewer { group: v % 2, masked: None, cache: ViewCache::default(), last: None })
+            .map(|v| Viewer {
+                group: v % 2,
+                masked: None,
+                redacted: None,
+                me: None,
+                cache: ViewCache::default(),
+                last: None,
+            })
             .collect();
         for step in 0..160 {
             let pick = |rng: &mut Random, alive: &[EntityId]| alive[rng.below(alive.len() as u32) as usize];
-            match rng.below(28) {
+            match rng.below(32) {
                 0..=2 => {
                     let e = world.spawn();
                     alive.push(e);
                     world.insert(e, A(rng.below(100)));
                     if rng.below(2) == 0 {
                         world.insert(e, B(rng.next_u64()));
+                    }
+                    if rng.below(3) == 0 {
+                        world.insert(e, Own(rng.below(100)));
                     }
                 }
                 3 if !alive.is_empty() => {
@@ -740,6 +774,21 @@ fn marks_through_shared_caches_name_the_same_bytes_under_any_history() {
                 // A cache cleared: a side's, a viewer's.
                 17 => groups[rng.below(3) as usize].shared = ViewCache::default(),
                 18 => viewers[rng.below(6) as usize].cache = ViewCache::default(),
+                // Whom a side redacts, whom a viewer does besides, whose own state it is sent.
+                19 | 20 if !alive.is_empty() => {
+                    let e = pick(&mut rng, &alive);
+                    toggle(&mut groups[rng.below(3) as usize].redacted, e);
+                }
+                21 if !alive.is_empty() => {
+                    let e = pick(&mut rng, &alive);
+                    let viewer = &mut viewers[rng.below(6) as usize];
+                    viewer.redacted = if viewer.redacted.is_none() { Some(e) } else { None };
+                }
+                22 if !alive.is_empty() => {
+                    let e = pick(&mut rng, &alive);
+                    viewers[rng.below(6) as usize].me = Some(e);
+                    groups[rng.below(3) as usize].first = Some(e);
+                }
                 _ => {}
             }
             if step % 16 == 0 {
@@ -748,11 +797,9 @@ fn marks_through_shared_caches_name_the_same_bytes_under_any_history() {
             // Most sides bring their shared cache up to the world, as a server does on a state
             // tick; one left behind lends what it still holds true.
             for group in &mut groups {
-                let filter = Mask { hidden: group.hidden.clone(), masked: group.masked.clone() };
-                match rng.below(32) {
-                    0 | 1 => {}
-                    2 => world.view_sections(&Unlisted(&filter), &mut group.shared),
-                    _ => world.view_sections(&filter, &mut group.shared),
+                if rng.below(16) != 0 {
+                    let mask = mask(group, None, None, group.first);
+                    world.view_sections(&mask.shown(), &mut group.shared);
                 }
             }
             for v in 0..viewers.len() {
@@ -761,8 +808,7 @@ fn marks_through_shared_caches_name_the_same_bytes_under_any_history() {
                     continue;
                 }
                 let group = &groups[viewers[v].group];
-                let masked = viewers[v].masked.clone().unwrap_or_else(|| group.masked.clone());
-                let filter = Mask { hidden: group.hidden.clone(), masked };
+                let mask = mask(group, viewers[v].masked.as_deref(), viewers[v].redacted, viewers[v].me);
                 let mut cache = std::mem::take(&mut viewers[v].cache);
                 // Mostly through its side's shared cache; now and then through none, another
                 // side's, or another viewer's own (which lends what it kept and nothing it was lent).
@@ -773,20 +819,12 @@ fn marks_through_shared_caches_name_the_same_bytes_under_any_history() {
                     3 => Some(&viewers[(v + 1) % 6].cache),
                     _ => Some(&group.shared),
                 };
-                let fresh = world.filtered_snapshot(&filter);
                 let context = format!("round {round} step {step} viewer {v} cut {how}");
-                if how == 4 {
-                    // Cut in full: no marks, whatever the cache made before.
-                    assert_eq!(world.shared_snapshot(&Unlisted(&filter), shared, &mut cache), fresh, "{context}");
-                    assert!(cache.take_marks(fresh.as_bytes()).is_none(), "{context}");
-                    (viewers[v].cache, viewers[v].last) = (cache, None);
-                    continue;
-                }
-                let view = world.shared_snapshot(&filter, shared, &mut cache);
-                assert_eq!(view, fresh, "{context}");
+                let view = world.shared_snapshot(&mask.shown(), shared, &mut cache);
+                assert_eq!(view, world.shown(&mask.shown()).snapshot(), "{context}");
                 if how == 5 {
                     // Brought up without a snapshot since: no marks.
-                    world.view_sections(&filter, &mut cache);
+                    world.view_sections(&mask.shown(), &mut cache);
                     assert!(cache.take_marks(view.as_bytes()).is_none(), "{context}");
                     (viewers[v].cache, viewers[v].last) = (cache, None);
                     continue;
@@ -1064,8 +1102,9 @@ impl Component for ANext {
 fn a_component_of_another_version_makes_another_schema() {
     let next = Arc::new(
         Schema::builder()
-            .component::<ANext>(integra_kernel::View::Always)
-            .component::<B>(integra_kernel::View::Always)
+            .component::<ANext>(View::Always)
+            .component::<B>(View::InSight)
+            .component::<Own>(View::Owner(Ownership::SELF))
             .signal::<Said>()
             .build(),
     );

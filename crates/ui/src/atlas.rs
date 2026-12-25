@@ -6,6 +6,10 @@
 //! ([`Atlas::evict_for`]), and the caller forgets the entries that were on them. So a full atlas
 //! never starts over: what is on screen stays, and only what was let go is drawn again if it
 //! comes back.
+//!
+//! **When what is on screen does not fit, it grows** ([`Atlas::grow`]): twice as tall or as wide,
+//! where everything in it is, up to [`LARGEST`] a side. A large screen draws its pictures at more
+//! texels, so no size chosen beforehand holds every interface.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -50,6 +54,9 @@ pub struct Slot {
 }
 
 const PADDING: u32 = 1;
+/// The most texels a side: what the browsers' WebGL2 devices take, all but a few in a thousand (WebGPU's take twice
+/// that).
+const LARGEST: u32 = 4096;
 /// Changes remembered for partial uploads; a consumer further behind uploads everything.
 const MAX_CHANGES: usize = 128;
 
@@ -120,9 +127,9 @@ impl Atlas {
         self.frame = frame;
     }
 
-    /// `slot` is drawn this frame: its shelf is kept over those drawn less lately.
-    pub(crate) fn touch(&mut self, slot: Slot) {
-        let at = self.shelves.partition_point(|s| s.y <= slot.y);
+    /// Something in row `y` is drawn this frame: its shelf is kept over those drawn less lately.
+    pub(crate) fn touch(&mut self, y: u32) {
+        let at = self.shelves.partition_point(|s| s.y <= y);
         if let Some(shelf) = at.checked_sub(1).map(|i| &mut self.shelves[i]) {
             shelf.used = self.frame;
         }
@@ -134,7 +141,7 @@ impl Atlas {
         debug_assert_eq!(rgba.len(), (w * h * 4) as usize);
         let slot = self.allocate(w, h)?;
         self.write(slot, rgba);
-        self.touch(slot);
+        self.touch(slot.y);
         Some(slot)
     }
 
@@ -162,7 +169,7 @@ impl Atlas {
 
     fn allocate(&mut self, w: u32, h: u32) -> Option<Slot> {
         let (pw, ph) = (w + PADDING, h + PADDING);
-        if !self.holds(w, h) {
+        if pw > self.width {
             return None;
         }
         // The shortest shelf it fits on, wasting at most a third of the shelf's height.
@@ -199,9 +206,37 @@ impl Atlas {
         Some(Slot { x: 0, y, w, h })
     }
 
-    /// Whether a `w` × `h` image fits in the atlas at all (if there is room).
+    /// Whether a `w` × `h` image fits in the atlas at all, however large it grows.
     pub(crate) fn holds(&self, w: u32, h: u32) -> bool {
-        w + PADDING <= self.width && h + PADDING <= self.height
+        w.max(h) + PADDING <= LARGEST
+    }
+
+    /// Grow, as nothing can be let go of for a `w` × `h` image ([`Atlas::evict_for`]): twice as
+    /// tall, or as wide where it is narrower than tall or the image is wider than it. What is in
+    /// it stays at its texels: returns what a texture coordinate of before is to be multiplied by.
+    /// None when it is as large as it gets, or no size would hold the image.
+    pub(crate) fn grow(&mut self, w: u32, h: u32) -> Option<[f32; 2]> {
+        if !self.holds(w, h) || self.width == LARGEST && self.height == LARGEST {
+            return None;
+        }
+        let wider = w + PADDING > self.width || self.width < self.height;
+        let row = self.width as usize * 4;
+        if wider {
+            self.width *= 2;
+            let mut pixels = vec![0; self.pixels.len() * 2];
+            for (from, to) in self.pixels.chunks_exact(row).zip(pixels.chunks_exact_mut(row * 2)) {
+                to[..row].copy_from_slice(from);
+            }
+            self.pixels = pixels;
+        } else {
+            self.height *= 2;
+            self.pixels.resize(self.pixels.len() * 2, 0);
+        }
+        // No part of it is what a consumer uploaded.
+        self.revision += 1;
+        self.changes.clear();
+        self.forgotten = self.revision;
+        Some(if wider { [0.5, 1.0] } else { [1.0, 0.5] })
     }
 
     /// Make room for a `w` × `h` image ([`Atlas::insert`] found none): let go of the shelves
@@ -211,7 +246,7 @@ impl Atlas {
     /// it.
     pub(crate) fn evict_for(&mut self, w: u32, h: u32) -> Option<Vec<[u32; 2]>> {
         let ph = h + PADDING;
-        if !self.holds(w, h) {
+        if w + PADDING > self.width {
             return None;
         }
         // Runs of neighbouring shelves none of which was drawn this frame (the free rows below the
@@ -260,8 +295,13 @@ impl Atlas {
 
     /// Texture coordinates of a slot: `[u0, v0, u1, v1]`.
     pub(crate) fn uv(&self, slot: Slot) -> [f32; 4] {
+        self.uv_at([slot.x as f32, slot.y as f32], [slot.w as f32, slot.h as f32])
+    }
+
+    /// Texture coordinates of `size` texels from `at`.
+    pub(crate) fn uv_at(&self, at: [f32; 2], size: [f32; 2]) -> [f32; 4] {
         let (w, h) = (self.width as f32, self.height as f32);
-        [slot.x as f32 / w, slot.y as f32 / h, (slot.x + slot.w) as f32 / w, (slot.y + slot.h) as f32 / h]
+        [at[0] / w, at[1] / h, (at[0] + size[0]) / w, (at[1] + size[1]) / h]
     }
 }
 
@@ -271,6 +311,31 @@ mod tests {
 
     fn image(w: u32, h: u32, v: u8) -> Vec<u8> {
         vec![v; (w * h * 4) as usize]
+    }
+
+    #[test]
+    fn it_grows_the_shorter_way_and_keeps_every_texel_where_it_was() {
+        let mut atlas = Atlas::new(1024);
+        let slot = atlas.insert(1000, 600, &image(1000, 600, 7)).expect("room");
+        let before = atlas.revision();
+        let sizes: Vec<_> = std::iter::from_fn(|| {
+            let scale = atlas.grow(8, 8)?;
+            Some((scale, atlas.width(), atlas.height()))
+        })
+        .collect();
+        let (taller, wider) = ([1.0, 0.5], [0.5, 1.0]);
+        assert_eq!(sizes, [(taller, 1024, 2048), (wider, 2048, 2048), (taller, 2048, 4096), (wider, 4096, 4096)]);
+        assert_eq!(atlas.changed_since(before), None, "all of it is to be uploaded");
+        for y in 0..4096 {
+            for x in 0..4096 {
+                let inside = x < slot.w && y < slot.h;
+                assert_eq!(atlas.pixels()[((y * 4096 + x) * 4) as usize], if inside { 7 } else { 0 }, "{x}, {y}");
+            }
+        }
+        // As wide as an image needs, first.
+        let mut atlas = Atlas::new(64);
+        assert_eq!((atlas.grow(100, 8), atlas.width(), atlas.height()), (Some(wider), 128, 64));
+        assert_eq!(atlas.grow(LARGEST, 1), None, "no size holds it");
     }
 
     #[test]
@@ -285,7 +350,7 @@ mod tests {
             })
             .collect();
         atlas.begin_frame(5);
-        atlas.touch(slots[0]);
+        atlas.touch(slots[0].y);
         assert_eq!(atlas.insert(40, 15, &image(40, 15, 9)), None, "full");
         // The shelf drawn least lately (the second: the first was drawn this frame) goes.
         let gone = atlas.evict_for(40, 15).expect("room made");

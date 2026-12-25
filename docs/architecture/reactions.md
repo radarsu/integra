@@ -48,6 +48,13 @@ queries ─► influence (effects and tags on a body) · ground_at / air_at / bl
   that says so and one that says nothing and compare every tick's hash, and the game's ask every
   level's ground at every height wherever it is called plain
   (`matter::ground_the_elements_call_plain_is_bare_and_dry_wherever_it_is_asked`).
+- **What a tick costs is what the field holds.** The chunks as read are kept with the world outside its
+  state, in coordinate order in one list, each with a bit for every cell that holds something, and a tick
+  reads again only the chunks that changed: a look through the field goes from bit to bit. The rule for a
+  stimulus and what a layer holds is one read of a table made once from the rule file. A body in no
+  status, or whose statuses are not due, costs a comparison. A field of any size and a line of sight of
+  any length are safe to ask about: cells end some hundred thousand kilometres out, and a line to nowhere
+  is no line.
 - **Crashes are data too.** How a prop ends (smashed by an impact, burnt through, struck out of the
   air by a projectile) is one function in the game (`crash`) reading the prop kind's data; what it
   held, and what struck it, are applied as stimuli where it broke and on the ground below, so the

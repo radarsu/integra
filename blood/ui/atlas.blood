@@ -5,6 +5,10 @@
 /// one drawn this frame) are let go, as few as make room ([[Atlas.evict_for]]), and the caller forgets
 /// what was on them. So a full atlas never starts over: what is on screen stays, and only what was let
 /// go is drawn again if it comes back.
+///
+/// When what is on screen does not fit, it grows ([[Atlas.grow]]): twice as tall or as wide, where
+/// everything in it is, up to [[LARGEST]] a side. A large screen draws its pictures at more texels, so no
+/// size chosen beforehand holds every interface.
 namespace ig.ui
 
 /// The picture a [[Paint]] samples: premultiplied RGBA8, sRGB-encoded, rows top to bottom. Glyphs are
@@ -46,6 +50,9 @@ priv struct Shelf {
 }
 
 priv const PADDING: u32 = 1
+/// The most texels a side: what the browsers' WebGL2 devices take, all but a few in a thousand (WebGPU's take twice
+/// that).
+priv const LARGEST: u32 = 4096
 /// Changes remembered for uploads of a part; whoever is further behind uploads everything.
 priv const MAX_CHANGES: u64 = 128
 
@@ -79,13 +86,13 @@ priv fn Atlas.changed(mut atlas: Atlas, slot: Slot) {
     atlas.changes.push(.{ revision: atlas.revision, slot })
 }
 
-/// `slot` is drawn this frame: its shelf is kept over those drawn less lately.
-@inline
-pub fn Atlas.touch(mut atlas: Atlas, slot: Slot) {
+/// Something in row `y` is drawn this frame: its shelf is kept over those drawn less lately.
+@inline(always)
+pub fn Atlas.touch(mut atlas: Atlas, y: u32) {
     let (from, to) = (0u64, atlas.shelves.len())
     while from < to {
         let middle = (from + to) / 2
-        if atlas.shelves[middle].y <= slot.y { from = middle + 1 } else { to = middle }
+        if atlas.shelves[middle].y <= y { from = middle + 1 } else { to = middle }
     }
     if from > 0 { atlas.shelves[from - 1].used = atlas.frame }
 }
@@ -94,7 +101,7 @@ pub fn Atlas.touch(mut atlas: Atlas, slot: Slot) {
 pub fn Atlas.insert(mut atlas: Atlas, w: u32, h: u32, rgba: [u8]) -> Option<Slot> {
     let slot = atlas.allocate(w, h)?
     atlas.write_rows(slot, 0, h, rgba)
-    atlas.touch(slot)
+    atlas.touch(slot.y)
     .Some(slot)
 }
 
@@ -112,8 +119,8 @@ pub fn Atlas.write_rows(mut atlas: Atlas, slot: Slot, from: u32, to: u32, rgba: 
 }
 
 priv fn Atlas.allocate(mut atlas: Atlas, w: u32, h: u32) -> Option<Slot> {
-    if !atlas.holds(w, h) { return .None }
     let (wide, tall) = (w + PADDING, h + PADDING)
+    if wide > atlas.width { return .None }
     // The shortest shelf it fits on, wasting at most a third of the shelf's height.
     let best: Option<u64> = .None
     for i in 0..atlas.shelves.len() {
@@ -156,8 +163,34 @@ priv fn Atlas.end(atlas: Atlas) -> u32 {
     s.y + s.height
 }
 
-/// Whether a picture `w` by `h` fits in the atlas at all, were it empty.
-pub fn Atlas.holds(atlas: Atlas, w: u32, h: u32) -> bool { w + PADDING <= atlas.width && h + PADDING <= atlas.height }
+/// Whether a picture `w` by `h` fits in an atlas at all, however large it grows.
+pub fn Atlas.holds(_atlas: Atlas, w: u32, h: u32) -> bool { std.num.max(w, h) + PADDING <= LARGEST }
+
+/// Grows, as nothing can be let go of for a picture `w` by `h` ([[Atlas.evict_for]]): twice as tall, or as
+/// wide where it is narrower than tall or the picture is wider than it. What is in it stays at its texels:
+/// returns what a corner as a share of the atlas before is to be multiplied by, across and down. None when it
+/// is as large as it gets, or no size would hold the picture.
+pub fn Atlas.grow(mut atlas: Atlas, w: u32, h: u32) -> Option<ig.math.Vec2> {
+    if !atlas.holds(w, h) || (atlas.width == LARGEST && atlas.height == LARGEST) { return .None }
+    let wider = w + PADDING > atlas.width || atlas.width < atlas.height
+    let row = (atlas.width * 4).to_u64()
+    let pixels: Vec<u8> = Vec.filled(atlas.pixels.len() * 2, 0)
+    if wider {
+        atlas.width *= 2
+        for y in 0..atlas.height.to_u64() {
+            std.slice.copy_from(mut pixels[y * row * 2..y * row * 2 + row], atlas.pixels[y * row..y * row + row])
+        }
+    } else {
+        atlas.height *= 2
+        std.slice.copy_from(mut pixels[0..atlas.pixels.len()], atlas.pixels)
+    }
+    atlas.pixels = pixels
+    // No part of it is what whoever uploaded it has.
+    atlas.revision += 1
+    atlas.changes.clear()
+    atlas.forgotten = atlas.revision
+    .Some(if wider { ig.math.vec2(0.5, 1.0) } else { ig.math.vec2(1.0, 0.5) })
+}
 
 /// Rows of an atlas let go of, `top..bottom`.
 @derive(Copy, Eq, Show)
@@ -167,7 +200,7 @@ pub struct Rows { pub top: u32, pub bottom: u32 }
 /// one drawn this frame, as few rows of them together (with the free rows below the last) as hold it.
 /// Returns the rows let go, whose pictures are gone; none when nothing can be let go that would hold it.
 pub fn Atlas.evict_for(mut atlas: Atlas, w: u32, h: u32) -> Option<Vec<Rows>> {
-    if !atlas.holds(w, h) { return .None }
+    if w + PADDING > atlas.width { return .None }
     let tall = h + PADDING
     // Of the neighbouring shelves none of which was drawn this frame, tall enough together (the free
     // rows below the last being one more, never drawn): those drawn least lately (by their latest), the
@@ -221,4 +254,10 @@ pub fn Atlas.evict_for(mut atlas: Atlas, w: u32, h: u32) -> Option<Vec<Rows>> {
 pub fn Atlas.uv(atlas: Atlas, s: Slot) -> ig.math.Vec4 {
     let (w, h) = (atlas.width.to_f32(), atlas.height.to_f32())
     vec4(s.x.to_f32() / w, s.y.to_f32() / h, (s.x + s.w).to_f32() / w, (s.y + s.h).to_f32() / h)
+}
+
+/// The corners `uv` of an atlas that grew, by what [[Atlas.grow]] returned.
+@inline(always)
+priv fn regrown(uv: ig.math.Vec4, by: ig.math.Vec2) -> ig.math.Vec4 {
+    vec4(uv.x * by.x, uv.y * by.y, uv.z * by.x, uv.w * by.y)
 }

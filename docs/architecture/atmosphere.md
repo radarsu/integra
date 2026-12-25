@@ -28,6 +28,11 @@ Outdoors { time, atmosphere, clouds, fog, grade }
   keeps its uniform-only gradient sky and analytic haze and mist, with colours the CPU model
   derives, so both tiers agree on the light. Without an `Air` (`Sky::air`: a studio, a portrait)
   the sky is the gradient on every tier.
+- **Shafts are looked up finer than the grid is cut.** A froxel far off is metres deep, a post's shaft
+  a hand's breadth: the key light's shadow is looked up at 128 places along each column
+  (`SHAFT_LOOKUPS`) and averaged over its slices, once where a slice hides next to nothing. One
+  lookup a slice left dark smudges hanging in the mist. Nothing leans on the frame before, so a
+  shaft neither trails nor shimmers.
 - **An imported sky.** `Renderer::set_sky_panorama` (`panorama.rs`) takes an equirectangular
   RGB9E5 panorama in linear light into the sky view's binding on `High` (other tiers refuse it):
   it is the sky and the sharp part of reflections, its diffuse light is projected once at upload

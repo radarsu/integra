@@ -205,6 +205,12 @@ fn shattered() {
 /// A sloping field with a pond, and balls inside the solids traced exactly.
 struct Town;
 
+/// The field's height at a sample.
+fn field(i: usize, j: usize) -> f32 {
+    let (x, z) = (-24.0 + i as f32 * 1.5, -18.0 + j as f32 * 1.5);
+    0.04 * x - 0.03 * z + if x > 8.0 { 0.2 * (x - 8.0) } else { 0.0 }
+}
+
 impl Surroundings for Town {
     fn meet(&self, solid: u32, o: [f32; 3], d: [f32; 3]) -> Option<(f32, [f32; 3])> {
         let s = solid as f32;
@@ -214,9 +220,6 @@ impl Surroundings for Town {
         if off > 1.0 { return None }
         let t = along - (1.0 - off).sqrt();
         Some((t, [t * d[0] - c[0], t * d[1] - c[1], t * d[2] - c[2]]))
-    }
-    fn height(&self, x: f32, z: f32) -> f32 {
-        0.04 * x - 0.03 * z + if x > 8.0 { 0.2 * (x - 8.0) } else { 0.0 }
     }
     fn water(&self, x: f32, z: f32) -> Option<f32> {
         (x < -5.0 && z > 5.0).then_some(0.1)
@@ -261,9 +264,7 @@ pub fn town(r: &mut Lcg) -> (Vec<Solid>, Vec<Pane>, Vec<Room>, Heights) {
 fn baked() {
     let mut r = Lcg(53);
     let (solids, panes, rooms, heights) = town(&mut r);
-    let mut tracer = Tracer::new(solids.clone(), panes, rooms, heights, |i, j| {
-        Town.height(-24.0 + i as f32 * 1.5, -18.0 + j as f32 * 1.5)
-    }, 0.3);
+    let mut tracer = Tracer::new(solids.clone(), panes, rooms, heights, field, 0.3);
     let mut h = H::new();
     for _ in 0..400 {
         let p = [r.signed() * 15.0, r.unit() * 3.0, r.signed() * 11.0];
@@ -303,7 +304,10 @@ fn baked() {
         steps += 1;
     }
     let set = probing.finish();
-    println!("{} surfels, {} probes, {} fills, rays {}", set.surfels.len(), set.probes.len(), set.fills.len(), tracer.rays);
+    println!(
+        "{} surfels, {} probes, {} fills, {} walls, rays {}",
+        set.surfels.len(), set.probes.len(), set.fills.len(), set.walls.len(), tracer.rays,
+    );
     let mut h = H::new();
     for s in &set.surfels {
         h.floats(&s.albedo);
@@ -315,6 +319,8 @@ fn baked() {
         h.bytes(&s.probe.to_le_bytes());
         h.floats(&[s.fill]);
     }
+    h.done("surfels");
+    let mut h = H::new();
     for p in &set.probes {
         for ray in p.rays {
             h.bytes(&ray.to_le_bytes());
@@ -324,6 +330,12 @@ fn baked() {
         h.bytes(&p.to_le_bytes());
     }
     h.done("probes");
+    let mut h = H::new();
+    for w in &set.walls {
+        h.bytes(bytemuck::cast_slice(&w.cell));
+        h.bytes(&w.at);
+    }
+    h.done("walls");
 }
 
 /// A body of three bones, `count` triangles of it.

@@ -59,8 +59,8 @@ impl Dressed {
         self.reaction.update(dt, &self.react);
         self.reaction.apply(&self.rig, &mut self.pose, &self.react);
         self.sway.update(dt, [going.velocity[0], going.vertical_speed, going.velocity[1]], 0.1, &self.sways);
-        let (layer, set) = (&self.layer, &self.set);
-        self.sway.apply(&self.rig, &mut self.pose, &self.sways, |b| 1.0 - layer.weight(b, set));
+        let owned = self.layer.weights(&self.set);
+        self.sway.apply(&self.rig, &mut self.pose, &self.sways, |b| 1.0 - owned[b]);
         self.parts.joints(&self.pose, &mut self.bent.animated);
         if i % 60 == 30 {
             let way = V3::new(shift.sin(), 0.0, shift.cos());

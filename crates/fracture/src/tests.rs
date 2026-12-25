@@ -382,3 +382,47 @@ fn a_mesh_of_two_shells_breaks_each_closed() {
     }
 }
 
+
+/// Sites as unkindly placed as they come: on a lattice (eight cells to a corner), a hair off one,
+/// in a row, two by two in one place, on the box's own corners and faces, and outside it.
+fn unkind(kind: usize, lo: Vec3, hi: Vec3, r: &mut integra_math::random::Rng) -> Sites {
+    let hair = if kind == 1 { 2e-6 } else { 0.0 };
+    let mut shares: Vec<[f32; 3]> = Vec::new();
+    for i in 0..27 {
+        let step = [i % 3, i / 3 % 3, i / 9];
+        let share = std::array::from_fn(|a| match kind {
+            0 | 1 => (step[a] as f32 + 0.5) / 3.0 + r.range(-1.0, 1.0) * hair,
+            2 => (i as f32 + 0.5) / 27.0,
+            3 if i % 2 == 1 => shares[i - 1][a],
+            3 => r.range(0.0, 1.0),
+            4 => step[a] as f32 * 0.5,
+            _ => r.range(-0.6, 1.6),
+        });
+        shares.push(share);
+    }
+    let (lo, hi) = (lo.into_array(), hi.into_array());
+    Sites::of(shares.iter().map(|s| std::array::from_fn(|a| lo[a] + (hi[a] - lo[a]) * s[a])))
+}
+
+#[test]
+fn however_its_sites_lie_a_region_breaks_into_closed_pieces_that_fill_it() {
+    let mut r = integra_math::random::Rng::seeded(77);
+    let mut fracturer = Fracturer::new();
+    for round in 0..600 {
+        // From a plank to a wall, some of them cut.
+        let deep = if round % 5 == 0 { 0.02 } else { r.range(0.05, 4.0) };
+        let half = Vec3::new(r.range(0.05, 4.0), r.range(0.05, 4.0), deep) * 0.5;
+        let cuts: Vec<Plane> = (0..round % 4)
+            .map(|_| Plane { normal: Vec3::from_array(r.direction()), offset: r.range(0.0, 0.4) * half.length() })
+            .collect();
+        let region = Region::of_planes((-half).into_array(), half.into_array(), &cuts);
+        let f = fracturer.hull(&region, &unkind(round % 6, -half, half, &mut r), broken);
+        let total: f32 = f.fragments.iter().map(|g| g.volume).sum();
+        assert!((total - region.volume()).abs() <= 1e-3 * region.volume(), "round {round}: {total} of {}", region.volume());
+        // What a piece's faces enclose is the same from anywhere, to rounding.
+        let least = 1e-6 * half.length().powi(3);
+        for (k, g) in f.fragments.iter().enumerate() {
+            assert!((enclosed(&f, k) - g.volume).abs() < 1e-3 * g.volume + least, "round {round}, piece {k} is closed");
+        }
+    }
+}

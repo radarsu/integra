@@ -251,6 +251,7 @@ impl<C> Schedule<C> {
             }
             (system.run)(world, input);
         }
+        world.settle();
         world.tick += 1;
     }
 
@@ -315,6 +316,7 @@ impl<C> Schedule<C> {
             (system.run)(world, input);
             after(index, world);
         }
+        world.settle();
         world.tick += 1;
     }
 }

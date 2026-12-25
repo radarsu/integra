@@ -15,7 +15,7 @@ struct Post {
     grade: vec4<f32>,
     // rgb: white-balance multipliers, w: 1 for linear tone mapping
     balance: vec4<f32>,
-    // x: projection[0][0], y: projection[1][1], z: AO radius in metres, w: AO intensity
+    // x: projection[0][0], y: projection[1][1], z: AO radius in metres
     ao: vec4<f32>,
     // The impression of speed (`Speed`). x: amount, yz: focus (uv), w: speed lines
     speed: vec4<f32>,
@@ -87,127 +87,6 @@ fn vs_canvas(@builtin(vertex_index) index: u32) -> FullOut {
     var out = full_vertex(index);
     out.clip.y = -out.clip.y;
     return out;
-}
-
-// ---- ambient occlusion --------------------------------------------------------------------------
-
-fn view_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    return vec3<f32>(ndc.x * depth / post.ao.x, ndc.y * depth / post.ao.y, -depth);
-}
-
-// Scalable ambient obscurance (McGuire et al.): samples on a spiral around the pixel, each
-// occluding by how far it rises above the tangent plane, falling off with distance.
-@fragment
-fn fs_ssao(in: FullOut) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(tex_a));
-    let pixel = vec2<i32>(in.clip.xy);
-    let g = textureLoad(tex_a, pixel, 0);
-    let depth = g.w;
-    if (depth > 900.0) {
-        return vec4<f32>(1.0, depth, 1.0, 1.0);
-    }
-    let n = normalize(g.xyz);
-    let p = view_position(in.uv, depth);
-    // A 4×4 pattern, which the 4×4 blur afterwards averages away exactly.
-    let cell = vec2<u32>(pixel) % vec2<u32>(4u);
-    let bayer = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
-    let dither = bayer[cell.y * 4u + cell.x] / 16.0;
-    let contact = contact_shadow(p, n, depth, size, dither);
-    if (post.contact_fade.w < 0.5) {
-        return vec4<f32>(1.0, depth, contact, 1.0);
-    }
-    // Radius in pixels at this depth, capped (with the world radius shrunk to match) so
-    // close-ups stay cheap and local.
-    let full_px = post.ao.z * post.ao.y * 0.5 * f32(size.y) / depth;
-    let radius_px = min(full_px, 48.0);
-    let radius = post.ao.z * radius_px / max(full_px, 1e-4);
-    if (radius_px < 1.0) {
-        return vec4<f32>(1.0, depth, contact, 1.0);
-    }
-    let noise = dither * 6.2831853;
-    let count = 12;
-    var sum = 0.0;
-    let r2 = radius * radius;
-    for (var i = 0; i < count; i = i + 1) {
-        let alpha = (f32(i) + 0.5) / f32(count);
-        let angle = alpha * 6.2831853 * 3.0 + noise;
-        let h = radius_px * alpha;
-        let offset = vec2<f32>(cos(angle), sin(angle)) * h;
-        let q_pixel = clamp(vec2<i32>(in.clip.xy + offset), vec2<i32>(0), size - 1);
-        let q_depth = textureLoad(tex_a, q_pixel, 0).w;
-        let q_uv = (vec2<f32>(q_pixel) + 0.5) / vec2<f32>(size);
-        let q = view_position(q_uv, q_depth);
-        let v = q - p;
-        let vv = dot(v, v);
-        let vn = dot(v, n);
-        let f = max(r2 - vv, 0.0) / r2;
-        sum = sum + f * f * f * max((vn - 0.003 * depth) / (vv + 0.01 * r2), 0.0) * radius;
-    }
-    let ao = clamp(1.0 - sum * post.ao.w * 2.0 / f32(count), 0.0, 1.0);
-    return vec4<f32>(ao, depth, contact, 1.0);
-}
-
-// Steps of a contact shadow's march.
-const CONTACT_STEPS: i32 = 12;
-
-// Contact shadows: how much of the sun reaches view-space point `p` (normal `n`, `depth` metres
-// away) past what the prepass's depth holds between it and the sun, a short march away (`post.contact`):
-// 1 lit, 0 shadowed. A sample nearer the eye than the ray, by no more than a depth sample's
-// thickness, blocks it; the march starts a step off the surface, `dither` of a step further.
-fn contact_shadow(p: vec3<f32>, n: vec3<f32>, depth: f32, size: vec2<i32>, dither: f32) -> f32 {
-    let toward = post.contact.xyz;
-    let length = post.contact.w;
-    let fade = 1.0 - smoothstep(post.contact_fade.x, post.contact_fade.y, depth);
-    // Facing away from the sun, the surface's own shading is dark already.
-    if (length <= 0.0 || fade <= 0.0 || dot(n, toward) <= 0.0) {
-        return 1.0;
-    }
-    // Off the surface by about a half-resolution pixel's footprint, so it does not shadow itself.
-    let pixel_m = 2.0 * depth / (post.ao.y * f32(size.y));
-    let start = p + n * pixel_m;
-    let step = length / f32(CONTACT_STEPS);
-    let bias = pixel_m + 0.002 * depth;
-    for (var i = 0; i < CONTACT_STEPS; i = i + 1) {
-        let q = start + toward * step * (f32(i) + dither);
-        if (q.z > -0.05) {
-            break;
-        }
-        let ndc = vec2<f32>(q.x * post.ao.x / -q.z, q.y * post.ao.y / -q.z);
-        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
-            break;
-        }
-        let seen = textureLoad(tex_a, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - 1), 0).w;
-        let behind = -q.z - seen;
-        if (behind > bias && behind < post.contact_fade.z + bias) {
-            // Softer the further along the march it is blocked.
-            let along = (f32(i) + dither) / f32(CONTACT_STEPS);
-            return 1.0 - fade * (1.0 - along * along);
-        }
-    }
-    return 1.0;
-}
-
-// 4×4 depth-aware box blur of the AO: removes the rotation pattern, keeps silhouettes.
-@fragment
-fn fs_ao_blur(in: FullOut) -> @location(0) vec4<f32> {
-    let size = vec2<i32>(textureDimensions(tex_a));
-    let pixel = vec2<i32>(in.clip.xy);
-    let center = textureLoad(tex_a, pixel, 0);
-    var sum = vec2<f32>(0.0);
-    var weight = 0.0;
-    for (var y = -2; y < 2; y = y + 1) {
-        for (var x = -2; x < 2; x = x + 1) {
-            let t = textureLoad(tex_a, clamp(pixel + vec2<i32>(x, y), vec2<i32>(0), size - 1), 0);
-            let w = max(0.0, 1.0 - abs(t.g - center.g) / (0.04 * center.g + 0.02));
-            sum = sum + t.rb * w;
-            weight = weight + w;
-        }
-    }
-    // Ambient occlusion and contact shadows alike.
-    let blurred = select(center.rb, sum / weight, weight > 0.0);
-    return vec4<f32>(blurred.x, center.g, blurred.y, 1.0);
 }
 
 // ---- bloom --------------------------------------------------------------------------------------

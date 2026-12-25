@@ -1,6 +1,6 @@
 //! What `kernel/world_bench.blood` measures, on the Rust kernel: the same world, the same work.
 use bytemuck::{Pod, Zeroable};
-use integra_kernel::{Component, ComponentInfo, EntityId, Owners, Redaction, Schedule, Schema, SnapshotFilter, TickInput, View, ViewCache, World};
+use integra_kernel::{Component, EntityId, Owners, Redaction, Schedule, Schema, Shown, TickInput, View, ViewCache, World};
 use serde::{Deserialize, Serialize};
 use std::{hint::black_box, sync::Arc, time::Instant};
 
@@ -89,18 +89,9 @@ fn measure(name: &str, mut work: impl FnMut()) {
 /// A view that hides a tenth of the entities, redacts a fifth and shows the purse of one.
 struct Seen { hidden: Vec<EntityId>, redaction: Redaction, owners: Owners }
 
-impl SnapshotFilter for Seen {
-    fn entity(&self, id: EntityId) -> bool { self.hidden.binary_search(&id).is_err() }
-    fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        (self.redaction.keeps(info, id) && self.owners.keeps(info, id)).then_some(bytes)
-    }
-    fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-        self.redaction.unchanged_column(info) && self.owners.unchanged_column(info)
-    }
-    fn hidden(&self) -> Option<&[EntityId]> { Some(&self.hidden) }
-    fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-        self.redaction.component_key(info, key);
-        self.owners.component_key(info, key);
+impl Seen {
+    fn shown(&self) -> Shown<'_> {
+        Shown { hidden: &self.hidden, redaction: &self.redaction, owners: Some(&self.owners), ..Shown::default() }
     }
 }
 
@@ -125,10 +116,10 @@ fn views(name: &str, sides: u64) {
         let of_sides: Vec<Seen> = (0..sides).map(|s| seen(s, round, 0)).collect();
         let seen: Vec<Seen> = (0..64).map(|v| seen(if sides > 0 { v % sides } else { v }, round, v)).collect();
         let at = Instant::now();
-        for (side, cache) in of_sides.iter().zip(&mut shared) { w.view_sections(side, cache); }
+        for (side, cache) in of_sides.iter().zip(&mut shared) { w.view_sections(&side.shown(), cache); }
         for (v, (seen, cache)) in seen.iter().zip(&mut caches).enumerate() {
             let shared = (sides > 0).then(|| &shared[v % sides.max(1) as usize]);
-            black_box(w.shared_snapshot(seen, shared, cache));
+            black_box(w.shared_snapshot(&seen.shown(), shared, cache));
         }
         least = least.min(at.elapsed().as_nanos() as f64 / 64.0);
     }

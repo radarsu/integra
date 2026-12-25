@@ -1,10 +1,13 @@
 // Impostors (impostor.rs), `High` only: a prop drawn far off as one camera-facing card that
 // looks its baked frames up. Each impostor has an atlas of frames on a hemi-octahedral grid
 // (IMPOSTOR_FRAMES across) of the prop seen from above the horizon: albedo and coverage in one
-// texture, its normal (octahedral), its depth across its bounding sphere and its baked occlusion
-// in the other. A fragment blends the four frames nearest the way it is seen from, each looked up
-// where the eye's ray crosses that frame's plane, and is lit as any surface (sun, sky, its
-// shadow, the atmosphere's fog), at the depth its frame gives.
+// texture; in the other its normal (octahedral, as the frame sees it: its right, its up, towards
+// its eye), its depth across its bounding sphere, and its baked occlusion with whether it is a leaf
+// (`bake_output`). Both are empty where no prop is, so what a texel holds is already weighed by its
+// coverage, whatever filtering or level it is read through.
+// A fragment blends the four frames nearest the way it is seen from, each looked up where the
+// eye's ray crosses that frame's plane at the level whose texels are a pixel wide, and is lit as
+// any surface (sun, sky, its shadow, the atmosphere's fog), at the depth its frame gives.
 //
 // The quad's four vertices carry the prop's bounding sphere (position: its centre; params.z: its
 // radius) and their corner (params.xy); its instances are the prop's own (`MeshInstance`), the
@@ -12,6 +15,8 @@
 // dither its meshes dissolve through, so that in the hand-over each pixel is one or the other.
 
 const IMPOSTOR_FRAMES: f32 = 8.0;
+// The atlas's coarsest level (impostor.rs `IMPOSTOR_LEVELS`, less one).
+const IMPOSTOR_COARSEST: f32 = 3.0;
 
 @group(1) @binding(0) var impostor_albedo: texture_2d<f32>;
 @group(1) @binding(1) var impostor_normal: texture_2d<f32>;
@@ -84,24 +89,34 @@ fn vs_impostor(raw: MeshIn) -> ImpostorOut {
 
 struct ImpostorSample {
     albedo: vec4<f32>,
-    // Octahedral normal (0..1), depth across the sphere (0 nearest its frame's eye), occlusion.
-    detail: vec4<f32>,
+    // The normal (prop space, any length).
+    normal: vec3<f32>,
+    // Depth across the sphere (0 nearest its frame's eye), occlusion, how much of it is leaves.
+    detail: vec3<f32>,
     // The card's point on the frame that weighs most, in units of the radius, and that frame.
     point: vec3<f32>,
     frame: vec3<f32>,
 };
 
-// The atlas where the ray `o + v t` (prop space, units of the radius) crosses the plane of frame
-// `cell` (grid point).
-fn frame_uv(cell: vec2<f32>, o: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+struct ImpostorFrame {
+    // The atlas where the ray crosses the frame's plane, and how far along the ray that is.
+    uv: vec2<f32>,
+    along: f32,
+    // Its right, its up and the way to its eye.
+    axes: mat3x3<f32>,
+};
+
+// Frame `cell` (grid point) where the ray `o + v t` (prop space, units of the radius) crosses its
+// plane, to be read at `level`.
+fn frame_at(cell: vec2<f32>, o: vec3<f32>, v: vec3<f32>, level: f32) -> ImpostorFrame {
     let f = hemi_direction(cell / (IMPOSTOR_FRAMES - 1.0));
     let t = -dot(o, f) / min(dot(v, f), -1e-3);
     let p = o + v * t;
     let basis = frame_basis(f);
     // Half a texel in from the frame's edge, so filtering never reads the next frame.
-    let inset = 0.5 * IMPOSTOR_FRAMES / f32(textureDimensions(impostor_albedo).x);
+    let inset = 0.5 * exp2(ceil(level)) * IMPOSTOR_FRAMES / f32(textureDimensions(impostor_albedo).x);
     let local = clamp(vec2<f32>(dot(p, basis[0]), -dot(p, basis[1])) * 0.5 + 0.5, vec2<f32>(inset), vec2<f32>(1.0 - inset));
-    return vec3<f32>((cell + local) / IMPOSTOR_FRAMES, t);
+    return ImpostorFrame((cell + local) / IMPOSTOR_FRAMES, t, mat3x3<f32>(basis[0], basis[1], f));
 }
 
 fn impostor_sample(in: ImpostorOut) -> ImpostorSample {
@@ -113,25 +128,33 @@ fn impostor_sample(in: ImpostorOut) -> ImpostorSample {
     let f = grid - base;
     let weights = vec4<f32>((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
     let cells = array<vec2<f32>, 4>(base, base + vec2<f32>(1.0, 0.0), base + vec2<f32>(0.0, 1.0), base + vec2<f32>(1.0, 1.0));
+    // The card's step from one output pixel to the next (it faces the eye), in the atlas's texels.
+    let step = max(length(dpdx(in.world)), length(dpdy(in.world))) * output_pixel();
+    let texels = 0.5 * f32(textureDimensions(impostor_albedo).x) / (IMPOSTOR_FRAMES * max(in.sphere.w, 1e-4));
+    let level = clamp(log2(step * texels), 0.0, IMPOSTOR_COARSEST);
     var out: ImpostorSample;
-    var coverage = 0.0;
     var heaviest = -1.0;
     for (var k = 0; k < 4; k++) {
-        let at = frame_uv(cells[k], o, v);
-        let a = textureSampleLevel(impostor_albedo, impostor_sampler, at.xy, 0.0);
-        let d = textureSampleLevel(impostor_normal, impostor_sampler, at.xy, 0.0);
-        let w = weights[k] * a.a;
-        out.albedo += vec4<f32>(a.rgb * w, weights[k] * a.a);
-        out.detail += d * w;
-        coverage += w;
+        let at = frame_at(cells[k], o, v, level);
+        let albedo = textureSampleLevel(impostor_albedo, impostor_sampler, at.uv, level);
+        let detail = textureSampleLevel(impostor_normal, impostor_sampler, at.uv, level);
+        let code = detail.xy / max(albedo.a, 1e-4) * 2.0 - 1.0;
+        let kept = detail.w / max(albedo.a, 1e-4);
+        let leaf = smoothstep(BAKED_OCCLUSION, 1.0 - BAKED_OCCLUSION, kept);
+        let open = clamp((kept - leaf * (1.0 - BAKED_OCCLUSION)) / BAKED_OCCLUSION, 0.0, 1.0);
+        let weight = albedo.a * weights[k];
+        out.albedo += albedo * weights[k];
+        out.normal += at.axes * octahedral_decode(code) * weight;
+        out.detail += vec3<f32>(detail.z * weights[k], open * weight, leaf * weight);
         if (weights[k] > heaviest) {
             heaviest = weights[k];
-            out.point = o + v * at.z;
-            out.frame = hemi_direction(cells[k] / (IMPOSTOR_FRAMES - 1.0));
+            out.point = o + v * at.along;
+            out.frame = at.axes[2];
         }
     }
-    out.albedo = vec4<f32>(out.albedo.rgb / max(coverage, 1e-4), out.albedo.a);
-    out.detail = out.detail / max(coverage, 1e-4);
+    let coverage = max(out.albedo.a, 1e-4);
+    out.albedo = vec4<f32>(out.albedo.rgb / coverage, out.albedo.a);
+    out.detail = out.detail / coverage;
     return out;
 }
 
@@ -140,7 +163,7 @@ fn impostor_world(in: ImpostorOut, s: ImpostorSample) -> vec3<f32> {
     let to_prop = transpose(mat3x3<f32>(in.x_axis, in.y_axis, in.z_axis));
     let v = normalize(to_prop * in.ray);
     // Depth 0 is the near side of the sphere (towards the frame's eye), 1 the far side.
-    let along = 1.0 - 2.0 * s.detail.z;
+    let along = 1.0 - 2.0 * s.detail.x;
     let p = s.point + v * (along / min(dot(v, s.frame), -1e-3));
     let local = clamp(p, vec3<f32>(-1.0), vec3<f32>(1.0));
     let rotate = mat3x3<f32>(in.x_axis, in.y_axis, in.z_axis);
@@ -165,26 +188,39 @@ struct ImpostorFragment {
 // The least cosine an impostor's normal keeps to the eye.
 const IMPOSTOR_FACING: f32 = 0.35;
 
-// The normal `baked` in a texel, as light sees it from `world`. A texel stands for a handful of
+// The normal `baked` in a texel, as light sees it, `v` towards the eye. A texel stands for a handful of
 // leaves whose own normals scatter, so none is ever quite edge-on: left as baked, the outline of
 // every crown between the eye and a low sun is a grazing mirror, and a far wood looks frosted.
-fn impostor_facing(baked: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
-    let v = normalize(view.eye.xyz - world);
+fn impostor_facing(baked: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     return normalize(baked + v * max(IMPOSTOR_FACING - dot(baked, v), 0.0));
 }
 
+// The least coverage an impostor shows where multisampling draws part of a pixel. What is fainter is
+// mostly the frames parting where they are blended, not leaves.
+const IMPOSTOR_FAINTEST: f32 = 0.25;
+
+// Cut where leaf cards are (`scene.wind.w`), or a far crown would be one solid shape and a trunk
+// thinner than half a pixel not there at all.
 @fragment
 fn fs_impostor(in: ImpostorOut) -> ImpostorFragment {
     let s = impostor_sample(in);
-    if (s.albedo.a < 0.5 || impostor_dissolved(in.clip.xy, in.dissolve)) {
+    if (s.albedo.a < max(scene.wind.w, IMPOSTOR_FAINTEST) || impostor_dissolved(in.clip.xy, in.dissolve)) {
         discard;
     }
     let world = impostor_world(in, s);
     let rotate = mat3x3<f32>(in.x_axis, in.y_axis, in.z_axis);
-    let n = impostor_facing(normalize(rotate * octahedral_decode(s.detail.xy * 2.0 - 1.0)), world);
-    let surface = base_surface(s.albedo.rgb * in.tint.rgb, n, n, 0.85, s.detail.w);
+    let n = impostor_facing(normalize(rotate * s.normal), normalize(view.eye.xyz - world));
+    let base = s.albedo.rgb * in.tint.rgb;
+    let open = s.detail.y;
+    let leaf = s.detail.z;
+    // As `finish_weathered` has it, but for leaves, whose light and weather are `fs_foliage`'s.
+    let surface = weathered(base_surface(base, n, n, 0.85, open), world, mix(0.6, 0.3, leaf), mix(0.8, 0.9, leaf));
+    let depth = view_depth(world);
+    let hidden = surface_occlusion(in.clip.xy, depth);
+    let shadow = sun_shadow(world, n, depth) * hidden.y;
+    let light = shade_leaves(surface, base, world, hidden.x, shadow, open, leaf);
     var out: ImpostorFragment;
-    out.color = vec4<f32>(finish_weathered(surface, world, in.clip.xy, 0.6, 0.8).rgb, s.albedo.a);
+    out.color = vec4<f32>(encode_hdr(apply_fog(light, world)).rgb, s.albedo.a);
     out.depth = impostor_depth(world);
     return out;
 }
@@ -202,7 +238,7 @@ fn fs_impostor_prepass(in: ImpostorOut) -> ImpostorPrepass {
     }
     let world = impostor_world(in, s);
     let rotate = mat3x3<f32>(in.x_axis, in.y_axis, in.z_axis);
-    let n = normalize(rotate * octahedral_decode(s.detail.xy * 2.0 - 1.0));
+    let n = normalize(rotate * s.normal);
     var out: ImpostorPrepass;
     out.color = prepass_output(n, world);
     out.depth = impostor_depth(world);

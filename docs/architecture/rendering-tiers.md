@@ -54,8 +54,22 @@ and everything written for a tier may use what it promises without checking agai
   the caller's: the sun's shadow reach is a setting (`Settings::shadow_distance`), and a frame's
   `Handover` is a band where near geometry dissolves, by an ordered dither, into stand-ins drawn
   for it from far off (a town's chunk proxies), so a client hands detail over without pops.
-  Contact shadows (`Settings::contact_shadows`, a march through the prepass's depth towards the
-  sun) are `High`'s.
+- **Occlusion is what is really shut.** Where float targets are (`Settings::ambient_occlusion`,
+  occlusion.wgsl), each pixel of a half-resolution prepass looks along one slice of its hemisphere,
+  eight samples to a side, and keeps the directions they shut as a mask of 32 bits (ground-truth
+  ambient occlusion, Jimenez 2016, over the visibility bitmask of Therrien 2023): a sample shuts only
+  what lies behind it for half the radius, so light passes behind a post or a rail and no dark
+  line runs round what stands before a far wall. Four by four turns of the slice are averaged by one
+  5×5 pass that keeps to the pixel's plane; nothing leans on a frame before.
+  `ambient_occlusion_is_what_rays_over_the_hemisphere_see` holds it to rays traced through the same
+  boxes. Contact shadows (`Settings::contact_shadows`, a march through the same depths towards the
+  sun) are `High`'s, and go through the same blur.
+- **A surface neither loses light nor makes any.** The lobes and what they send back in all are in
+  brdf.wgsl, for the sun, the lamps and the sky alike: a rough metal gets back what bounces twice
+  off its facets (Turquin 2019), and the matter under a dielectric only what its surface did not
+  mirror (Fdez-Agüera 2019). A module that lights a surface by itself (mesh_directional.wgsl) says
+  it the same way: `directional_clear_matches_general_lighting_after_layout_changes`.
+  `a_rough_metal_loses_no_light` holds the fits to the integrals.
 - **Still under a moving camera.** Multisampling smooths the edges of geometry and nothing else, so what
   a shader decides per pixel must not turn on a rounding error. A count or a choice (how many boards
   fit a face, which way they run) is made only from flat inputs (`@interpolate(flat)`, the same bits
@@ -98,7 +112,13 @@ and everything written for a tier may use what it promises without checking agai
   own instances, so it is culled, shadowed and lit like them; a caller hands a prop over to it by
   dissolving the two through complementary dithers (`MeshInstance::dissolved`). The bake is render
   passes only (its atlas's levels too, `crates/render/src/mipmaps.rs`), so `Fallback` bakes and
-  draws impostors as well, culled on the CPU.
+  draws impostors as well, culled on the CPU. A pixel blends the four frames round the way it is
+  seen from, each at the level whose texels are one pixel of the output wide, colour weighted by
+  what each texel holds of the prop (the atlas is premultiplied), so a prop a few pixels tall
+  neither shimmers nor darkens. Normals are kept as each frame sees them and turned back one frame
+  at a time before they are blended, since two octahedral codes either side of the code's fold have
+  no mean; what is a leaf is kept with the occlusion and lit as leaves are (`shade_leaves`), the sun
+  through them and all; and an impostor is cut where leaves are, so multisampling draws its edges too.
 - **Where tiers diverge.** Passes and pipelines branch on the tier the renderer holds. Every shader
   module starts with the tier's constants (`TIER`, `TIER_HIGH`, …; only WGSL directives such as
   `enable f16;` go above them) for small differences in WGSL;
@@ -122,11 +142,17 @@ and everything written for a tier may use what it promises without checking agai
   renderer relights them on the CPU when the sun or sky changes, without tracing again (each
   surfel throwing on the light its probe gathers, bounce after bounce), and writes those near
   the camera into a 3D volume that `shade_surface` reads (indirect.wgsl, which every module with
-  common.wgsl includes; at `Fallback` a stand-in that declares no bindings). The tracer is the
-  engine's (`integra_render::bake`: solids bucketed in columns over a heightfield, panes letting a
-  share of light through, rooms showing a share of the sky, exact shapes and the ground met
-  through the caller's `Surroundings`). It is run by the caller where the geometry is known: the
-  town's on its builders' workers, never on the page. The renderer never sees hulls.
+  common.wgsl includes; at `Fallback` a stand-in that declares no bindings). The volume goes round
+  in x and z: as the camera moves only the slices it comes to are written, and a sun that moves
+  relights the lot a share a frame, the oldest first. Along each edge of its lattice a probe set
+  may say where a wall stands (`ProbeSet::walls`): the shader reads such an edge from the
+  surface's own side of the wall, so a lit room does not glow through into the street, at a cost
+  only where a wall is near. The tracer is the engine's (`integra_render::bake`: solids in a
+  four-wide tree of boxes, a heightfield under a pyramid of its greatest heights, panes letting a
+  share of light through, rooms showing a share of the sky, exact shapes met through the caller's
+  `Surroundings`, rays a Hammersley set about the normal; the same bits on every target). It is run
+  by the caller where the geometry is known: the town's on its builders' workers, never on the
+  page. The renderer never sees hulls.
 - **The map's ground is shaded once at `High`** (`Settings::ground_cache`,
   `crates/render/src/ground_cache.rs`). It is the dearest surface of a frame, up to three layers of
   noise seen along three axes, and nothing in it changes. A caller hands over the grid its chunks are
@@ -139,6 +165,11 @@ and everything written for a tier may use what it promises without checking agai
   meshes are not of the heightfield), stills, and any window not baked yet. Decals, wetness, snow and
   light go over it either way. About 150 MB. A surface that depends on nothing but where it is belongs
   in such a bake, not in every pixel of every frame.
+- **The sun's shadows** are cascades, each the smallest sphere round its slice of the view (Valient
+  2008), looked up through a tent five texels wide in nine bilinear comparisons (Castaño 2013,
+  shadows.wgsl): it peaks at the point itself wherever between texels that lies, so an edge aslant
+  over the map fades evenly rather than in steps (`a_straight_edge_casts_a_smooth_shadow`). The
+  volume's shafts look the same map up, never past their cascade's own tile.
 - **Shadows keep what stands still.** Shadow maps keep what static casters drew
   (`Settings::shadow_cache`, `crates/render/src/shadow_cache.rs`): a cascade's static layer is
   cached and restored, moving casters drawn over it every frame, bit for bit what drawing all of
@@ -318,10 +349,11 @@ and everything written for a tier may use what it promises without checking agai
   the memory. Where any of that is missing `render.sh` falls back to `scripts/soft.sh`, which
   also drops the `LD_LIBRARY_PATH` that puts the host's GPU libraries in reach (a process cannot
   clean that for itself); tests whose pictures are compared against lavapipe's run there. The
-  browser WGSL check (`scripts/check-wgsl.mjs`) is skipped on WSL, as a browser there may not take
-  the GPU. Elsewhere the
-  strongest adapter wins: discrete, integrated, other, CPU, with `INTEGRA_ADAPTER` naming a
-  preferred one first; between equals a backend that reaches `High` goes before GL.
+  WGSL check (`scripts/check-wgsl.mjs`) launches no browser on WSL, as one there may not take the
+  GPU: under `soft.sh`, with `--dawn DIR`, it asks the same compiler through Dawn's binding for Node
+  (the npm package `webgpu`, installed outside the repository). Elsewhere the strongest adapter wins:
+  discrete, integrated, other, CPU, with `INTEGRA_ADAPTER` naming a preferred one first; between
+  equals a backend that reaches `High` goes before GL.
 - **Quality is a setting, capability is a tier.** What a renderer draws within its tier is its
   `Settings`, given when it is built (`Renderer::new(gpu, settings)`, on a `Gpu` opened first so a
   client can choose them from the adapter before anything compiles) and clamped to what the

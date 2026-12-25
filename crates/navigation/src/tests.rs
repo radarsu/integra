@@ -245,7 +245,8 @@ fn a_flow_leads_round_a_wall_to_its_goal() {
     let src = flat(vec![wall(-6.0, 5.0, 6.0, 5.3, 3.0)], 1);
     let q = mesh.query(&src, WALKER);
     let goal = Vec3::new(0.0, 0.0, 10.0);
-    let flow = q.flow(goal, 12.0, 100_000);
+    let mut flow = Flow::default();
+    q.flow(goal, 12.0, 100_000, &mut flow);
     assert!(!flow.is_empty());
     // Follow it from behind the wall: it gets there without crossing it.
     let mut at = Vec3::new(0.0, 0.0, 0.0);
@@ -412,7 +413,8 @@ fn a_step_across_a_corner_costs_as_much_more_as_it_is_longer() {
     let mesh = Mesh::new(DEFAULT);
     let src = flat(vec![], 1);
     let q = mesh.query(&src, WALKER);
-    let flow = q.flow(Vec3::new(0.125, 0.0, 0.125), 4.0, 100_000);
+    let mut flow = Flow::default();
+    q.flow(Vec3::new(0.125, 0.0, 0.125), 4.0, 100_000, &mut flow);
     let left = |x: f32, z: f32| flow.way(&q, Vec3::new(x, 0.0, z)).map(|(_, left)| left);
     assert_eq!(left(1.125, 0.125), Some(4 * 100), "four across their sides");
     assert_eq!(left(1.125, 1.125), Some(4 * 141), "four across their corners");
@@ -433,7 +435,9 @@ fn a_wall_s_corner_by_a_diagonal_costs_the_same_on_either_side_of_it() {
             let mesh = Mesh::new(DEFAULT);
             let src = flat(vec![w], 1);
             let q = mesh.query(&src, WALKER);
-            q.flow(goal, 8.0, 100_000).way(&q, from).map(|(_, left)| left)
+            let mut flow = Flow::default();
+            q.flow(goal, 8.0, 100_000, &mut flow);
+            flow.way(&q, from).map(|(_, left)| left)
         });
         assert_eq!(below, above, "the corner at ({cx}, {cz})");
         costs.push(below);
@@ -462,14 +466,114 @@ fn a_diagonal_line_by_a_wall_s_corner_is_walked_alike_on_either_side_of_it() {
     assert!(clear.contains(&true) && clear.contains(&false), "past it and stopped: {clear:?}");
 }
 
-/// Two agents head on, each exactly in the other's way: either way round scores the same, and
-/// each takes the first the fan tries, turned to the positive side of its own heading.
+/// Two agents head on, each exactly in the other's way: either way round is as near what it
+/// wants, and each keeps to the right of its own heading.
 #[test]
-fn an_agent_with_two_ways_round_alike_takes_the_first_the_fan_tries() {
+fn an_agent_with_two_ways_round_alike_keeps_right() {
     let a = steer::Agent { pos: Vec3::new(0.0, 0.0, 0.0), vel: Vec3::new(2.0, 0.0, 0.0), radius: 0.5 };
     let b = steer::Agent { pos: Vec3::new(3.0, 0.0, 0.0), vel: Vec3::new(-2.0, 0.0, 0.0), radius: 0.5 };
     let v = steer::avoid(&a, a.vel, &[b], 2.0);
     let w = steer::avoid(&b, b.vel, &[a], 2.0);
     // The sine of each one's turn from its heading (x then -x).
     assert!(v.z > 0.1 && -w.z > 0.1, "{v:?} {w:?}");
+}
+
+/// How a crowd of `(from, to)`, each 0.45 m wide either way and walking at 4 m/s, fares in
+/// `ticks`: the most any two of them ever stood in each other (as a share of both their widths),
+/// how many got there, and how far each turned about (radians, the mean).
+fn walked(crowd: &[(Vec3, Vec3)], ticks: usize) -> (f32, usize, f32) {
+    let mut agents: Vec<steer::Agent> =
+        crowd.iter().map(|&(pos, _)| steer::Agent { pos, vel: Vec3::ZERO, radius: 0.45 }).collect();
+    let (mut deepest, mut turned, mut there) = (0.0f32, 0.0f32, vec![false; crowd.len()]);
+    for _ in 0..ticks {
+        let before = agents.clone();
+        for (i, a) in agents.iter_mut().enumerate() {
+            let left = crowd[i].1 - a.pos;
+            there[i] |= left.length() < 0.5;
+            if there[i] {
+                // Gone on its way.
+                *a = steer::Agent { pos: Vec3::new(1e4 + i as f32 * 10.0, 0.0, 0.0), vel: Vec3::ZERO, radius: 0.45 };
+                continue;
+            }
+            let near: Vec<steer::Agent> = before
+                .iter()
+                .enumerate()
+                .filter(|(j, o)| *j != i && (o.pos - a.pos).length() < 2.9)
+                .map(|(_, o)| *o)
+                .collect();
+            let wish = steer::avoid(&before[i], left.normalize_or_zero() * 4.0, &near, 0.6);
+            let change = wish - a.vel;
+            let was = a.vel;
+            a.vel += if change.length() > 0.5 { change.normalize_or_zero() * 0.5 } else { change };
+            a.pos += a.vel * (1.0 / 60.0);
+            let (from, to) = (was.normalize_or_zero(), a.vel.normalize_or_zero());
+            if was.length() > 0.3 && a.vel.length() > 0.3 {
+                turned += (from.x * to.z - from.z * to.x).abs();
+            }
+        }
+        for (i, a) in agents.iter().enumerate() {
+            for b in &agents[..i] {
+                deepest = deepest.max(1.0 - (a.pos - b.pos).length() / 0.9);
+            }
+        }
+    }
+    (deepest, there.iter().filter(|t| **t).count(), turned / crowd.len() as f32)
+}
+
+/// Nobody walks through anybody, nobody is left standing, and nobody dithers: a ring changing
+/// places across its middle, and two columns that meet, crossing and head on.
+#[test]
+fn a_crowd_gets_past_itself_without_touching() {
+    let ring: Vec<(Vec3, Vec3)> = (0..24)
+        .map(|i| {
+            let (s, c) = integra_kernel::math::sin_cos(i as f32 / 24.0 * std::f32::consts::TAU);
+            (Vec3::new(c * 10.0, 0.0, s * 10.0), Vec3::new(c * -10.0, 0.0, s * -10.0))
+        })
+        .collect();
+    let column = |way: Vec3, side: Vec3| {
+        (0..20).map(move |i| {
+            let (row, file) = ((i / 5) as f32 * 1.4, (i % 5) as f32 * 1.4 - 2.8);
+            (side * file - way * (7.0 + row), side * file + way * (8.0 + row))
+        })
+    };
+    let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let crossing: Vec<_> = column(x, z).chain(column(z, x)).collect();
+    let facing: Vec<_> = column(x, z).chain(column(x * -1.0, z)).collect();
+    for (what, crowd) in [("ring", ring), ("crossing", crossing), ("facing", facing)] {
+        let (deepest, there, turned) = walked(&crowd, 60 * 12);
+        assert_eq!(there, crowd.len(), "{what}: all got there");
+        assert!(deepest < 0.1, "{what}: {deepest} deep in each other");
+        assert!(turned < 6.0, "{what}: {turned} radians turned about");
+    }
+}
+
+#[test]
+fn what_lies_or_goes_wildly_far_off_harms_nothing() {
+    let mesh = Mesh::new(DEFAULT);
+    // Ground forty metres round, a wall right across it to both ends of the world, and one nowhere at all.
+    let (far, nowhere) = (1e30, f32::NAN);
+    let hulls = vec![wall(-far, 10.0, far, 10.3, 3.0), wall(nowhere, nowhere, nowhere, nowhere, 3.0)];
+    let height = |x: f32, z: f32| (x.abs().max(z.abs()) < 40.0).then_some(0.0);
+    let src = Plain { hulls, height, epoch: 1 };
+    let q = mesh.query(&src, WALKER);
+    let beyond = Vec3::new(0.0, 0.0, 20.0);
+    assert!(!q.raycast(Vec3::ZERO, beyond).clear);
+    assert!(!q.path(Vec3::ZERO, beyond, Limits::default()).whole, "the wall has no end to go round");
+    assert_eq!(q.floor(Vec3::new(-39.0, 3.0, 10.1), 0.1, 0.1), Some(3.0));
+    for x in [1e7, far, f32::INFINITY, -1e7, -far, f32::NEG_INFINITY, nowhere] {
+        for at in [Vec3::new(x, 0.0, 0.0), Vec3::new(0.0, 0.0, x), Vec3::new(x, 0.0, x), Vec3::new(0.0, x, 0.0)] {
+            // (No number at all lies in the first column.)
+            let here = x.is_nan() && at.y == 0.0;
+            assert_eq!(q.nearest(at, 2.0).is_some(), here, "{at:?}");
+            assert_eq!(q.floor(at, 1.0, 1.0).is_some(), here, "{at:?}");
+            assert_eq!(q.raycast(at, Vec3::ZERO).clear, here, "{at:?}");
+            assert!(!q.raycast(Vec3::ZERO, at).clear || here, "{at:?}");
+            assert!(!q.path(at, Vec3::ONE, Limits::default()).whole || here, "{at:?}");
+            assert!(!q.path(Vec3::ONE, at, Limits::default()).whole || here, "{at:?}");
+            let mut flow = Flow::default();
+            q.flow(at, 8.0, 1000, &mut flow);
+            assert_eq!(flow.is_empty(), !here, "{at:?}");
+            assert_eq!(q.beacon(at, 8.0, 1000).is_empty(), !here, "{at:?}");
+        }
+    }
 }

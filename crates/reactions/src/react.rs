@@ -8,22 +8,22 @@
 //! cell and tick (never the world's generator), so a client stepping the same world predicts
 //! every flame and spark the server simulates.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use integra_kernel::math::{Aabb, Vec3};
 use integra_kernel::{EntityId, World};
+use integra_math::grid::{FOUR, Grid};
 
+use crate::chunks::ones;
 use crate::field::{Cell, Coord, Field, Flood, centimetres, culprit, resolve};
-use crate::rules::{Defs, Effects, MAX_DURATION, Rule, layer, on, scope};
+use crate::index::Index;
+use crate::rules::{Defs, Effects, MAX_DURATION, Rule, layer, scope};
 use crate::statuses::Statuses;
 
 /// How far below and above a surface the bottom of a body may be for it to touch the surface, in
 /// metres: a body jumping over a fire is not in it.
 pub const CONTACT_BELOW: f32 = 0.3;
 pub const CONTACT_ABOVE: f32 = 0.3;
-
-/// The four cells a material spreads to.
-const NEIGHBOURS: [Coord; 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 
 /// The most cells one flooding rule visits: a bound on its cost, however large the puddle (a
 /// region it reaches is flooded whole all the same, without visiting its cells).
@@ -130,21 +130,10 @@ pub fn apply<H: Host + ?Sized>(
     reactors: &[Reactor],
     applications: &[Application],
 ) -> Vec<Signal> {
-    let defs = Defs::of(world);
-    if defs.materials.is_empty() && defs.statuses.is_empty() {
-        return Vec::new();
-    }
-    let mut field = Field::load(world);
-    let signals = {
-        let mut ctx = Ctx::new(world, &mut field, &defs, host, reactors);
-        for a in applications {
-            ctx.queue.push_back(Hit::of(a));
-        }
+    react(world, host, reactors, |ctx| {
+        ctx.queue.extend(applications.iter().map(Hit::of));
         ctx.drain();
-        ctx.signals
-    };
-    field.store(world);
-    signals
+    })
 }
 
 /// One tick of the field and of every reactor's statuses, in this order: materials whose time is
@@ -152,21 +141,44 @@ pub fn apply<H: Host + ?Sized>(
 /// touches them; statuses age, act on the ground under their bearers and run out. Returns the
 /// signals raised.
 pub fn step<H: Host + ?Sized>(world: &mut World, host: &H, reactors: &[Reactor]) -> Vec<Signal> {
-    let defs = Defs::of(world);
-    if defs.materials.is_empty() && defs.statuses.is_empty() {
-        return Vec::new();
-    }
-    let mut field = Field::load(world);
-    let signals = {
-        let mut ctx = Ctx::new(world, &mut field, &defs, host, reactors);
+    react(world, host, reactors, |ctx| {
         ctx.decay();
         ctx.spread();
         ctx.drain();
         ctx.contact();
         ctx.statuses();
         ctx.drain();
-        ctx.signals
+    })
+}
+
+/// Have `act` happen to the field and the reactors of `world`, if it has anything to go by.
+fn react<H: Host + ?Sized>(
+    world: &mut World,
+    host: &H,
+    reactors: &[Reactor],
+    act: impl FnOnce(&mut Ctx<H>),
+) -> Vec<Signal> {
+    let defs = Defs::of(world);
+    if defs.materials.is_empty() && defs.statuses.is_empty() {
+        return Vec::new();
+    }
+    let index = Index::of(world, &defs);
+    let mut field = Field::take(world);
+    let mut ctx = Ctx {
+        world,
+        field: &mut field,
+        defs: &defs,
+        index: &index,
+        host,
+        reactors,
+        signals: Vec::new(),
+        queue: VecDeque::new(),
+        chained: 0,
+        resolved: Vec::new(),
+        applied: Vec::new(),
     };
+    act(&mut ctx);
+    let signals = ctx.signals;
     field.store(world);
     signals
 }
@@ -341,88 +353,79 @@ impl Hit {
     }
 }
 
+/// A stimulus a material spreads to a cell beside it.
+#[derive(Clone, Copy)]
+struct Emission {
+    stimulus: usize,
+    at: Coord,
+    level: f32,
+    culprit: u32,
+    layer: u32,
+}
+
+/// A flood on its way: the cells it has seen, and those it is to visit, each with the level it came from.
+#[derive(Default)]
+struct Front {
+    seen: Grid,
+    cells: Vec<(Coord, f32)>,
+}
+
+impl Front {
+    /// Visit `at` too, unless it has been seen or as many have as may be.
+    fn reach(&mut self, at: Coord, level: f32) {
+        if self.seen.len() < FLOOD_LIMIT && self.seen.get(at).is_none() {
+            self.seen.insert(at, 0);
+            self.cells.push((at, level));
+        }
+    }
+
+    fn reach_round(&mut self, at: Coord, level: f32) {
+        FOUR.iter().for_each(|&(di, dj)| self.reach((at.0 + di, at.1 + dj), level));
+    }
+}
+
 struct Ctx<'a, H: ?Sized> {
     world: &'a mut World,
     field: &'a mut Field,
     defs: &'a Defs,
+    index: &'a Index,
     host: &'a H,
     reactors: &'a [Reactor],
-    tick: u64,
     signals: Vec<Signal>,
     queue: VecDeque<Hit>,
     chained: u32,
-    resolved: BTreeMap<u32, EntityId>,
+    /// Culprits looked up.
+    resolved: Vec<(u32, EntityId)>,
+    /// The rules that applied to the last reactor reacting.
+    applied: Vec<u32>,
 }
 
 impl<'a, H: Host + ?Sized> Ctx<'a, H> {
-    fn new(world: &'a mut World, field: &'a mut Field, defs: &'a Defs, host: &'a H, reactors: &'a [Reactor]) -> Self {
-        let tick = world.tick();
-        Ctx {
-            world,
-            field,
-            defs,
-            host,
-            reactors,
-            tick,
-            signals: Vec::new(),
-            queue: VecDeque::new(),
-            chained: 0,
-            resolved: BTreeMap::new(),
-        }
-    }
-
     fn source(&mut self, culprit: u32) -> EntityId {
-        let world = &*self.world;
-        *self.resolved.entry(culprit).or_insert_with(|| resolve(world, culprit))
+        if let Some(&(_, source)) = self.resolved.iter().find(|(c, _)| *c == culprit) {
+            return source;
+        }
+        let source = resolve(self.world, culprit);
+        self.resolved.push((culprit, source));
+        source
     }
 
     fn tolerance(&self) -> f32 {
-        self.defs.settings.level_tolerance
+        self.field.settings().level_tolerance
     }
 
     /// The timer of `material` made by `rule` (its duration, or the material's), from now.
     fn until(&self, rule: &Rule, material: usize) -> u32 {
-        let ticks = if rule.duration_ticks > 0 && !integra_kernel::fault!("reactions.rule_duration_ignored") {
-            rule.duration_ticks
+        if rule.duration_ticks > 0 && !integra_kernel::fault!("reactions.rule_duration_ignored") {
+            self.field.until(rule.duration_ticks.min(MAX_DURATION))
         } else {
-            self.defs.materials.get(material).map_or(0, |m| m.duration_ticks)
-        };
-        self.field.until(ticks.min(MAX_DURATION))
+            self.material_until(material)
+        }
     }
 
     /// The timer of `material` for its own duration, from now.
     fn material_until(&self, material: usize) -> u32 {
         self.field.until(self.defs.material_duration(material))
-    }
-
-    /// The first rule (trying the stimulus, then its fallbacks) for a layer holding `material`.
-    /// Bare ground is what rules name it as, or else nothing: the stimulus's and its fallbacks'
-    /// rules for it first, then theirs for nothing.
-    fn find(&self, chain: &[usize], scope: u32, material: Option<usize>) -> Option<Rule> {
-        if let Some(m) = material.filter(|&m| self.defs.is_bare(m)) {
-            let named = |kind: u32| {
-                chain.iter().find_map(|&s| {
-                    self.defs.rules.iter().copied().find(|r| {
-                        r.scope == scope
-                            && r.when as usize == s
-                            && r.on_kind == kind
-                            && (kind == on::NOTHING || r.on.get() == Some(m))
-                    })
-                })
-            };
-            return named(on::ONE).or_else(|| named(on::NOTHING));
-        }
-        chain.iter().find_map(|&s| {
-            self.defs.rules.iter().copied().find(|r| {
-                r.scope == scope
-                    && r.when as usize == s
-                    && match r.on_kind {
-                        on::NOTHING => material.is_none(),
-                        on::ANYTHING => material.is_some(),
-                        _ => r.on.get().is_some() && r.on.get() == material,
-                    }
-            })
-        })
     }
 
     /// What every rule does besides changing what it acted on: chain on, and raise signals.
@@ -438,69 +441,69 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
 
     fn drain(&mut self) {
         while let Some(hit) = self.queue.pop_front() {
-            self.process(hit);
-        }
-    }
-
-    fn process(&mut self, hit: Hit) {
-        let chain = self.defs.chain(hit.stimulus);
-        if hit.field {
-            let (r, at) = (hit.radius, hit.at);
-            let reach = r.max(self.tolerance());
-            let home = self.field.coord(at.x, at.z);
-            let (i0, j0) = self.field.coord(at.x - r, at.z - r);
-            let (i1, j1) = self.field.coord(at.x + r, at.z + r);
-            for j in j0..=j1 {
-                for i in i0..=i1 {
-                    let (x, z) = self.field.centre((i, j));
-                    let (dx, dz) = (x - at.x, z - at.z);
-                    if (i, j) != home && dx * dx + dz * dz > r * r {
-                        continue;
-                    }
-                    let Some(ground) = self.host.ground(x, z, at.y + reach) else { continue };
-                    if ground.height < at.y - reach - self.tolerance() {
-                        continue;
-                    }
-                    self.react_cell((i, j), ground, &chain, hit.culprit, true, true);
+            if hit.field {
+                self.strike(&hit);
+            }
+            if hit.entities {
+                for r in self.reactors.iter().filter(|r| r.bounds.distance_to(hit.at) <= hit.radius) {
+                    self.react_entity(r.entity, r.bounds.center(), hit.stimulus, hit.culprit);
                 }
             }
         }
-        if hit.entities {
-            let reached: Vec<Reactor> =
-                self.reactors.iter().copied().filter(|r| r.bounds.distance_to(hit.at) <= hit.radius).collect();
-            for reactor in reached {
-                self.react_entity(reactor.entity, reactor.bounds.center(), &chain, hit.culprit);
+    }
+
+    /// A hit reaching the cells about it.
+    fn strike(&mut self, hit: &Hit) {
+        let (r, at, tolerance) = (hit.radius, hit.at, self.tolerance());
+        let reach = r.max(tolerance);
+        let home = self.field.coord(at.x, at.z);
+        let (i0, j0) = self.field.coord(at.x - r, at.z - r);
+        let (i1, j1) = self.field.coord(at.x + r, at.z + r);
+        for j in j0..=j1 {
+            for i in i0..=i1 {
+                let (x, z) = self.field.centre((i, j));
+                let (dx, dz) = (x - at.x, z - at.z);
+                if (i, j) != home && dx * dx + dz * dz > r * r {
+                    continue;
+                }
+                let Some(ground) = self.host.ground(x, z, at.y + reach) else { continue };
+                if ground.height < at.y - reach - tolerance {
+                    continue;
+                }
+                self.react_ground((i, j), ground, hit.stimulus, hit.culprit);
+                self.react_air((i, j), ground.height, hit.stimulus, hit.culprit);
             }
         }
     }
 
-    /// A stimulus (as `chain`) reaching cell `at` over `ground`, on the layers asked for.
-    fn react_cell(&mut self, at: Coord, ground: Ground, chain: &[usize], culprit: u32, on_ground: bool, on_air: bool) {
+    /// A stimulus reaching the ground of cell `at`, over `ground`.
+    fn react_ground(&mut self, at: Coord, ground: Ground, stimulus: usize, culprit: u32) {
+        let cell = self.field.get(at);
+        let held = if self.at_level(&cell, ground.height) { cell.ground() } else { None };
+        let held = held.or_else(|| self.field.under(&ground).map(|(m, _)| m));
+        let Some(rule) = self.index.find(scope::GROUND, stimulus, held) else { return };
+        let rule = &self.defs.rules[rule];
+        match held.filter(|_| rule.flood != 0) {
+            Some(from) => self.flood_ground(at, ground, rule, from, culprit),
+            None => self.ground_effect(at, ground, rule, culprit),
+        }
         let (x, z) = self.field.centre(at);
-        if on_ground {
-            let cell = self.field.get(at);
-            let current = if self.at_level(&cell, ground.height) { cell.ground() } else { None };
-            let material = current.or_else(|| self.field.under(&ground).map(|(m, _)| m));
-            if let Some(rule) = self.find(chain, scope::GROUND, material) {
-                match material.filter(|_| rule.flood != 0) {
-                    Some(from) => self.flood_ground(at, ground, &rule, from, culprit),
-                    None => self.ground_effect(at, ground, &rule, culprit),
-                }
-                self.outcomes(&rule, Vec3::new(x, ground.height + 0.05, z), culprit, EntityId::NONE);
-            }
+        self.outcomes(rule, Vec3::new(x, ground.height + 0.05, z), culprit, EntityId::NONE);
+    }
+
+    /// A stimulus reaching the air of cell `at`, over a surface at `height`.
+    fn react_air(&mut self, at: Coord, height: f32, stimulus: usize, culprit: u32) {
+        let cell = self.field.get(at);
+        let held = if self.at_level(&cell, height) { cell.air() } else { None };
+        let Some(rule) = self.index.find(scope::AIR, stimulus, held) else { return };
+        let rule = &self.defs.rules[rule];
+        match held.filter(|_| rule.flood != 0) {
+            Some(from) => self.flood_air(at, height, rule, from, culprit),
+            None => self.air_effect(at, height, rule, culprit),
         }
-        if on_air {
-            let cell = self.field.get(at);
-            let current = if self.at_level(&cell, ground.height) { cell.air() } else { None };
-            if let Some(rule) = self.find(chain, scope::AIR, current) {
-                match current.filter(|_| rule.flood != 0) {
-                    Some(from) => self.flood_air(at, ground.height, &rule, from, culprit),
-                    None => self.air_effect(at, ground.height, &rule, culprit),
-                }
-                let middle = ground.height + self.defs.settings.cloud_height * 0.5;
-                self.outcomes(&rule, Vec3::new(x, middle, z), culprit, EntityId::NONE);
-            }
-        }
+        let (x, z) = self.field.centre(at);
+        let middle = height + self.field.settings().cloud_height * 0.5;
+        self.outcomes(rule, Vec3::new(x, middle, z), culprit, EntityId::NONE);
     }
 
     /// Whether `cell` holds something on the level of a surface at `height`.
@@ -579,10 +582,12 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
     /// reaching a lake still runs on into the puddles on its shore.
     fn flood_ground(&mut self, start: Coord, ground: Ground, rule: &Rule, from: usize, culprit: u32) {
         let tolerance = self.tolerance();
-        let mut seen: BTreeSet<Coord> = BTreeSet::from([start]);
-        let mut queue: VecDeque<(Coord, f32)> = VecDeque::from([(start, ground.height)]);
-        let mut regions: Vec<(u32, Ground)> = Vec::new();
-        while let Some((at, level)) = queue.pop_front() {
+        let mut front = Front::default();
+        front.reach(start, ground.height);
+        let mut regions: Vec<Ground> = Vec::new();
+        let mut next = 0;
+        while let Some(&(at, level)) = front.cells.get(next) {
+            next += 1;
             let (x, z) = self.field.centre(at);
             let Some(g) = self.host.ground(x, z, level + tolerance) else { continue };
             if (g.height - level).abs() > tolerance {
@@ -590,59 +595,49 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
             }
             let cell = self.field.get(at);
             let held = if self.at_level(&cell, g.height) { cell.ground() } else { None };
-            let mut next: Vec<(Coord, f32)> = Vec::new();
             if held == Some(from) {
                 self.ground_effect(at, g, rule, culprit);
-                next.extend(NEIGHBOURS.iter().map(|&(di, dj)| ((at.0 + di, at.1 + dj), g.height)));
+                front.reach_round(at, g.height);
             } else if held.is_none()
                 && g.region != 0
                 && self.field.under(&g).map(|(m, _)| m) == Some(from)
-                && !regions.iter().any(|(r, _)| *r == g.region)
+                && !regions.iter().any(|r| r.region == g.region)
             {
-                regions.push((g.region, g));
-                // The cells holding `from` on its shore, wherever they are.
-                let shore: Vec<(Coord, f32)> = self
-                    .field
-                    .cells()
-                    .filter(|(_, c)| c.ground() == Some(from))
-                    .filter(|&(c, cell)| {
-                        NEIGHBOURS.iter().any(|&(di, dj)| {
-                            let (nx, nz) = self.field.centre((c.0 + di, c.1 + dj));
-                            self.host
-                                .ground(nx, nz, cell.level() + tolerance)
-                                .is_some_and(|n| n.region == g.region && (n.height - cell.level()).abs() <= tolerance)
-                        })
-                    })
-                    .map(|(c, cell)| (c, cell.level()))
-                    .collect();
-                next.extend(shore);
-            }
-            for (n, level) in next {
-                if seen.len() >= FLOOD_LIMIT {
-                    break;
-                }
-                if seen.insert(n) {
-                    queue.push_back((n, level));
-                }
+                regions.push(g);
+                self.shore(g.region, from, &mut front);
             }
         }
-        if let Some(m) = rule.becomes.get() {
-            for (region, g) in regions {
-                if g.base == Some(m) {
-                    self.field.drain(region); // back to what it is
-                    continue;
-                }
-                let until = self.until(rule, m);
-                let native = g.base.map_or(0, |b| b as u8 + 1);
-                let source = if culprit != 0 { culprit } else { self.field.flood(region).map_or(0, |f| f.source) };
-                self.field.set_flood(Flood {
-                    region,
-                    material: m as u8 + 1,
-                    native,
-                    height: centimetres(g.height),
-                    until,
-                    source,
-                });
+        let Some(m) = rule.becomes.get() else { return };
+        for g in regions {
+            if g.base == Some(m) {
+                self.field.drain(g.region); // back to what it is
+                continue;
+            }
+            let source = if culprit != 0 { culprit } else { self.field.flood(g.region).map_or(0, |f| f.source) };
+            self.field.set_flood(Flood {
+                region: g.region,
+                material: m as u8 + 1,
+                native: g.base.map_or(0, |b| b as u8 + 1),
+                height: centimetres(g.height),
+                until: self.until(rule, m),
+                source,
+            });
+        }
+    }
+
+    /// Have a flood visit every cell of ground `from` with a cell of `region` beside it, on its level, wherever
+    /// they are.
+    fn shore(&self, region: u32, from: usize, front: &mut Front) {
+        let tolerance = self.tolerance();
+        for (at, cell) in self.field.cells().filter(|(_, c)| c.ground() == Some(from)) {
+            let level = cell.level();
+            let beside = FOUR.iter().any(|&(di, dj)| {
+                let (x, z) = self.field.centre((at.0 + di, at.1 + dj));
+                let ground = self.host.ground(x, z, level + tolerance);
+                ground.is_some_and(|n| n.region == region && (n.height - level).abs() <= tolerance)
+            });
+            if beside {
+                front.reach(at, level);
             }
         }
     }
@@ -651,50 +646,46 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
     /// connected to it (four neighbours, each on the level of the one before).
     fn flood_air(&mut self, start: Coord, height: f32, rule: &Rule, from: usize, culprit: u32) {
         let tolerance = centimetres(self.tolerance()) as i32;
-        let mut seen: BTreeSet<Coord> = BTreeSet::from([start]);
-        let mut queue: VecDeque<(Coord, i16)> = VecDeque::from([(start, centimetres(height))]);
-        while let Some((at, level)) = queue.pop_front() {
+        let mut front = Front::default();
+        // Levels in centimetres, as cells keep them.
+        front.reach(start, f32::from(centimetres(height)));
+        let mut next = 0;
+        while let Some(&(at, level)) = front.cells.get(next) {
+            next += 1;
             let cell = self.field.get(at);
             if cell.air() != Some(from) || (cell.height as i32 - level as i32).abs() > tolerance {
                 continue;
             }
             self.air_effect(at, cell.level(), rule, culprit);
-            for (di, dj) in NEIGHBOURS {
-                let n = (at.0 + di, at.1 + dj);
-                if seen.len() >= FLOOD_LIMIT {
-                    break;
-                }
-                if seen.insert(n) {
-                    queue.push_back((n, cell.height));
-                }
-            }
+            front.reach_round(at, f32::from(cell.height));
         }
     }
 
-    /// A stimulus (as `chain`) reaching entity `entity` (centred at `at`): its statuses react
+    /// A stimulus reaching entity `entity` (centred at `at`): its statuses react
     /// ([`Statuses::react`]), and each rule that applied chains on and signals from there.
-    fn react_entity(&mut self, entity: EntityId, at: Vec3, chain: &[usize], culprit: u32) {
-        let Some(was) = self.world.get::<Statuses>(entity).copied() else { return };
-        let mut statuses = was;
+    fn react_entity(&mut self, entity: EntityId, at: Vec3, stimulus: usize, culprit: u32) {
         let source = self.source(culprit);
-        for rule in statuses.react(self.defs, chain, source) {
-            self.outcomes(&rule, at, culprit, entity);
+        let mut applied = std::mem::take(&mut self.applied);
+        applied.clear();
+        // One no rule changes is as it was: nothing is written.
+        self.world.amend(entity, |s: &mut Statuses| s.react(self.defs, self.index, stimulus, source, &mut applied));
+        for &rule in &applied {
+            self.outcomes(&self.defs.rules[rule as usize], at, culprit, entity);
         }
-        // One no rule changed is as it was: nothing to write.
-        if statuses != was {
-            self.world.insert(entity, statuses);
-        }
+        self.applied = applied;
     }
 
     /// Materials whose time is up become what they decay to (ground ones leave their cloud); a
     /// flood decaying back into what its region is made of drains away. The field's clock takes a
-    /// step first, if anything is timed; only what runs out now is touched, and the cells are
-    /// not looked through while the soonest of their timers is still to come.
+    /// step first, if anything is timed; only what runs out now is touched, and a chunk is
+    /// not looked through while the soonest of its timers is still to come.
     fn decay(&mut self) {
+        self.field.look();
         if !self.field.timed() {
             return;
         }
         self.field.advance();
+        self.field.look(); // its timers went back with the clock, now and then
         let now = self.field.now();
         let up = |until: u32| until != 0 && until <= now;
         let floods: Vec<Flood> = self.field.floods().iter().copied().filter(|f| up(f.until)).collect();
@@ -709,91 +700,101 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
                 None => self.field.drain(flood.region),
             }
         }
-        if !self.field.due() {
-            return;
-        }
-        let cells: Vec<(Coord, Cell)> = self
-            .field
-            .cells()
-            .filter(|(_, c)| (c.air().is_some() && up(c.air_until)) || (c.ground().is_some() && up(c.ground_until)))
+        let due = self.field.chunks().iter().filter(|(place, _)| place.survey.soonest <= now);
+        let ended: Vec<(Coord, Cell)> = due
+            .flat_map(|(place, cells)| ones(place.held).map(|k| (place.cell(k), cells[k])))
+            .filter(|(_, c)| (c.air != 0 && up(c.air_until)) || (c.ground != 0 && up(c.ground_until)))
             .collect();
-        for (at, mut cell) in cells {
-            if let Some(m) = cell.air()
-                && up(cell.air_until)
-            {
-                let next = self.defs.materials.get(m).and_then(|d| d.decays_to.get());
-                cell.air = next.map_or(0, |n| n as u8 + 1);
-                cell.air_until = next.map_or(0, |n| self.material_until(n));
-            }
-            if let Some(m) = cell.ground()
-                && up(cell.ground_until)
-            {
-                let def = self.defs.materials.get(m).copied().unwrap_or_default();
-                let next = def.decays_to.get();
-                cell.ground = next.map_or(0, |n| n as u8 + 1);
-                cell.ground_until = next.map_or(0, |n| self.material_until(n));
-                if let Some(cloud) = def.leaves.get() {
-                    cell.air = cloud as u8 + 1;
-                    cell.air_until = self.material_until(cloud);
-                }
-                if next.is_some() {
-                    // Ice over a lake melting back into water is just the lake again.
-                    let (x, z) = self.field.centre(at);
-                    let level = cell.level();
-                    let base = self
-                        .host
-                        .ground(x, z, level + self.tolerance())
-                        .filter(|g| (g.height - level).abs() <= self.tolerance());
-                    if base.is_some_and(|g| g.base == next) {
-                        cell.ground = 0;
-                    }
-                }
-            }
-            self.field.set(at, cell);
+        for (at, cell) in ended {
+            self.run_out(at, cell, up);
         }
+    }
+
+    /// What `cell` holds whose time is `up` is over.
+    fn run_out(&mut self, at: Coord, mut cell: Cell, up: impl Fn(u32) -> bool) {
+        if let Some(m) = cell.air()
+            && up(cell.air_until)
+        {
+            let next = self.defs.materials.get(m).and_then(|d| d.decays_to.get());
+            cell.air = next.map_or(0, |n| n as u8 + 1);
+            cell.air_until = next.map_or(0, |n| self.material_until(n));
+        }
+        if let Some(m) = cell.ground()
+            && up(cell.ground_until)
+        {
+            let def = self.defs.materials.get(m).copied().unwrap_or_default();
+            let next = def.decays_to.get();
+            cell.ground = next.map_or(0, |n| n as u8 + 1);
+            cell.ground_until = next.map_or(0, |n| self.material_until(n));
+            if let Some(cloud) = def.leaves.get() {
+                cell.air = cloud as u8 + 1;
+                cell.air_until = self.material_until(cloud);
+            }
+            if next.is_some() {
+                // Ice over a lake melting back into water is just the lake again.
+                let ((x, z), level, tolerance) = (self.field.centre(at), cell.level(), self.tolerance());
+                let base = self.host.ground(x, z, level + tolerance).filter(|g| (g.height - level).abs() <= tolerance);
+                if base.is_some_and(|g| g.base == next) {
+                    cell.ground = 0;
+                }
+            }
+        }
+        self.field.set(at, cell);
     }
 
     /// Materials that spread pass their stimulus to the four neighbouring cells of their layer at
     /// their level, all decided from the field as it was before any of them, so the order cells
     /// are visited in never shows.
     fn spread(&mut self) {
-        let emits = |m: usize| self.defs.materials.get(m).is_some_and(|d| d.emit.get().is_some());
-        if !self.field.may_hold(emits) {
-            return;
-        }
-        let mut emissions: Vec<(usize, Coord, f32, u32, u32)> = Vec::new();
-        for (at, cell) in self.field.cells() {
-            for (layer, material) in [(layer::GROUND, cell.ground()), (layer::AIR, cell.air())] {
-                let Some(def) = material.and_then(|m| self.defs.materials.get(m)) else { continue };
-                let Some(stimulus) = def.emit.get() else { continue };
-                let left = self.field.left(if layer == layer::GROUND { cell.ground_until } else { cell.air_until });
-                if def.emit_for > 0 && def.duration_ticks.saturating_sub(left) >= def.emit_for {
-                    continue; // its front has passed
-                }
-                let every = def.emit_every.max(1) as u64;
-                if !(self.tick + hash(at, layer as u64)).is_multiple_of(every) {
-                    continue;
-                }
-                if def.emit_chance < 1.0 && unit(hash(at, self.tick ^ ((layer as u64 + 1) << 56))) >= def.emit_chance {
-                    continue;
-                }
-                for (di, dj) in NEIGHBOURS {
-                    emissions.push((stimulus, (at.0 + di, at.1 + dj), cell.level(), cell.source, layer));
+        self.field.look();
+        let (spreading, tick) = (self.index.spreading, self.world.tick());
+        let mut emissions: Vec<Emission> = Vec::new();
+        for (place, cells) in self.field.chunks().iter().filter(|(p, _)| p.survey.materials.meets(spreading)) {
+            for k in ones(place.held) {
+                let (at, cell) = (place.cell(k), &cells[k]);
+                for (layer, material, until) in
+                    [(layer::GROUND, cell.ground(), cell.ground_until), (layer::AIR, cell.air(), cell.air_until)]
+                {
+                    let Some(material) = material.filter(|&m| spreading.has(m)) else { continue };
+                    let def = &self.defs.materials[material];
+                    let Some(stimulus) = def.emit.get() else { continue };
+                    if def.emit_for > 0 && def.duration_ticks.saturating_sub(self.field.left(until)) >= def.emit_for {
+                        continue; // its front has passed
+                    }
+                    let every = def.emit_every.max(1) as u64;
+                    if !tick.wrapping_add(hash(at, layer as u64)).is_multiple_of(every) {
+                        continue;
+                    }
+                    if def.emit_chance < 1.0 && unit(hash(at, tick ^ ((layer as u64 + 1) << 56))) >= def.emit_chance {
+                        continue;
+                    }
+                    let (level, culprit) = (cell.level(), cell.source);
+                    emissions.extend(FOUR.map(|(di, dj)| {
+                        Emission { stimulus, at: (at.0 + di, at.1 + dj), level, culprit, layer }
+                    }));
                 }
             }
         }
-        for (stimulus, at, level, culprit, layer) in emissions {
-            let (x, z) = self.field.centre(at);
-            let tolerance = self.tolerance();
-            let Some(ground) = self.host.ground(x, z, level + tolerance) else { continue };
-            if ground.height < level - tolerance && !integra_kernel::fault!("reactions.spreads_down_over_edges") {
+        for e in emissions {
+            // Nothing to ask the ground for where no rule could apply to what may be there.
+            let cell = self.field.get(e.at);
+            let held = if e.layer == layer::GROUND { cell.ground() } else { cell.air() };
+            let applies = |held| self.index.find(e.layer, e.stimulus, held).is_some();
+            if !applies(held) && !applies(None) {
+                continue;
+            }
+            let ((x, z), tolerance) = (self.field.centre(e.at), self.tolerance());
+            let Some(ground) = self.host.ground(x, z, e.level + tolerance) else { continue };
+            if ground.height < e.level - tolerance && !integra_kernel::fault!("reactions.spreads_down_over_edges") {
                 continue; // no ground at this level there: it does not spread over an edge
             }
-            // Spreading runs through what cells hold, not through what the ground merely is: a
-            // bolt into a lake electrifies where it lands, not the whole lake.
-            let ground = Ground { base: None, region: 0, ..ground };
-            let chain = self.defs.chain(stimulus);
-            self.react_cell(at, ground, &chain, culprit, layer == layer::GROUND, layer == layer::AIR);
+            if e.layer == layer::GROUND {
+                // Spreading runs through what cells hold, not through what the ground merely is: a
+                // bolt into a lake electrifies where it lands, not the whole lake.
+                self.react_ground(e.at, Ground::new(ground.height, None), e.stimulus, e.culprit);
+            } else {
+                self.react_air(e.at, ground.height, e.stimulus, e.culprit);
+            }
         }
     }
 
@@ -805,10 +806,11 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
     /// the reactor, then cell by cell), and where the field holds nothing either that reactor is
     /// not looked at at all.
     fn contact(&mut self) {
-        let reactors: Vec<Reactor> =
-            self.reactors.iter().copied().filter(|r| self.world.has::<Statuses>(r.entity)).collect();
         let mut touched: Vec<(usize, u32)> = Vec::new();
-        for reactor in reactors {
+        for reactor in self.reactors {
+            if !self.world.has::<Statuses>(reactor.entity) {
+                continue;
+            }
             let b = reactor.bounds;
             let (i0, j0) = self.field.coord(b.min.x, b.min.z);
             let (i1, j1) = self.field.coord(b.max.x, b.max.z);
@@ -836,8 +838,7 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
             }
             for &(m, culprit) in &touched {
                 if let Some(stimulus) = self.defs.materials.get(m).and_then(|d| d.contact.get()) {
-                    let chain = self.defs.chain(stimulus);
-                    self.react_entity(reactor.entity, b.center(), &chain, culprit);
+                    self.react_entity(reactor.entity, b.center(), stimulus, culprit);
                 }
             }
         }
@@ -846,38 +847,36 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
     /// Statuses age, act on the ground under their bearers (when the game listed them), and run
     /// out.
     fn statuses(&mut self) {
+        let (defs, reactors, queue) = (self.defs, self.reactors, &mut self.queue);
         for entity in self.world.ids_with::<Statuses>() {
-            let was = *self.world.get::<Statuses>(entity).expect("listed");
-            let mut statuses = was;
-            let bounds = self.reactors.iter().find(|r| r.entity == entity).map(|r| r.bounds);
-            for slot in statuses.slots.iter_mut().filter(|a| a.status != 0) {
-                slot.age = slot.age.saturating_add(1);
-                let def = slot.status().and_then(|s| self.defs.statuses.get(s)).copied().unwrap_or_default();
-                if let (Some(stimulus), Some(b)) = (def.emit.get(), bounds)
-                    && slot.age.is_multiple_of(def.emit_every.max(1))
-                    && (def.emit_for == 0 || slot.age <= def.emit_for)
-                {
-                    let (c, half) = (b.center(), b.half_extents());
-                    self.queue.push_back(Hit {
-                        stimulus,
-                        at: Vec3::new(c.x, b.min.y + 0.05, c.z),
-                        radius: half.x.max(half.z),
-                        culprit: culprit(slot.source),
-                        field: true,
-                        entities: false,
-                    });
-                }
-                if slot.ticks > 0 {
-                    slot.ticks -= 1;
-                    if slot.ticks == 0 {
-                        *slot = Default::default();
+            // One with no status is as it was: nothing is written.
+            self.world.amend(entity, |statuses: &mut Statuses| {
+                for slot in statuses.slots.iter_mut().filter(|a| a.status != 0) {
+                    slot.age = slot.age.saturating_add(1);
+                    let def = slot.status().and_then(|s| defs.statuses.get(s)).copied().unwrap_or_default();
+                    let due = slot.age.is_multiple_of(def.emit_every.max(1))
+                        && (def.emit_for == 0 || slot.age <= def.emit_for);
+                    if let Some(stimulus) = def.emit.get().filter(|_| due)
+                        && let Some(b) = reactors.iter().find(|r| r.entity == entity).map(|r| r.bounds)
+                    {
+                        let (c, half) = (b.center(), b.half_extents());
+                        queue.push_back(Hit {
+                            stimulus,
+                            at: Vec3::new(c.x, b.min.y + 0.05, c.z),
+                            radius: half.x.max(half.z),
+                            culprit: culprit(slot.source),
+                            field: true,
+                            entities: false,
+                        });
+                    }
+                    if slot.ticks > 0 {
+                        slot.ticks -= 1;
+                        if slot.ticks == 0 {
+                            *slot = Default::default();
+                        }
                     }
                 }
-            }
-            // One with no status is as it was: nothing to write.
-            if statuses != was {
-                self.world.insert(entity, statuses);
-            }
+            });
         }
     }
 }

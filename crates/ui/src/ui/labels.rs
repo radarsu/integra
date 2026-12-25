@@ -1,8 +1,10 @@
 //! Labels placed round their anchors ([`Labels`]): after layout and before painting, each group's
 //! obstacles are gathered and its labels placed one by one where they cover least.
 
-use crate::doc::{Display, Label, Node};
-use super::{Painter, condition, number};
+use crate::doc::{Display, Document, Label};
+use super::kept::Kept;
+use super::paint::Painter;
+use super::{condition, number};
 
 /// Where each label of a document goes this frame, and the buffers placing them reuses (so a
 /// frame allocates nothing once they have grown).
@@ -10,6 +12,9 @@ use super::{Painter, condition, number};
 pub(super) struct Labels {
     /// Each label's spot, by its [`Label::ordinal`]; one not placed this frame keeps its last.
     pub at: Vec<Spot>,
+    /// The spots before this frame's were found, and the nodes they are of.
+    last: Vec<Spot>,
+    nodes: Vec<usize>,
     /// This frame's labels to place, and the obstacles they keep clear of, by group.
     wanted: Vec<Wanted>,
     obstacles: Vec<(usize, [f32; 4])>,
@@ -19,7 +24,7 @@ pub(super) struct Labels {
 
 /// Where a label is drawn: its top left from its parent's, pixels; unless it is left `out` (an
 /// optional label with no room), when it is drawn nowhere.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Spot {
     pub offset: [f32; 2],
     pub out: bool,
@@ -42,15 +47,16 @@ struct Wanted {
 const EDGE: f32 = 0.01;
 
 impl Labels {
-    /// For a document of `count` labels.
-    pub fn new(count: usize) -> Labels {
-        Labels { at: vec![Spot::default(); count], ..Labels::default() }
+    /// For the labels of `doc`.
+    pub fn new(doc: &Document) -> Labels {
+        let nodes = (0..doc.nodes.len()).filter(|&at| doc.nodes[at].spec.label.is_some()).collect();
+        Labels { at: vec![Spot::default(); doc.labels], nodes, ..Labels::default() }
     }
 
     /// Place this frame's labels as surveyed, group by group, on a screen `scale` pixels to the
     /// reference pixel ([`Label`]).
     fn place(&mut self, scale: f32) {
-        let Labels { at, wanted, obstacles, placed } = self;
+        let Labels { at, wanted, obstacles, placed, .. } = self;
         wanted.sort_unstable_by_key(|w| (w.group, !w.first, w.ordinal));
         let gap = Label::GAP * scale;
         let mut group = usize::MAX;
@@ -135,38 +141,49 @@ fn within(a: &[f32; 4], b: &[f32; 4]) -> bool {
 impl<'a> Painter<'a> {
     /// Place this frame's labels, if the document has any: survey the laid-out tree for the labels
     /// to place and the obstacles they keep clear of, then place them ([`Labels`]).
-    pub(super) fn place_labels(&mut self, root: &'a Node, id: taffy::NodeId) {
+    pub(super) fn place_labels(&mut self, kept: &mut Kept) {
         let Some(labels) = self.labels.as_mut() else { return };
         labels.wanted.clear();
         labels.obstacles.clear();
         let [width, height] = self.viewport;
-        self.survey(root, id, [0.0, 0.0], [0.0, 0.0, width, height], 1.0);
+        self.warnings.clear();
+        self.survey(0, [0.0, 0.0], [0.0, 0.0, width, height], 1.0);
+        kept.told |= kept.labelled != self.warnings;
+        std::mem::swap(&mut kept.labelled, &mut self.warnings);
         let scale = self.scale;
-        self.labels.as_mut().expect("a document with labels").place(scale);
+        let labels = self.labels.as_mut().expect("a document with labels");
+        labels.last.clone_from(&labels.at);
+        labels.place(scale);
+        for (i, &node) in labels.nodes.iter().enumerate() {
+            if labels.at[i] != labels.last[i] {
+                kept.stale(node);
+            }
+        }
     }
 
-    /// Note the labels to place and the obstacles under `node`, which its parent, at `parent` on
+    /// Note the labels to place and the obstacles under node `at`, which its parent, at `parent` on
     /// screen and as shown as `parent_shown`, lays out from `origin`: where `paint` puts them
     /// (where they land, not where an entrance has them on the way).
-    fn survey(&mut self, node: &'a Node, id: taffy::NodeId, origin: [f32; 2], parent: [f32; 4], parent_shown: f32) {
+    fn survey(&mut self, at: usize, origin: [f32; 2], parent: [f32; 4], parent_shown: f32) {
+        let node = &self.doc.nodes[at];
         let spec = &node.spec;
         if !node.has_labels {
             return;
         }
-        let present = spec.present.as_ref().is_none_or(|c| condition(c, self.values, self.warnings));
-        if spec.style.display == Display::None || !(present || self.state[self.state_of[node.index]].staying) {
+        let present = spec.present.as_ref().is_none_or(|c| condition(c, self.values, &mut self.warnings));
+        if spec.style.display == Display::None || !(present || self.state[node.state].staying) {
             return;
         }
-        let Ok(&layout) = self.tree.layout(id) else { return };
+        let laid = self.layout.placed[at];
         let shown = parent_shown * self.target(spec);
-        let placed = self.placement(node, shown > 0.0);
-        let laid = [origin[0] + layout.location.x, origin[1] + layout.location.y, layout.size.width, layout.size.height];
-        let rect = self.put(spec, laid, placed);
+        let placed = self.placement(at, shown > 0.0);
+        let rect = self.put(spec, &laid, origin, placed);
         if let Some(label) = &spec.label {
             // Under a label is no label nor obstacle ([`doc::load`] refuses them).
             if present && shown > 0.0 {
-                let first = label.first.as_ref().is_some_and(|c| condition(c, self.values, self.warnings));
-                let [x, y, size] = label.around.each_ref().map(|n| number(n, self.values, self.warnings) * self.scale);
+                let first = label.first.as_ref().is_some_and(|c| condition(c, self.values, &mut self.warnings));
+                let [x, y, size] =
+                    label.around.each_ref().map(|n| number(n, self.values, &mut self.warnings) * self.scale);
                 self.labels.as_mut().expect("a document with labels").wanted.push(Wanted {
                     ordinal: label.ordinal,
                     group: label.group.slot,
@@ -184,10 +201,12 @@ impl<'a> Painter<'a> {
         {
             self.labels.as_mut().expect("a document with labels").obstacles.push((group.slot, rect));
         }
-        for child in &node.children {
-            if let Some(child_id) = self.ids[child.index] {
-                self.survey(child, child_id, [rect[0], rect[1]], rect, shown);
-            }
+        // What is under a text is not laid out.
+        let end = if node.text.is_some() { at } else { node.end };
+        let mut child = at + 1;
+        while child < end {
+            self.survey(child, [rect[0], rect[1]], rect, shown);
+            child = self.doc.nodes[child].end;
         }
     }
 }

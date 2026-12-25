@@ -250,7 +250,10 @@ fn packet_compaction_matches_scalar_culling_in_order() {
                 let bounds = (centre, 1.0);
                 let mut reference = vec![make(-1)];
                 let mut actual = reference.clone();
-                cull_instances(&instances[..end], bounds, |c, r| view.sees(c, r), &mut reference);
+                reference.extend(instances[..end].iter().filter(|i| {
+                    let (c, r) = instance_sphere(i, bounds);
+                    view.sees(c, r)
+                }));
                 view.cull_instances(&instances[..end], bounds, &mut actual);
                 assert_eq!(actual, reference);
             }

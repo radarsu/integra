@@ -321,7 +321,7 @@ pub(crate) async fn create_pipelines(
                 _ => {
                     let (emit, sim) = (&shaders["vfx emit"], &shaders["vfx sim"]);
                     let emit_layout = pipeline_layout("vfx emitters", &[Some(&l.emit)]);
-                    let step_layout = pipeline_layout("vfx sim step", &[Some(&l.sim)]);
+                    let step_layout = pipeline_layout("vfx sim step", &[Some(&l.sim), Some(&l.counters)]);
                     let draw_layout = pipeline_layout("vfx sim draw", &[Some(&l.sim), Some(&l.looks)]);
                     Some(VfxCompute {
                         step: compute_pipeline(&b, "vfx sim step", &step_layout, sim, "cs_step").await,

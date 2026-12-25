@@ -133,8 +133,7 @@ fn features_switched_off_cost_nothing() {
     // frame does.
     renderer.draw(&frame(&[])).expect("draws with everything off");
     renderer.draw(&frame(&[])).expect("draws with everything off");
-    let passes: Vec<&str> = renderer.frame_stats().passes.iter().map(|p| p.pass).collect();
-    assert_eq!(passes, ["scene", "composite"], "only the scene and its composite are drawn");
+    assert_eq!(passes_but_the_air(renderer), ["scene", "composite"], "only the scene and its composite are drawn");
 
     let rich = Settings { weather: 1.0, hero_shadows: 1, tags: true, layers: true, ..Settings::default() };
     pollster::block_on(renderer.set_settings(rich));
@@ -182,8 +181,7 @@ fn the_flat_path_draws_straight_to_the_output() {
     }
     renderer.draw(&frame(&[])).expect("draws flat");
     renderer.draw(&frame(&[])).expect("draws flat");
-    let passes: Vec<&str> = renderer.frame_stats().passes.iter().map(|p| p.pass).collect();
-    assert_eq!(passes, ["scene"], "nothing but the scene, straight to the output");
+    assert_eq!(passes_but_the_air(renderer), ["scene"], "nothing but the scene, straight to the output");
     let still = renderer.render_image(&frame(&[])).expect("a flat still");
     assert!(still.chunks(4).any(|p| p[..3] != [0, 0, 0]), "the flat still is drawn");
     // And back to the full path: its own shader variants and float storage again.
@@ -360,7 +358,11 @@ fn first_draw_compiles_only_bound_pipelines() {
     assert!(r.shader_bytes().iter().any(|&(label, _)| label == "mesh plain"));
     assert_eq!(original, r.read_image().unwrap());
     // The empty-grid shortcut must clear a previously lit frame and allow the
-    // exact same light to return with no other changes to the scene.
+    // exact same light to return with no other changes to the scene. Below `High` there is no
+    // grid, and a light fades in over time (lights.rs `Steady`).
+    if r.tier() < Tier::High {
+        return;
+    }
     let lights = [PointLight { position: [0.0, 1.0, 2.0], radius: 5.0, color: [1.0, 0.1, 0.0], intensity: 10.0 }];
     scene.effects.lights = &lights;
     r.draw(&scene).unwrap();

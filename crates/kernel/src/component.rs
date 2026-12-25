@@ -127,6 +127,11 @@ impl Schema {
         }
     }
 
+    /// Where the component of the type `type_id` is, if it is in this schema.
+    pub(crate) fn place_of(&self, type_id: TypeId) -> Option<usize> {
+        self.by_type.get(&type_id).copied()
+    }
+
     pub fn index_of_name(&self, name: &str) -> Option<usize> {
         self.by_name.get(name).copied()
     }

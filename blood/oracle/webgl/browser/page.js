@@ -33,6 +33,9 @@ async function start(page, name = "page_open", ...more) {
   return lend(page, wgsl.length, (at, size) => page[name](at, size, ...more), wgsl);
 }
 
+/// The scenes of `ours/bench.blood` and `theirs`, by number.
+const SCENES = ["a uniform a draw", "an instance a draw", "an instance from elsewhere every frame"];
+
 /// Draws the pictures: `{ said, pictures: { name: bytes } }`.
 async function draw(page, handle) {
   page.page_draw(handle);
@@ -290,7 +293,7 @@ window.checks = {
     return { stages: stages.length, distinct, compiled: shaders.size, linked: mine.length, lonely, wrong, error };
   },
 
-  /// Milliseconds a frame of a thousand draws takes, over ours and over the Rust's, turn by turn. With
+  /// Milliseconds a frame of a thousand draws takes in each of `SCENES`, over ours and over the Rust's, turn by turn. With
   /// `idle` WebGL's own functions do nothing, which leaves what the executors themselves take.
   async bench(rounds, idle) {
     const { default: init, open: openTheirs } = await import("./theirs/webgl_bench.js");
@@ -303,10 +306,10 @@ window.checks = {
     const drain = (gl) => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
     const frames = [(scene) => page.bench_frame(handle, scene), (scene) => theirs.frame(scene)];
     // Programs link, buffers settle and the engine compiles its hottest code first.
-    for (let i = 0; i < 40; i++) for (const scene of [0, 1]) for (const frame of frames) frame(scene);
+    for (let i = 0; i < 40; i++) for (const scene of SCENES.keys()) for (const frame of frames) frame(scene);
     contexts.forEach(drain);
     const seenBefore = [];
-    for (const scene of [0, 1]) {
+    for (const scene of SCENES.keys()) {
       frames.forEach((frame) => frame(scene));
       const [a, b] = [mine, other].map(seen);
       seenBefore.push({ ...compare(a, b), lit: a.filter((byte, i) => i % 4 !== 3 && byte > 0).length });
@@ -317,16 +320,17 @@ window.checks = {
       for (const name of [
         "drawElementsInstanced", "drawArraysInstanced", "bindBufferRange", "bindBuffer", "bindVertexArray", "useProgram",
         "bufferSubData", "uniform1ui", "bindTexture", "activeTexture", "bindSampler", "blitFramebuffer", "bindFramebuffer",
-        "clearBufferfv", "colorMask", "viewport", "enable", "disable",
+        "clearBufferfv", "colorMask", "viewport", "enable", "disable", "vertexAttribPointer", "enableVertexAttribArray",
+        "vertexAttribDivisor", "deleteVertexArray",
       ]) {
         kept[name] = proto[name];
         proto[name] = () => {};
       }
     }
     const counts = [];
-    const times = [[[], []], [[], []]];
+    const times = SCENES.map(() => [[], []]);
     for (let round = 0; round < rounds; round++) {
-      for (const scene of [0, 1]) {
+      for (const scene of SCENES.keys()) {
         for (const who of round % 2 ? [1, 0] : [0, 1]) {
           const from = performance.now();
           for (let i = 0; i < (idle ? 20 : 5); i++) frames[who](scene);
@@ -338,7 +342,7 @@ window.checks = {
     }
     if (!idle) {
       // What each asks of WebGL for one frame.
-      for (const scene of [0, 1]) {
+      for (const scene of SCENES.keys()) {
         for (const who of [0, 1]) {
           const calls = {};
           for (const name of Object.getOwnPropertyNames(proto)) {
@@ -359,7 +363,7 @@ window.checks = {
     Object.assign(proto, kept);
     const middle = (all) => all.toSorted((a, b) => a - b)[all.length >> 1];
     const table = times.map(([ours, rust], scene) => ({
-      scene: scene ? "an instance a draw" : "a uniform a draw",
+      scene: SCENES[scene],
       blood: middle(ours), rust: middle(rust), bloodBest: Math.min(...ours), rustBest: Math.min(...rust),
     }));
     const faults = words(page, (at, size) => page.bench_say(handle, at, size));

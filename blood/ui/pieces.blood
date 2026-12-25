@@ -1,0 +1,269 @@
+/// What a frame need not paint again: a document in pieces, each standing as it was painted while nothing it shows
+/// changes, and the rows of quads and reports a frame leaves in place where they did.
+///
+/// What a node is painted from is what it binds, where it is laid out, what it is painted within ([[Above]]), its
+/// animation state and the pictures in the atlas. A piece is painted again when one of those moved, and until it comes
+/// to rest: a frame that would step nothing in it on and draw it the same is what it stands for.
+namespace ig.ui
+
+/// How many nodes a piece has at most: few enough that painting one again is cheap, and enough that looking at each
+/// costs less than they do.
+priv const PIECE: u64 = 24
+
+/// A stretch of a row, `from..to`.
+@derive(Copy, Eq, Default)
+priv struct Run { from: u64 = 0, to: u64 = 0 }
+
+/// A document's nodes as they are painted: a few on the way down, painted every frame, and under them the pieces.
+@derive(Default)
+priv struct Pieces {
+    /// The root first.
+    spines: Vec<Spine> = []
+    all: Vec<Piece> = []
+    /// Each node's piece, none for a node of the spines.
+    of: Vec<Option<u64>> = []
+    /// What the document bound last frame, by slot.
+    last: Vec<Option<Value>> = []
+    /// What decides a node's place in the layout changed.
+    restyle: bool = true
+    /// What restyling, placing labels and painting the spines warned of.
+    restyled: Vec<str> = []
+    labelled: Vec<str> = []
+    spined: Vec<str> = []
+    /// The warnings of some part are not what they were.
+    told: bool = true
+}
+
+/// A node with too much under it for one piece.
+priv struct Spine {
+    node: u64
+    parts: Vec<Branch> = []
+    /// The last frame it was painted, and its own quads and report in it.
+    shown: u64 = 0
+    quads: Run = .{}
+    report: u64 = 0
+}
+
+/// What is under a spine, in the order it is painted.
+@derive(Copy)
+priv enum Branch { Spine { at: u64 }, Piece { at: u64 } }
+
+/// Nodes painted together or not at all: the trees of a few siblings.
+@derive(Default)
+priv struct Piece {
+    nodes: Run = .{}
+    /// A node in it animates with another of its key: whatever it reads, it may be moved.
+    shared: bool = false
+    /// Something it is painted from changed since it was.
+    stale: bool = false
+    /// The last frame would paint it again as it is.
+    rests: bool = false
+    above: Above = .{}
+    /// Which pictures its quads show ([[Kept]]`.pictured`).
+    pictured: u64 = 0
+    /// The last frame it was painted, and the last that showed it (painted, or as it was).
+    painted: u64 = 0
+    shown: u64 = 0
+    /// Its quads and reports among that frame's.
+    quads: Run = .{}
+    reports: Run = .{}
+    /// The shelves of the atlas its quads read from, by their first row.
+    shelves: Vec<u32> = []
+    warnings: Vec<str> = []
+    /// Its warnings were among the last frame's.
+    said: bool = false
+}
+
+priv fn pieces_of(doc: Document) -> Pieces {
+    let p = Pieces { of: Vec.filled(doc.nodes.len(), Option<u64>.None) }
+    for _ in doc.bindings.names { p.last.push(.None) }
+    let keyed: Vec<u32> = Vec.filled(doc.states, 0)
+    for node in doc.nodes { keyed[node.state] += 1 }
+    let _ = p.plan(doc, 0, keyed)
+    p
+}
+
+/// Makes node `at` a spine, and pieces of what is under it. Returns its place.
+priv fn Pieces.plan(mut p: Pieces, doc: Document, at: u64, keyed: [u32]) -> u64 {
+    let spine = p.spines.len()
+    p.spines.push(Spine { node: at })
+    let parts: Vec<Branch> = []
+    let end = if doc.nodes[at].text is .Some(_) { at + 1 } else { doc.nodes[at].end }
+    let child = at + 1
+    while child < end {
+        if doc.nodes[child].end - child > PIECE {
+            parts.push(.Spine(p.plan(doc, child, keyed)))
+            child = doc.nodes[child].end
+            continue
+        }
+        let piece = Piece { nodes: .{ from: child, to: child } }
+        while child < end && doc.nodes[child].end - piece.nodes.from <= PIECE { child = doc.nodes[child].end }
+        piece.nodes.to = child
+        for node in piece.nodes.from..child {
+            p.of[node] = .Some(p.all.len())
+            piece.shared = piece.shared || keyed[doc.nodes[node].state] > 1
+        }
+        parts.push(.Piece(p.all.len()))
+        p.all.push(piece)
+    }
+    p.spines[spine].parts = parts
+    spine
+}
+
+/// Something node `at` is painted from changed.
+priv fn mark_stale(mut p: Pieces, at: u64) { if p.of[at] is .Some(piece) { p.all[piece].stale = true } }
+
+/// Everything is laid out anew, its texts filled again and what is wrong with them with it.
+priv fn mark_all_stale(mut p: Pieces) {
+    p.restyle = true
+    p.told = true
+    for i in 0..p.all.len() { p.all[i].stale = true }
+}
+
+/// Notes which of what the document binds changed since the last frame, and what reads it.
+priv fn note_changes(mut p: Pieces, s: Scene, mut laid: Laid) {
+    for slot in 0..s.reading.at.len() {
+        if s.reading.at_slot(slot) is .Some(now) {
+            if p.last[slot] is .Some(last) && reads_alike(last, now) { continue }
+            p.last[slot] = .Some(now.to_owned())
+        } else {
+            if p.last[slot] is .None { continue }
+            p.last[slot] = .None
+        }
+        for reader in s.doc.readers[slot] {
+            match reader.reads {
+                .Layout => p.restyle = true,
+                .Text => refill(mut laid, s.doc.nodes[reader.node].text_ordinal),
+                .Paint => {}
+            }
+            mark_stale(mut p, reader.node)
+        }
+    }
+}
+
+/// Whether a value reads as it did: to the bit, as text writes a number's sign and a NaN is itself.
+@inline(always)
+priv fn reads_alike(last: Value, now: Value) -> bool {
+    if last is .Number(a) && now is .Number(b) { a.to_bits() == b.to_bits() } else { last == now }
+}
+
+/// Brings `warnings` up to date with what every part shown in `frame` warns of: each once, in order.
+priv fn tell(mut p: Pieces, frame: u64, texts: [TextBox], mut warnings: Vec<str>) {
+    for i in 0..p.all.len() {
+        let says = p.all[i].shown == frame && !p.all[i].warnings.is_empty()
+        p.told = p.told || says != p.all[i].said
+        p.all[i].said = says
+    }
+    if !p.told { return }
+    p.told = false
+    let all: Vec<str> = []
+    for t in texts { for w in t.warnings { all.push(w.clone()) } }
+    for w in p.restyled { all.push(w.clone()) }
+    for w in p.labelled { all.push(w.clone()) }
+    for w in p.spined { all.push(w.clone()) }
+    for piece in p.all { if piece.said { for w in piece.warnings { all.push(w.clone()) } } }
+    all.sort()
+    all.dedup()
+    warnings = all
+}
+
+/// How much of a row is this frame's, written over the last one's: what stands where it was is not touched. From the
+/// first place something comes or goes (`from`), what is left of the last frame's is put `aside` and taken from there.
+@derive(Default)
+priv struct Row<T> { len: u64 = 0, from: Option<u64> = .None, aside: Vec<T> = [] }
+
+/// A frame starts.
+priv fn begin_row<T>(mut row: Row<T>) {
+    row.len = 0
+    row.from = .None
+    row.aside.clear()
+}
+/// All of the row up to `to` is this frame's: where that began.
+priv fn Row.added<T>(mut row: Row<T>, to: u64) -> Run {
+    let from = row.len
+    row.len = to
+    .{ from, to }
+}
+
+/// Adds the quads `run` of `from` to `to`, in one move.
+priv fn add_run(mut to: Vec<Quad>, from: Vec<Quad>, run: Run) {
+    let n = run.to - run.from
+    if n == 0 { return }
+    let used = to.len()
+    to.items.reserve(n)
+    to.items.copy_from_slice(used, from.items.slice(run.from, run.to), 0, n)
+}
+
+/// Puts aside what is left of the last frame's quads; returns where they were from.
+priv fn Row.part_quads(mut row: Row<Quad>, mut quads: Vec<Quad>) -> u64 {
+    if row.from is .Some(from) { return from }
+    add_run(mut row.aside, quads, .{ from: row.len, to: quads.len() })
+    quads.truncate(row.len)
+    row.from = .Some(row.len)
+    row.len
+}
+
+/// Next come the quads at `last` among the last frame's, as they were: where they are now.
+priv fn keep_quads(mut row: Row<Quad>, mut quads: Vec<Quad>, last: Run) -> Run {
+    if last.from == last.to { return .{ from: row.len, to: row.len } }
+    if row.from is .None && last.from == row.len {
+        row.len = last.to
+        return last
+    }
+    let from = row.part_quads(mut quads)
+    add_run(mut quads, row.aside, .{ from: last.from - from, to: last.to - from })
+    row.added(quads.len())
+}
+
+/// Next come `fresh`, in place of those at `last` among the last frame's.
+priv fn put_quads(mut row: Row<Quad>, mut quads: Vec<Quad>, last: Run, fresh: Vec<Quad>) -> Run {
+    if fresh.is_empty() { return .{ from: row.len, to: row.len } }
+    if row.from is .None && last.from == row.len && last.to - last.from == fresh.len() {
+        std.slice.copy_from(mut quads[last.from..last.to], fresh)
+        row.len = last.to
+        return last
+    }
+    let _ = row.part_quads(mut quads)
+    quads.append_copy(fresh)
+    row.added(quads.len())
+}
+
+/// Puts aside what is left of the last frame's reports; returns where they were from.
+priv fn Row.part_reports(mut row: Row<NodeReport>, mut nodes: Vec<NodeReport>) -> u64 {
+    if row.from is .Some(from) { return from }
+    for i in row.len..nodes.len() { row.aside.push(std.mem.take(mut nodes[i])) }
+    nodes.truncate(row.len)
+    row.from = .Some(row.len)
+    row.len
+}
+
+/// Next come the reports at `last` among the last frame's, as they were: where they are now. Taken, not copied: what
+/// is kept is reported once.
+priv fn keep_reports(mut row: Row<NodeReport>, mut nodes: Vec<NodeReport>, last: Run) -> Run {
+    if last.from == last.to { return .{ from: row.len, to: row.len } }
+    if row.from is .None && last.from == row.len {
+        row.len = last.to
+        return last
+    }
+    let from = row.part_reports(mut nodes)
+    for i in last.from - from..last.to - from { nodes.push(std.mem.take(mut row.aside[i])) }
+    row.added(nodes.len())
+}
+
+/// Next comes the node `id`, which was at `was` among the last frame's, if anywhere: its name is not made again.
+priv fn report_node(mut row: Row<NodeReport>, mut nodes: Vec<NodeReport>, was: u64, id: str, rect: Rect, opacity: f32) {
+    if row.from is .None && row.len < nodes.len() && nodes[row.len].id == id {
+        nodes[row.len].rect = rect
+        nodes[row.len].opacity = opacity
+        row.len += 1
+        return
+    }
+    let from = row.part_reports(mut nodes)
+    let node = if was >= from && was - from < row.aside.len() && row.aside[was - from].id == id {
+        std.mem.take(mut row.aside[was - from])
+    } else { NodeReport { id: id.clone() } }
+    node.rect = rect
+    node.opacity = opacity
+    nodes.push(node)
+    row.len = nodes.len()
+}

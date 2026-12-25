@@ -29,6 +29,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::RwLock;
 
+use axum::body::Bytes;
+use futures_util::stream::{select, unfold};
 use integra_protocol::framing::{self, Frames};
 use wtransport::config::QuicTransportConfig;
 use wtransport::endpoint::endpoint_side::Server;
@@ -59,9 +61,9 @@ const INITIAL_RTT: Duration = Duration::from_millis(100);
 const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
 /// Frames waiting to be written on a session's stream, past which its writer waits.
 const QUEUED_MESSAGES: usize = 64;
-/// What a client may have said that waits for its session: past it, datagrams are dropped and
-/// its stream waits.
-const QUEUED_INCOMING: usize = 64;
+/// How many bytes of a client's datagrams may wait for its session, past which the oldest are dropped (its stream waits:
+/// flow control). A command comes again until it is acknowledged, so the newest are worth the most.
+const DATAGRAM_RECEIVE_BUFFER: usize = 64 * 1024;
 
 /// Tests send every state on a stream of its own, to try that path with small states.
 #[cfg(test)]
@@ -124,10 +126,13 @@ fn hex(identity: &Identity) -> Vec<String> {
 }
 
 /// The endpoint's configuration: QUIC's defaults (Cubic, MTU discovery) but for the first round
-/// trip ([`INITIAL_RTT`]) and the datagrams it holds ([`DATAGRAM_SEND_BUFFER`]).
+/// trip ([`INITIAL_RTT`]) and the datagrams it holds ([`DATAGRAM_SEND_BUFFER`], [`DATAGRAM_RECEIVE_BUFFER`]).
 fn config(addr: SocketAddr, identity: Identity) -> Result<ServerConfig, String> {
     let mut transport = QuicTransportConfig::default();
-    transport.initial_rtt(INITIAL_RTT).datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
+    transport
+        .initial_rtt(INITIAL_RTT)
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER));
     Ok(ServerConfig::builder()
         .with_bind_address(addr)
         .with_custom_transport(identity, transport)
@@ -209,88 +214,66 @@ pub(crate) async fn serve<G: Hosting>(listening: Listening, state: AppState<G::C
     }
 }
 
-/// Tasks that end with what owns them.
-struct Tasks(Vec<tokio::task::JoinHandle<()>>);
+/// What a datagram carries to the session `session`: HTTP/3 puts the id of its session, over four, before it (RFC 9297).
+fn payload(datagram: Bytes, session: u64) -> Option<Bytes> {
+    let first = *datagram.first()?;
+    let length = 1 << (first >> 6);
+    let id = datagram.get(1..length)?.iter().fold(u64::from(first & 0x3f), |id, byte| id << 8 | u64::from(*byte));
+    (id == session / 4).then(|| datagram.slice(length..))
+}
 
-impl Drop for Tasks {
-    fn drop(&mut self) {
-        self.0.iter().for_each(|task| task.abort());
+/// The client's datagrams, taken from QUIC itself rather than from `wtransport`'s task: that one builds its whole wait anew
+/// for each, and hands it on through a queue. It takes the first and then waits for somebody to ask for it, which
+/// nobody does: that one is lost, as a network may lose any (commands come again until they are acknowledged).
+async fn datagram(connection: Connection) -> Option<(Incoming, Connection)> {
+    loop {
+        let datagram = connection.quic_connection().read_datagram().await.ok()?;
+        if let Some(bytes) = payload(datagram, connection.session_id().into_u64()) {
+            return Some((Incoming::Message { bytes, datagram: true }, connection));
+        }
+    }
+}
+
+/// The messages of the client's stream, and how it ended.
+struct Said {
+    recv: RecvStream,
+    frames: Frames,
+    buffer: Vec<u8>,
+}
+
+impl Said {
+    async fn next(&mut self) -> Incoming {
+        loop {
+            match self.frames.message() {
+                Ok(Some(bytes)) => return Incoming::Message { bytes: bytes.into(), datagram: false },
+                Ok(None) => {}
+                Err(error) => return Incoming::Gone(format!("the client's stream is garbled: {error}")),
+            }
+            match self.recv.read(&mut self.buffer).await {
+                Ok(Some(read)) => self.frames.push(&self.buffer[..read]),
+                Ok(None) => return Incoming::Gone("the client ended its stream".into()),
+                Err(error) => return Incoming::Gone(format!("the stream failed: {error}")),
+            }
+        }
     }
 }
 
 /// What the client says, as [`Incoming`]: the messages on its stream, its datagrams, every
-/// [`PROBE`] that the connection holds (with QUIC's round trip), and how it ended.
-fn inlet(connection: Connection, mut recv: RecvStream) -> impl Stream<Item = Incoming> + Unpin + Send {
-    let (tx, mut rx) = mpsc::channel(QUEUED_INCOMING);
-    let stream = {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let mut frames = Frames::new(MAX_HELLO_MESSAGE);
-            let mut buffer = vec![0u8; 4096];
-            loop {
-                let read = match recv.read(&mut buffer).await {
-                    Ok(Some(n)) => n,
-                    Ok(None) => {
-                        let _ = tx.send(Incoming::Gone("the client ended its stream".into())).await;
-                        return;
-                    }
-                    Err(error) => {
-                        let _ = tx.send(Incoming::Gone(format!("the stream failed: {error}"))).await;
-                        return;
-                    }
-                };
-                frames.push(&buffer[..read]);
-                loop {
-                    match frames.message() {
-                        Ok(Some(bytes)) => {
-                            if tx.send(Incoming::Message { bytes, datagram: false }).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(error) => {
-                            let _ = tx.send(Incoming::Gone(format!("the client's stream is garbled: {error}"))).await;
-                            return;
-                        }
-                    }
-                }
-            }
-        })
-    };
-    let datagrams = {
-        let (tx, connection) = (tx.clone(), connection.clone());
-        tokio::spawn(async move {
-            while let Ok(datagram) = connection.receive_datagram().await {
-                // Full: lost, as a network would.
-                let _ = tx.try_send(Incoming::Message { bytes: datagram.payload().to_vec(), datagram: true });
-            }
-        })
-    };
-    let alive = {
-        let (tx, connection) = (tx.clone(), connection.clone());
-        tokio::spawn(async move {
-            let mut ticks = interval_at(Instant::now() + PROBE, PROBE);
-            loop {
-                tokio::select! {
-                    _ = ticks.tick() => {
-                        if tx.send(Incoming::Alive(connection.rtt())).await.is_err() {
-                            return;
-                        }
-                    }
-                    closed = connection.closed() => {
-                        let _ = tx.send(Incoming::Gone(format!("the connection closed: {closed}"))).await;
-                        return;
-                    }
-                }
-            }
-        })
-    };
-    drop(tx);
-    let tasks = Tasks(vec![stream, datagrams, alive]);
-    futures_util::stream::poll_fn(move |cx| {
-        let _ = &tasks;
-        rx.poll_recv(cx)
-    })
+/// [`PROBE`] that the connection holds (with QUIC's round trip), and how it ended. All of it is waited for by the
+/// session's own task: a task for each, and a queue between, would be woken for every datagram.
+fn inlet(connection: Connection, recv: RecvStream) -> impl Stream<Item = Incoming> + Unpin + Send {
+    let said = Said { recv, frames: Frames::new(MAX_HELLO_MESSAGE), buffer: vec![0; 4096] };
+    let said = unfold(said, |mut said| async move { Some((said.next().await, said)) });
+    let datagrams = unfold(connection.clone(), datagram);
+    let ticks = interval_at(Instant::now() + PROBE, PROBE);
+    let alive = unfold((ticks, connection), |(mut ticks, connection)| async move {
+        let incoming = tokio::select! {
+            _ = ticks.tick() => Incoming::Alive(connection.rtt()),
+            closed = connection.closed() => Incoming::Gone(format!("the connection closed: {closed}")),
+        };
+        Some((incoming, (ticks, connection)))
+    });
+    Box::pin(select(datagrams, select(said, alive)))
 }
 
 /// What became of the states written on their own: how far they got ([`Newest`]), and the stream
@@ -479,6 +462,7 @@ mod tests {
         let set = [
             "initial_rtt: 100ms",
             "datagram_send_buffer_size: 65536",
+            "datagram_receive_buffer_size: Some(65536)",
             "mtu_discovery_config: Some(",
             "max_idle_timeout: Some(60000)",
             "keep_alive_interval: Some(",
@@ -486,6 +470,18 @@ mod tests {
         for setting in set {
             assert!(transport.contains(setting), "{setting} in {transport}");
         }
+    }
+
+    #[test]
+    fn a_datagram_is_read_for_its_own_session_and_a_cut_one_is_none() {
+        let read = |bytes: &[u8], session| payload(Bytes::copy_from_slice(bytes), session);
+        assert_eq!(read(&[0, 7, 8], 0).as_deref(), Some(&[7, 8][..]));
+        assert_eq!(read(&[1, 7], 0), None, "another session's");
+        // Session 1200, over four: 300, in two bytes.
+        assert_eq!(read(&[0x41, 0x2c, 9], 1200).as_deref(), Some(&[9][..]));
+        assert_eq!(read(&[0x41], 1200), None, "cut short");
+        assert_eq!(read(&[], 0), None);
+        assert_eq!(read(&[0], 0).as_deref(), Some(&[][..]), "nothing said");
     }
 
     async fn whole(mut stream: RecvStream) -> Vec<u8> {

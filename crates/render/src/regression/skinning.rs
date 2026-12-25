@@ -173,3 +173,32 @@ fn a_crowd_past_what_a_binding_holds_is_drawn_from_several_buffers() {
     assert_eq!([one, several].map(|held| held.unwrap().0), [2, 6], "the frame's and the one before's");
     same("under temporal anti-aliasing", &whole, &spread);
 }
+
+/// A model scaled flat (a prop fitted to bounds without depth) is lit as one almost flat: its
+/// normals come of what is left of its axes, not of nothing.
+#[test]
+fn a_model_scaled_flat_is_lit_as_one_almost_flat() {
+    let Some(mut renderer) = renderer(96) else { return };
+    let renderer = &mut renderer;
+    renderer.capture_errors();
+    let model = two_bones(renderer);
+    let mut draw = |depth: f32| {
+        let mut transform = IDENTITY;
+        transform[2][2] = depth;
+        let models = [ModelInstance {
+            model,
+            transform,
+            bones: Shared::EMPTY,
+            tints: Tints::NONE,
+            cloth: Shared::EMPTY,
+            flash: ModelInstance::NO_FLASH,
+            dissolve: ModelInstance::SOLID,
+        }];
+        renderer.render_image(&frame(&models)).expect("draws")
+    };
+    let (none, thin, flat) = (draw(0.0), draw(1e-3), draw(1.0));
+    assert!(mean_difference(&thin, &flat) > 0.5, "the model shows");
+    let apart = mean_difference(&none, &thin);
+    assert!(apart < 0.2, "{apart} between a model without depth and one with next to none");
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}

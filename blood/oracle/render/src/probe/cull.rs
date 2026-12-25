@@ -13,12 +13,18 @@ pub fn spheres(count: usize) -> Vec<[f32; 4]> {
     (0..count).map(|_| [r.signed() * 1200.0, r.signed() * 1200.0, r.signed() * 1200.0, r.unit() * 50.0]).collect()
 }
 
+/// Whether each of `spheres` is seen, told four at a time.
+pub fn seen<'a>(frustum: &'a Frustum, spheres: &'a [[f32; 4]]) -> impl Iterator<Item = u8> + 'a {
+    spheres.chunks(4).flat_map(|list| {
+        let told = frustum.intersects_spheres4(&std::array::from_fn(|i| list[i.min(list.len() - 1)]));
+        (0..list.len()).map(move |i| told >> i & 1)
+    })
+}
+
 pub fn run() {
     let frustum = Frustum::new(planes());
-    let mut seen = vec![0u8; 4099];
-    frustum.cull_spheres(&spheres(4099), &mut seen, |o, v| *o = v as u8);
     let mut h = H::new();
-    h.bytes(&seen);
+    h.bytes(&seen(&frustum, &spheres(4099)).collect::<Vec<_>>());
     h.done("ordinary");
     // Any bits at all: huge, tiny, infinite and not numbers.
     let mut r = Lcg(83);

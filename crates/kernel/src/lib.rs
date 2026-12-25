@@ -61,6 +61,7 @@
 pub mod analytics;
 pub mod closure;
 pub mod ask;
+pub mod bytes;
 mod column;
 mod component;
 pub mod content;
@@ -82,6 +83,7 @@ mod plugin;
 pub mod presenter;
 mod query;
 mod random;
+mod ranks;
 pub mod hosting;
 mod schedule;
 pub mod setting;
@@ -92,6 +94,7 @@ mod text;
 pub mod tool;
 pub mod toolkit;
 pub mod view;
+mod view_cache;
 mod world;
 pub mod words;
 
@@ -121,15 +124,13 @@ pub use schedule::{WriteAudit, Written};
 pub use edge::{Edge, EdgeInfo, Emits};
 pub use setting::{Setting, SettingFile};
 pub use signal::{Signal, SignalError, SignalInfo, SignalKey, SignalRef, Signals};
-pub use snapshot::{
-    Differences, SectionMark, Sections, Snapshot, SnapshotError, SnapshotFilter, StateHash, Subset, ViewCache,
-};
+pub use snapshot::{Differences, Sections, Snapshot, SnapshotError, StateHash, Subset};
 pub use table::{Table, TableInfo, Tables};
 pub use text::Text;
 pub use tool::{Args, Op, Param, Suggest, Tool, ToolFn};
 pub use toolkit::Toolkit;
-pub use view::{Owners, Ownership, Redaction, View};
-pub use view::Rewrites;
+pub use view::{Owners, Ownership, Redaction, Rewrites, Shown, View};
+pub use view_cache::{SectionMark, ViewCache};
 pub use world::{Iter, Join, Lookup, World};
 
 /// Re-exported so games derive `Pod`/`Zeroable` and `Serialize`/`Deserialize` against the same

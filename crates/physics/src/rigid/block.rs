@@ -11,6 +11,9 @@ pub const CORNERS: usize = 2 * FACES - 4;
 pub const EDGES: usize = 3 * FACES - 6;
 /// Two corners nearer than this are one, metres.
 const APART: f32 = 2e-4;
+/// Corners are gone over so many at a time.
+const LANES: usize = 8;
+const ROWS: usize = CORNERS.div_ceil(LANES);
 
 /// A face: its plane, and the corners round it counter-clockwise seen from outside.
 #[derive(Clone, Copy, Default)]
@@ -37,7 +40,9 @@ pub struct Edge {
 /// A convex solid somewhere.
 #[derive(Clone, Copy)]
 pub struct Block {
-    corners: [Vec3; CORNERS],
+    /// Its corners' coordinates, by axis, [`LANES`] together: past the last, the first again, so whole rows are
+    /// read ([`Block::span`]).
+    corners: [[[f32; LANES]; 3]; ROWS],
     sides: [Side; FACES],
     edges: [Edge; EDGES],
     ways: [Vec3; EDGES],
@@ -49,7 +54,7 @@ impl Block {
     /// A hull as it stands.
     pub fn of(hull: &Hull) -> Block {
         let mut block = Block {
-            corners: [Vec3::ZERO; CORNERS],
+            corners: [[[0.0; LANES]; 3]; ROWS],
             sides: [Side::default(); FACES],
             edges: [Edge::default(); EDGES],
             ways: [Vec3::ZERO; EDGES],
@@ -61,15 +66,15 @@ impl Block {
         } else {
             hull.each_face(|plane, points| block.side(plane, points));
             block.join();
+            block.pad();
         }
         block
     }
 
     /// A box: no cutting out.
     fn boxed(&mut self, b: &Aabb) {
-        for (k, corner) in self.corners[..8].iter_mut().enumerate() {
-            let pick = |bit: usize, lo: f32, hi: f32| if k >> bit & 1 == 1 { hi } else { lo };
-            *corner = Vec3::new(pick(0, b.min.x, b.max.x), pick(1, b.min.y, b.max.y), pick(2, b.min.z, b.max.z));
+        for (axis, (lo, hi)) in [(b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z)].into_iter().enumerate() {
+            self.corners[0][axis] = std::array::from_fn(|k| if k >> axis & 1 == 1 { hi } else { lo });
         }
         // Corners by their bits (x 1, y 2, z 4), in `integra_spatial::hull::BOX_NORMALS`' order.
         const AROUND: [[u8; 4]; 6] =
@@ -97,11 +102,11 @@ impl Block {
         }
         let mut side = Side { normal: plane.normal, offset: plane.offset, ..Side::default() };
         for p in points {
-            let known = self.corners().iter().position(|q| (*q - *p).length_squared() < APART * APART);
+            let known = self.corners().position(|q| (q - *p).length_squared() < APART * APART);
             let index = match known {
                 Some(index) => index as u8,
                 None if (self.counts[0] as usize) < CORNERS => {
-                    self.corners[self.counts[0] as usize] = *p;
+                    self.place(self.counts[0], *p);
                     self.counts[0] += 1;
                     self.counts[0] - 1
                 }
@@ -128,7 +133,7 @@ impl Block {
                 if known || self.counts[2] as usize == EDGES {
                     continue;
                 }
-                let along = (self.corners[b as usize] - self.corners[a as usize]).normalize_or_zero();
+                let along = (self.corner(b) - self.corner(a)).normalize_or_zero();
                 let way = self.ways().iter().position(|w| w.cross(along).length_squared() < 1e-6);
                 let way = way.unwrap_or_else(|| {
                     self.ways[self.counts[3] as usize] = along;
@@ -141,8 +146,27 @@ impl Block {
         }
     }
 
-    pub fn corners(&self) -> &[Vec3] {
-        &self.corners[..self.counts[0] as usize]
+    /// Repeat the first corner past the last, to the end of its row.
+    fn pad(&mut self) {
+        for k in self.counts[0]..self.counts[0].next_multiple_of(LANES as u8) {
+            self.place(k, self.corner(0));
+        }
+    }
+
+    fn place(&mut self, k: u8, at: Vec3) {
+        let (row, lane) = (k as usize / LANES, k as usize % LANES);
+        for axis in 0..3 {
+            self.corners[row][axis][lane] = at.axis(axis);
+        }
+    }
+
+    pub fn corners(&self) -> impl ExactSizeIterator<Item = Vec3> {
+        (0..self.counts[0]).map(|k| self.corner(k))
+    }
+
+    /// Those rows of corners that hold any.
+    fn rows(&self) -> usize {
+        (self.counts[0] as usize).div_ceil(LANES)
     }
 
     /// Its faces: none for a sliver so thin that its corners across are one.
@@ -160,16 +184,27 @@ impl Block {
     }
 
     pub fn corner(&self, k: u8) -> Vec3 {
-        self.corners[k as usize]
+        let ([x, y, z], lane) = (&self.corners[k as usize / LANES], k as usize % LANES);
+        Vec3::new(x[lane], y[lane], z[lane])
     }
 
     /// The same block turned about the origin, then moved to `at`.
     pub fn placed(&self, turn: Turn, at: Vec3) -> Block {
         let mut out = *self;
-        let (mut lo, mut hi) = (Vec3::ONE * f32::MAX, Vec3::ONE * f32::MIN);
-        for corner in &mut out.corners[..self.counts[0] as usize] {
-            *corner = turn.of(*corner) + at;
-            (lo, hi) = (lo.min(*corner), hi.max(*corner));
+        let (mut lo, mut hi) = ([[f32::MAX; LANES]; 3], [[f32::MIN; LANES]; 3]);
+        let Turn { x: qx, y: qy, z: qz, w } = turn;
+        for [xs, ys, zs] in &mut out.corners[..self.rows()] {
+            for l in 0..LANES {
+                // [`Turn::of`], a row at a time.
+                let (x, y, z) = (xs[l], ys[l], zs[l]);
+                let (tx, ty, tz) = ((qy * z - qz * y) * 2.0, (qz * x - qx * z) * 2.0, (qx * y - qy * x) * 2.0);
+                xs[l] = x + tx * w + (qy * tz - qz * ty) + at.x;
+                ys[l] = y + ty * w + (qz * tx - qx * tz) + at.y;
+                zs[l] = z + tz * w + (qx * ty - qy * tx) + at.z;
+            }
+            for ((row, lo), hi) in [&*xs, ys, zs].into_iter().zip(&mut lo).zip(&mut hi) {
+                widen(row, lo, hi);
+            }
         }
         for side in &mut out.sides[..self.counts[1] as usize] {
             side.normal = turn.of(side.normal);
@@ -178,20 +213,20 @@ impl Block {
         for way in &mut out.ways[..self.counts[3] as usize] {
             *way = turn.of(*way);
         }
-        out.bounds = Aabb { min: lo, max: hi };
+        let ends = [0, 1, 2].map(|axis| ends(&lo[axis], &hi[axis]));
+        let corner = |end: fn((f32, f32)) -> f32| Vec3::new(end(ends[0]), end(ends[1]), end(ends[2]));
+        out.bounds = Aabb { min: corner(|e| e.0), max: corner(|e| e.1) };
         out
     }
 
     /// The least and the most of its corners along `n`.
     #[inline]
     pub fn span(&self, n: Vec3) -> (f32, f32) {
-        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
-        for corner in self.corners() {
-            let d = corner.dot(n);
-            lo = if d < lo { d } else { lo };
-            hi = if d > hi { d } else { hi };
+        let (mut lo, mut hi) = ([f32::MAX; LANES], [f32::MIN; LANES]);
+        for [x, y, z] in &self.corners[..self.rows()] {
+            widen(&std::array::from_fn(|l| x[l] * n.x + y[l] * n.y + z[l] * n.z), &mut lo, &mut hi);
         }
-        (lo, hi)
+        ends(&lo, &hi)
     }
 
     /// Its volume, the middle of its mass, and per kilogram how hard it is to turn about its own
@@ -233,4 +268,26 @@ impl Block {
         let (x, y, z) = (own(second.x, middle.x), own(second.y, middle.y), own(second.z, middle.z));
         (volume, middle + o, Vec3::new(y + z, x + z, x + y))
     }
+}
+
+/// Have `lo` and `hi` hold the least and the most met in each lane, `row`'s among them.
+#[inline(always)]
+fn widen(row: &[f32; LANES], lo: &mut [f32; LANES], hi: &mut [f32; LANES]) {
+    for l in 0..LANES {
+        lo[l] = if row[l] < lo[l] { row[l] } else { lo[l] };
+        hi[l] = if row[l] > hi[l] { row[l] } else { hi[l] };
+    }
+}
+
+/// The least of `lo` and the most of `hi`, by halves.
+#[inline(always)]
+fn ends(lo: &[f32; LANES], hi: &[f32; LANES]) -> (f32, f32) {
+    let (mut lo, mut hi) = (*lo, *hi);
+    for half in [4, 2, 1] {
+        for l in 0..half {
+            lo[l] = if lo[l + half] < lo[l] { lo[l + half] } else { lo[l] };
+            hi[l] = if hi[l + half] > hi[l] { hi[l + half] } else { hi[l] };
+        }
+    }
+    (lo[0], hi[0])
 }

@@ -269,7 +269,7 @@ fn play(name: &str, prediction: Prediction, seed: u64, latency_ms: u64, jitter_m
                 down: [Delayed::new(trips(seed + n as u64 * 10 + 1, 0)), Delayed::new(trips(seed + n as u64 * 10 + 2, 30))],
                 push: Push::default(),
                 seen: 0,
-                encoder: StateEncoder::acknowledged(StateCompression::Lz4),
+                encoder: StateEncoder::new(Baseline::Acknowledged),
                 queue: VecDeque::new(),
                 last: Push::default(),
                 last_queued: 0,
@@ -484,7 +484,7 @@ fn own_push(seq: u32) -> Push { Push { dx: (seq / 20 % 3) as i32 - 1, fire: u32:
 /// The states of a play whose wind changes every tick, so that none is as the client predicted it.
 fn bench_states() -> Vec<Vec<u8>> {
     let mut server = Partition::<Arena>::new(1);
-    let mut encoder = StateEncoder::acknowledged(StateCompression::Lz4);
+    let mut encoder = StateEncoder::new(Baseline::Acknowledged);
     let mut out = Vec::new();
     for t in 0..FRAMES {
         let mut input = TickInput::new(t);

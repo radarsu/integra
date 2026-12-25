@@ -29,6 +29,7 @@ pub struct ContentNode {
     pub hash: ContentHash,
     pub children: Vec<ContentHash>,
     pub compression: StateCompression,
+    #[serde(with = "integra_kernel::bytes")]
     pub bytes: Vec<u8>,
 }
 

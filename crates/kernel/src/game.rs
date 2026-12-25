@@ -13,8 +13,9 @@ use crate::input::{ActorCommand, TickInput};
 use crate::inspect::Filter;
 use crate::schedule::{Schedule, StepCosts};
 use crate::signal::{SignalRef, Signals};
-use crate::snapshot::{Snapshot, SnapshotError, StateHash, ViewCache};
+use crate::snapshot::{Snapshot, SnapshotError, StateHash};
 use crate::tool::{self, Tool};
+use crate::view_cache::ViewCache;
 use crate::world::World;
 
 /// What one actor asks for in one tick (buttons, a move direction...). Plain data, so input logs
@@ -230,9 +231,8 @@ pub trait ReplicationView: Send + Sync {
 
     /// `viewer`'s snapshot. `cache` is what the snapshots before this one for the same viewer
     /// kept (a server holds one per client, from state to state; a fresh one keeps nothing): a
-    /// view that filters with a [`SnapshotFilter`](crate::SnapshotFilter) able to say what it
-    /// depends on makes it with [`World::cached_snapshot`], at the cost of what changed. The
-    /// bytes are the same either way.
+    /// view cut from the world as it is ([`Shown`](crate::Shown)) is made with
+    /// [`World::shared_snapshot`], at the cost of what changed. The bytes are the same either way.
     fn snapshot(&self, viewer: ActorId, cache: &mut ViewCache) -> Snapshot;
 
     /// Of `signals` (one tick's, [`crate::signal`]: of this tick or of the few since `viewer`'s

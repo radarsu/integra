@@ -320,6 +320,6 @@ mod tests {
         let volume = walk.finish().part(GpuUse::Tables).texture_bytes;
         assert!(volume > 0);
         assert_eq!(less(GpuUse::Tables), (volume, 0));
-        assert_eq!(less(GpuUse::Frame), (0, 32), "the uniform that places it");
+        assert_eq!(less(GpuUse::Frame), (0, 48), "the uniform that places it");
     }
 }

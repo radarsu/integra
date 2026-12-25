@@ -1,13 +1,14 @@
 /// Cascaded shadow maps for the sun: the camera's view out to the shadow distance is cut into slices, each covered by
-/// its own orthographic view from the sun, drawn into one tile of a 2×2 depth atlas. A cascade is the bounding sphere
-/// of its slice (so its size does not change as the camera turns), and its centre snaps to whole shadow texels (so
-/// edges do not crawl as the camera moves).
+/// its own orthographic view from the sun, drawn into one tile of a 2×2 depth atlas. A cascade is the smallest sphere
+/// round its slice (so its size does not change as the camera turns, and its texels are as fine as that allows: Valient,
+/// "Stable Rendering of Cascaded Shadow Maps", ShaderX6, 2008), and its centre snaps to whole shadow texels (so edges do
+/// not crawl as the camera moves).
 ///
 /// **Holding** (`Switches.shadow_stagger`): a far cascade (the farther half of them, where a texel is far off) is made
 /// a share larger than its slice needs and keeps the projection it was last drawn with for as long as the camera's
 /// slice, and the shadow lookups' margin round it, stays inside it. The near ones are the tightest spheres round their
-/// slices, with no room to hold anything in. A held projection puts every texel where a fresh one would, so what is
-/// sampled is the same; only a cascade that stays put can keep what it drew (`shadow_cache.blood`). One that is nearly
+/// slices and follow the camera. A held projection puts every texel where a fresh one would, so what is sampled is the
+/// same; only a cascade that stays put can keep what it drew (`shadow_cache.blood`). One that is nearly
 /// out of room is re-centred early, at most one a frame and only on a frame no other cascade had to move, so their
 /// redraws are spread over frames.
 namespace ig.render
@@ -22,6 +23,9 @@ priv const LOG_SPLIT: f32 = 0.7
 /// metres and the last one's texels were six times the size of the one before it, so a fence or a lamp post lost its
 /// shadow a stone's throw away.
 priv const SPLIT_NEAR: f32 = 2.0
+/// The share of its cascade's far end from which a receiver may be looked up in the next cascade too (`map_shadow` in
+/// shadows.wgsl blends into it over the last 15% of the slice).
+priv const HANDOVER: f32 = 0.85
 /// Texels of a held cascade's edge the camera's slice keeps clear of: what shadow lookups reach past a receiver (its
 /// normal and sun offsets, the filter's taps, the clamp at the tile's edge).
 priv const HOLD_MARGIN: f32 = 8.0
@@ -99,7 +103,7 @@ pub fn Cascades.over(camera: CameraShape, light: Sunlight, splits: [f32; 5]) -> 
     let axes = LightAxes.of(light.sun)
     let c = Cascades { count: light.count }
     for i in 0..light.count {
-        c.of[i] = cascade_round(slice_corners(camera, splits[i], splits[i + 1]), axes, splits[i + 1], light.tile, 0.0)
+        c.of[i] = cascade_round(slice_ball(camera, splits[i], splits[i + 1]), axes, splits[i + 1], light.tile, 0.0)
     }
     c
 }
@@ -134,16 +138,26 @@ priv fn slice_corners(camera: CameraShape, start: f32, end: f32) -> [ig.math.Vec
     corners
 }
 
-/// The cascade round `corners`, its slice ending `end` from the camera, `room` (a share of its radius) larger than
-/// they need.
-priv fn cascade_round(corners: [ig.math.Vec3; 8], axes: LightAxes, end: f32, tile: u32, room: f32) -> Cascade {
-    let sum = ig.math.Vec3.ZERO
-    for c in corners { sum = sum.add(c) }
-    let middle = sum.scale(1.0 / 8.0)
-    let radius: f32 = 0.0
-    for c in corners { radius = radius.max(c.sub(middle).length()) }
-    // Quantised, so float noise in the corners cannot change it frame to frame.
-    radius = (radius * (1.0 + room) * 16.0).ceil() / 16.0
+/// The smallest sphere round the camera's view between view distances `start` (from where the slice before it hands
+/// over) and `end`: on the view's axis, where the corners of both its ends are as far, or in the middle of the far one
+/// where the view opens so wide that this lies past it.
+priv fn slice_ball(camera: CameraShape, start: f32, end: f32) -> SliceBall {
+    let start = start * HANDOVER
+    let open = camera.tan_half_fov * camera.tan_half_fov * (1.0 + camera.aspect * camera.aspect)
+    let along = (0.5 * (1.0 + open) * (start + end)).min(end)
+    let radius = ((end - along) * (end - along) + open * end * end).sqrt()
+    SliceBall { center: camera.eye.add(camera.forward.scale(along)), radius }
+}
+
+@derive(Copy)
+priv struct SliceBall { center: ig.math.Vec3, radius: f32 }
+
+/// The cascade round its slice's sphere, the slice ending `end` from the camera, `room` (a share of its radius) larger
+/// than that.
+priv fn cascade_round(ball: SliceBall, axes: LightAxes, end: f32, tile: u32, room: f32) -> Cascade {
+    let middle = ball.center
+    // Quantised, so a lens that breathes a little does not change it every frame.
+    let radius = (ball.radius * (1.0 + room) * 16.0).ceil() / 16.0
     let texel = 2.0 * radius / tile.to_f32()
     let x = (middle.dot(axes.right) / texel).floor() * texel
     let y = (middle.dot(axes.up) / texel).floor() * texel
@@ -179,12 +193,13 @@ pub fn HeldCascades.follow(mut held: HeldCascades, camera: CameraShape, light: S
     let least = STAGGER_SLACK
     for i in 0..light.count {
         let corners = slice_corners(camera, splits[i], splits[i + 1])
-        let spare = if i >= std.num.max(light.count / 2, 1) { STAGGER_ROOM } else { 0.0 }
-        let fresh = cascade_round(corners, axes, splits[i + 1], light.tile, spare)
+        let far = i >= std.num.max(light.count / 2, 1)
+        let spare = if far { STAGGER_ROOM } else { 0.0 }
+        let fresh = cascade_round(slice_ball(camera, splits[i], splits[i + 1]), axes, splits[i + 1], light.tile, spare)
         out.of[i] = fresh
         if i >= held.cascades.count { moved = true; continue }
         let old = held.cascades.of[i]
-        let room: Option<f32> = if old.radius == fresh.radius { old.room(corners, axes) } else { .None }
+        let room: Option<f32> = if far && old.radius == fresh.radius { old.room(corners, axes) } else { .None }
         if room is .Some(room) {
             if room < least {
                 least = room

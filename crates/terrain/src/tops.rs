@@ -60,7 +60,7 @@ impl Tops {
     /// coordinates are each between theirs, which is every point `origin + dir · t` for `t`
     /// between the two that gave `a` and `b` (a product and a sum each keep the order of `t`,
     /// rounded or not). False where it cannot say: near the ground, and for what is not a number.
-    fn clears(&self, a: Vec3, b: Vec3) -> bool {
+    pub fn clears(&self, a: Vec3, b: Vec3) -> bool {
         let (ia, ja, _, _) = self.frame.cell_at(a.x, a.z);
         let (ib, jb, _, _) = self.frame.cell_at(b.x, b.z);
         let (i0, i1) = (ia.min(ib) / BLOCK, ia.max(ib) / BLOCK);

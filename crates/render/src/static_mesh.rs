@@ -102,11 +102,13 @@ use integra_math::hash::Fnv64;
 
 use crate::bound::Bound;
 use crate::cull::{self, CullCamera, Culling};
+use crate::frustum::padded;
 use crate::{gpu, packed, uploads};
 use crate::visibility::{
-    Buckets, Fades, InstanceSet, Leaving, MeshView, Sphere, ViewCull, ViewPlan, enclosing, instance_sphere, view_ranges,
+    Buckets, Fades, InstanceSet, Leaving, MeshView, Sphere, ViewCull, ViewPlan, cluster_run, enclosing,
+    instance_sphere, seen_by, view_ranges,
 };
-use crate::{InstanceBuffer, Mesh};
+use crate::{InstanceBuffer, Mesh, Spheres};
 
 mod chunks;
 mod culling;
@@ -758,84 +760,6 @@ struct Retained {
 const MAX_MERGED_BYTES: usize = 64 * 1024 * 1024;
 /// The most bytes of a merged set made on the CPU at once ([`write_merged`]).
 const MERGE_CHUNK_BYTES: usize = 1024 * 1024;
-
-/// Append to `out` the `instances` of one mesh (bounding sphere `bounds`: centre in mesh space,
-/// radius) that a view can see: `visible` is given each one's world centre and radius (scaled by
-/// the instance, plus [`SWAY_MARGIN`]). What the renderer does per view and batch when it packs
-/// static meshes.
-pub fn cull_instances(
-    instances: &[MeshInstance],
-    bounds: ([f32; 3], f32),
-    visible: impl Fn([f32; 3], f32) -> bool,
-    out: &mut Vec<MeshInstance>,
-) {
-    // Every instance is written to the next free slot and kept by moving past it only when it is
-    // visible: no branch on visibility, which is unpredictable over a scattered scene.
-    out.reserve(instances.len());
-    let start = out.len();
-    let spare = &mut out.spare_capacity_mut()[..instances.len()];
-    let mut kept = 0;
-    for instance in instances {
-        let (world, radius) = instance_sphere(instance, bounds);
-        let keep = visible(world, radius);
-        spare[kept].write(*instance);
-        kept += keep as usize;
-    }
-    // SAFETY: the first `kept` slots past `start` were written above (`kept` ≤ `instances.len()`,
-    // the capacity reserved).
-    unsafe { out.set_len(start + kept) };
-}
-
-/// Vectorized single-frustum [`cull_instances`]: tests 4 instances per SIMD packet via
-/// [`crate::Frustum::intersects_spheres4`], bulk-copies all 4 (320 B) when every lane passes,
-/// skips writes completely when all 4 fail, and avoids the local-centre matrix multiply when the
-/// mesh is centred at the origin.
-pub(crate) fn cull_instances_frustum(
-    instances: &[MeshInstance],
-    bounds: ([f32; 3], f32),
-    frustum: &crate::Frustum,
-    out: &mut Vec<MeshInstance>,
-) {
-    let (centre, radius) = bounds;
-    let centered = centre == [0.0; 3];
-    out.reserve(instances.len());
-    let start = out.len();
-    let spare = &mut out.spare_capacity_mut()[..instances.len()];
-    let mut kept = 0usize;
-    let (chunks, tail) = instances.as_chunks::<4>();
-    for chunk in chunks {
-        let spheres: [[f32; 4]; 4] = std::array::from_fn(|k| {
-            if !centered {
-                let ([x, y, z], r) = instance_sphere(&chunk[k], bounds);
-                return [x, y, z, r];
-            }
-            let t = &chunk[k].transform;
-            let scale = (t[0][0] * t[0][0] + t[0][1] * t[0][1] + t[0][2] * t[0][2]).sqrt();
-            [t[3][0], t[3][1], t[3][2], radius * scale + SWAY_MARGIN]
-        });
-        let mask = frustum.intersects_spheres4(&spheres);
-        if mask == 0xF {
-            // SAFETY: `kept + 4 <= instances.len()` because at most 4 items are kept per 4-chunk.
-            unsafe {
-                std::ptr::copy_nonoverlapping(chunk.as_ptr(), spare.as_mut_ptr().add(kept) as *mut MeshInstance, 4);
-            }
-            kept += 4;
-        } else if mask != 0 {
-            for k in 0..4 {
-                spare[kept].write(chunk[k]);
-                kept += ((mask >> k) & 1) as usize;
-            }
-        }
-    }
-    for instance in tail {
-        let (world, r) = instance_sphere(instance, bounds);
-        let keep = frustum.intersects_sphere(world, r);
-        spare[kept].write(*instance);
-        kept += keep as usize;
-    }
-    // SAFETY: the first `kept` slots past `start` were written above (`kept` <= `instances.len()`).
-    unsafe { out.set_len(start + kept) };
-}
 
 /// A sphere round every vertex: the bounds' centre, and the farthest vertex from it.
 fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]> + Clone) -> ([f32; 3], f32) {

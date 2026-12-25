@@ -1,6 +1,6 @@
-// An impostor's atlas levels (impostor.rs), `High` only: each level from the one below, both
-// textures at once, a 2×2 box weighted by coverage (so the empty texels round a silhouette do
-// not darken it) with coverage itself averaged.
+// An impostor's atlas levels (impostor.rs): each level from the one below, both textures at once,
+// a 2×2 box. Both are empty where no prop is, so their means are weighed by coverage as they stand
+// (impostor.wgsl divides by it).
 
 @group(0) @binding(0) var below_albedo: texture_2d<f32>;
 @group(0) @binding(1) var below_detail: texture_2d<f32>;
@@ -19,19 +19,11 @@ fn vs_level(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs_level(@builtin(position) pixel: vec4<f32>) -> Level {
     let at = vec2<i32>(pixel.xy) * 2;
-    var albedo = vec4<f32>(0.0);
-    var detail = vec4<f32>(0.0);
-    var coverage = 0.0;
+    var out: Level;
     for (var k = 0; k < 4; k++) {
         let p = at + vec2<i32>(k & 1, k >> 1);
-        let a = textureLoad(below_albedo, p, 0);
-        let d = textureLoad(below_detail, p, 0);
-        albedo += vec4<f32>(a.rgb * a.a, a.a);
-        detail += d * a.a;
-        coverage += a.a;
+        out.albedo += textureLoad(below_albedo, p, 0) * 0.25;
+        out.detail += textureLoad(below_detail, p, 0) * 0.25;
     }
-    var out: Level;
-    out.albedo = vec4<f32>(albedo.rgb / max(coverage, 1e-4), albedo.a * 0.25);
-    out.detail = detail / max(coverage, 1e-4);
     return out;
 }

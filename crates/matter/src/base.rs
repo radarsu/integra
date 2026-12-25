@@ -38,6 +38,11 @@ impl Extent {
     pub fn contains(&self, v: [i32; 3]) -> bool {
         (0..3).all(|a| v[a] >= self.min[a] && v[a] < self.max[a])
     }
+
+    /// Whether any voxel of brick `c` is in it.
+    fn meets(&self, c: [i32; 3]) -> bool {
+        (0..3).all(|a| c[a] >= self.min[a].div_euclid(BRICK) && c[a] <= (self.max[a] - 1).div_euclid(BRICK))
+    }
 }
 
 /// See the module docs.
@@ -46,9 +51,7 @@ pub struct Base {
     ground: Heightfield,
     /// The land's zone at every heightfield sample.
     zones: Grid<u8>,
-    /// Bricks the stamps changed (as the world starts), by brick coordinate.
-    stamped: BTreeMap<[i32; 3], Arc<[u8]>>,
-    /// The same, by brick column, ascending by column.
+    /// The bricks the stamps changed (as the world starts), by brick column, ascending by column.
     stamped_columns: Vec<Stamped>,
     /// Where each brick column of the extent is in `stamped_columns`, plus one (0: no stamp
     /// changed it), row by row ([`Columns`]): what every query asks first, a read.
@@ -118,7 +121,7 @@ impl std::fmt::Debug for Base {
         f.debug_struct("Base")
             .field("voxel", &self.config.voxel)
             .field("extent", &self.extent)
-            .field("stamped", &self.stamped.len())
+            .field("stamped", &self.stamped_columns.iter().map(|c| c.bricks.len()).sum::<usize>())
             .finish()
     }
 }
@@ -146,7 +149,6 @@ impl Base {
             config,
             ground: land.ground.clone(),
             zones: land.zones.clone(),
-            stamped: BTreeMap::new(),
             stamped_columns: Vec::new(),
             stamped_at: Vec::new(),
             extent,
@@ -159,8 +161,8 @@ impl Base {
         let columns = Columns::over([extent.min[0], extent.min[2]], [extent.max[0], extent.max[2]], BRICK);
         base.columns = columns;
         base.pages = columns.grouped(PAGE);
-        base.stamp();
         base.ceilings = columns.all().map(|(bx, bz)| base.ceiling_of(bx, bz)).collect();
+        base.stamp();
         base.tops = columns.all().map(|_| OnceLock::new()).collect();
         base
     }
@@ -355,20 +357,36 @@ impl Base {
 
     /// The brick at `c` as the world starts.
     pub fn brick(&self, c: [i32; 3]) -> Arc<[u8]> {
-        if let Some(b) = self.stamped.get(&c) {
-            return b.clone();
+        match self.stamped_brick(c) {
+            Some(b) => b.clone(),
+            None => Arc::from(&self.ground_brick(c)[..]),
         }
-        self.ground_brick(c).into()
+    }
+
+    /// [`Base::brick`], its voxels copied out.
+    pub(crate) fn voxels(&self, c: [i32; 3]) -> [u8; BRICK_VOXELS] {
+        match self.stamped_brick(c) {
+            Some(b) => *b.as_array().expect("a brick's voxels"),
+            None => self.ground_brick(c),
+        }
+    }
+
+    fn stamped_brick(&self, [bx, by, bz]: [i32; 3]) -> Option<&Arc<[u8]>> {
+        let bricks = self.stamped(bx, bz);
+        bricks.binary_search_by_key(&by, |(b, _)| *b).ok().map(|n| &bricks[n].1)
     }
 
     /// The brick at `c` of untouched ground (stamps aside).
-    fn ground_brick(&self, c: [i32; 3]) -> Vec<u8> {
-        let mut out = vec![0u8; BRICK_VOXELS];
+    fn ground_brick(&self, [bx, by, bz]: [i32; 3]) -> [u8; BRICK_VOXELS] {
+        let mut out = [0u8; BRICK_VOXELS];
+        if (by * BRICK) as f32 * self.config.voxel >= self.ground_ceiling(bx, bz) {
+            return out;
+        }
         for lz in 0..BRICK {
             for lx in 0..BRICK {
-                let column = self.column(c[0] * BRICK + lx, c[2] * BRICK + lz);
+                let column = self.column(bx * BRICK + lx, bz * BRICK + lz);
                 for ly in 0..BRICK {
-                    out[index(lx, ly, lz)] = self.ground_voxel(&column, c[1] * BRICK + ly);
+                    out[index(lx, ly, lz)] = self.ground_voxel(&column, by * BRICK + ly);
                 }
             }
         }
@@ -379,7 +397,7 @@ impl Base {
     fn stamp(&mut self) {
         let s = self.config.voxel;
         let stamps = self.config.stamps.clone();
-        let mut bricks: BTreeMap<[i32; 3], Vec<u8>> = BTreeMap::new();
+        let mut bricks: BTreeMap<[i32; 3], Box<[u8; BRICK_VOXELS]>> = BTreeMap::new();
         for stamp in &stamps {
             let b = stamp.shape.bounds();
             let lo = [floor(b.min.x / s), floor(b.min.y / s), floor(b.min.z / s)];
@@ -395,9 +413,7 @@ impl Base {
                     for inner_axis in inner.clone() {
                         let (by, bz) = if reuse_intervals { (inner_axis, outer_axis) } else { (outer_axis, inner_axis) };
                         let c = [bx, by, bz];
-                        if !self.extent.contains([bx * BRICK, by * BRICK, bz * BRICK])
-                            && !self.extent.contains([bx * BRICK + BRICK - 1, by * BRICK + BRICK - 1, bz * BRICK + BRICK - 1])
-                        {
+                        if !self.extent.meets(c) {
                             continue;
                         }
                         let interval = |lx, lz| {
@@ -405,33 +421,31 @@ impl Base {
                             let z = ((bz * BRICK + lz) as f32 + 0.5) * s;
                             stamp.shape.interval(x, z, 1.0)
                         };
-                        let brick = bricks.entry(c).or_insert_with(|| self.ground_brick(c));
+                        let brick = bricks.entry(c).or_insert_with(|| Box::new(self.ground_brick(c)));
                         if reuse_intervals {
                             // A capsule's interval depends on horizontal coordinates only.
                             // Compute each once for the whole stack, including misses.
                             let intervals = intervals.get_or_insert_with(|| {
                                 std::array::from_fn(|i| interval(i as i32 % BRICK, i as i32 / BRICK))
                             });
-                            stamp_brick(brick, by, stamp.material, s, |lx, lz| intervals[(lz * BRICK + lx) as usize]);
+                            stamp_brick(&mut **brick, by, stamp.material, s, |lx, lz| intervals[(lz * BRICK + lx) as usize]);
                         } else {
-                            stamp_brick(brick, by, stamp.material, s, interval);
+                            stamp_brick(&mut **brick, by, stamp.material, s, interval);
                         }
                     }
                 }
             }
         }
-        let mut columns: BTreeMap<[i32; 2], Bricks> = BTreeMap::new();
-        for (c, voxels) in bricks {
-            if voxels == self.ground_brick(c) {
-                continue;
-            }
-            let voxels: Arc<[u8]> = voxels.into();
-            self.stamped.insert(c, voxels.clone());
-            columns.entry([c[0], c[2]]).or_default().push((c[1], voxels));
-        }
+        let mut changed: Vec<([i32; 3], Arc<[u8]>)> = bricks
+            .into_iter()
+            .filter(|(c, voxels)| **voxels != self.ground_brick(*c))
+            .map(|(c, voxels)| (c, Arc::from(voxels as Box<[u8]>)))
+            .collect();
+        changed.sort_by_key(|([bx, by, bz], _)| [*bx, *bz, *by]);
         self.stamped_at = vec![0; self.columns.len()];
-        for (at, mut bricks) in columns {
-            bricks.sort_by_key(|(by, _)| *by);
+        for column in changed.chunk_by(|(a, _), (b, _)| [a[0], a[2]] == [b[0], b[2]]) {
+            let at = [column[0].0[0], column[0].0[2]];
+            let bricks: Bricks = column.iter().map(|(c, voxels)| (c[1], voxels.clone())).collect();
             let occupied = bricks.iter().map(|(_, v)| occupancy(v)).collect();
             let cell = self.columns.cell(at[0], at[1]).expect("a stamped brick is in the extent");
             self.stamped_columns.push(Stamped { at, bricks, occupied });

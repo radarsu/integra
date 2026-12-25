@@ -19,7 +19,8 @@ pub fn run() {
         time("path", 200, 30, || { let q = mesh.query(&t, p); ends.iter().map(|e| q.path(e.0, e.1, Limits::default()).expanded as u64).sum() });
         let game = Limits { nodes: 256, refine: 24.0, corners: 2, snap: 2.0, room: 40.0 };
         time("path first", 200, 30, || { let q = mesh.query(&t, p); ends.iter().map(|e| q.path(e.0, e.1, game).expanded as u64).sum() });
-        time("flow 12 m", 1, 30, || mesh.query(&t, p).flow(v(2.0, 0.0, -8.0), 12.0, 100_000).len() as u64);
+        let mut flow = Flow::default();
+        time("flow 12 m", 1, 30, || { mesh.query(&t, p).flow(v(2.0, 0.0, -8.0), 12.0, 100_000, &mut flow); flow.len() as u64 });
         time("beacon", 1, 30, || mesh.query(&t, p).beacon(v(36.0, 0.0, 36.0), 80.0, usize::MAX).len() as u64);
         let beacon = q.beacon(v(36.0, 0.0, 36.0), 80.0, usize::MAX);
         time("lead", 200, 30, || { let q = mesh.query(&t, p); ends.iter().map(|e| q.lead(&beacon, e.0, game).corners.len() as u64).sum() });

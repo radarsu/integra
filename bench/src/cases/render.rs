@@ -13,8 +13,8 @@
 use std::f32::consts::TAU;
 
 use integra_render::{
-    Buckets, Camera, Frustum, InstanceSet, LightGrid, MeshInstance, MeshView, Particle, PointLight, Sprite, ViewCull,
-    ViewPlan, back_to_front, frustum_planes, instance_sphere, shadowed_views, view_ranges,
+    Buckets, Camera, Frustum, InstanceSet, LightGrid, MeshInstance, MeshView, Particle, PointLight, Spheres, Sprite,
+    ViewCull, ViewPlan, back_to_front, frustum_planes, shadowed_views, view_ranges,
 };
 use serde_json::{Value, json};
 
@@ -479,8 +479,8 @@ impl Workload for Shadowed {
         self.spans.clear();
         for (bounds, list) in &self.batches {
             let start = self.buckets.len();
-            let sphere = |i: &MeshInstance| instance_sphere(i, *bounds);
-            self.cull.cull(list, sphere, &self.views, u16::MAX, &mut self.packed, &mut self.buckets);
+            let spheres = |four: [&MeshInstance; 4]| Spheres::of_instances(four, *bounds);
+            self.cull.cull(list, spheres, &self.views, u16::MAX, &mut self.packed, &mut self.buckets);
             self.spans.push(start..self.buckets.len());
         }
         for v in 0..self.views.len() {

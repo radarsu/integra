@@ -9,6 +9,14 @@
 mod common;
 mod generators;
 mod loops;
+/// The engine's `integra_math::fault!`: none is ever planted here.
+macro_rules! fault {
+    ($name:literal) => {
+        false
+    };
+}
+pub(crate) use fault;
+
 #[path = "../../../../crates/math/src/random.rs"]
 mod random;
 

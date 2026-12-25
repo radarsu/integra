@@ -17,13 +17,10 @@
 //! middle becomes two. It runs between the frontage and the bridges, so nothing is built on a
 //! road taken up.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-
 use integra_terrain::Grid;
-use integra_terrain::num::{max, order_key};
+use integra_terrain::num::max;
 
-use crate::planner::{Claim, Planner};
+use crate::planner::{Claim, Frontier, Planner};
 use crate::{Lot, Road};
 
 /// How near a road's end comes to another road's centre line to meet it, past that road's half
@@ -351,16 +348,13 @@ impl Net {
     fn trunk(&self, hubs: &[usize]) -> Vec<bool> {
         let mut cost = vec![f32::MAX; self.at.len()];
         let mut via = vec![usize::MAX; self.at.len()];
-        let mut heap = BinaryHeap::new();
+        let mut front = Frontier::default();
         for &h in hubs {
             cost[h] = 0.0;
-            heap.push(Reverse((order_key(0.0), h)));
+            front.put(0.0, h as u32);
         }
-        while let Some(Reverse((key, v))) = heap.pop() {
-            let c = cost[v];
-            if order_key(c) != key {
-                continue;
-            }
+        while let Some((v, c)) = front.next(&cost) {
+            let v = v as usize;
             for &e in &self.at[v] {
                 let edge = &self.edges[e];
                 if !edge.kept {
@@ -371,7 +365,7 @@ impl Net {
                 if total < cost[next] {
                     cost[next] = total;
                     via[next] = e;
-                    heap.push(Reverse((order_key(total), next)));
+                    front.put(total, next as u32);
                 }
             }
         }
@@ -397,14 +391,11 @@ impl Net {
             return Some(0.0);
         }
         let mut cost = vec![f32::MAX; self.at.len()];
-        let mut heap = BinaryHeap::new();
+        let mut front = Frontier::default();
         cost[a] = 0.0;
-        heap.push(Reverse((order_key(0.0), a)));
-        while let Some(Reverse((key, v))) = heap.pop() {
-            let c = cost[v];
-            if order_key(c) != key {
-                continue;
-            }
+        front.put(0.0, a as u32);
+        while let Some((v, c)) = front.next(&cost) {
+            let v = v as usize;
             if v == b {
                 return Some(c);
             }
@@ -417,7 +408,7 @@ impl Net {
                 let total = c + edge.length;
                 if total <= limit && total < cost[next] {
                     cost[next] = total;
-                    heap.push(Reverse((order_key(total), next)));
+                    front.put(total, next as u32);
                 }
             }
         }

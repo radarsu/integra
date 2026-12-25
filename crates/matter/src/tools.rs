@@ -32,9 +32,9 @@ impl Matter {
                 stamped += self.base.stamped(bx, bz).len();
             }
         }
-        let bricks: usize = self.pages.values().map(|(_, p)| p.bricks.len()).sum();
+        let bricks: usize = self.pages.list.iter().map(|(.., page)| page.bricks.len()).sum();
         Report {
-            pages: self.pages.len(),
+            pages: self.pages.list.len(),
             bricks,
             // A page lists each brick in 20 bytes (see `state`).
             bytes: bricks * (BRICK_VOXELS + 20),

@@ -112,7 +112,8 @@ structs! {
     Blade { position facing height width bend base tip occlusion }
     Surfel { albedo normal open sun lamp always probe fill }
     Probe { cell rays }
-    ProbeSet { surfels probes fills }
+    ProbeWalls { cell at }
+    ProbeSet { surfels probes fills walls }
     Level { meshes until within fade }
     Lods { levels size reach gives_way casts }
     Land { origin cell across deep samples }

@@ -244,7 +244,8 @@ fn main() {
         let at = if i % 50 == 0 { listener.position } else { p(&mut r, 60.0) };
         let way = if r.below(2) == 0 { Way::OPEN } else { Way { muffle: r.unit(), via: (r.below(2) == 0).then(|| p(&mut r, 20.0)), longer: r.range(0.0, 9.0) } };
         let s = spatial::hear(&listener, at, p(&mut r, 90.0), &shape, &way);
-        for e in 0..2 { h.f(s.gain[e]); h.f(s.delay[e]); h.f(s.cutoff[e]) }
+        h.f(s.cutoff);
+        for e in 0..2 { h.f(s.gain[e]); h.f(s.delay[e]); h.f(s.highs[e]) }
         h.f(s.pitch); h.f(s.distance); h.f(s.attenuation);
         h.f(spatial::attenuation(&shape, r.range(0.0, 99.0)));
     }

@@ -3,13 +3,14 @@
 //!
 //! - **Views** ([`MeshView`]): convex volumes of up to six planes (the camera's frustum, a
 //!   cascade's caster prism, the shelter map's column), a local light's also bounded by its
-//!   reach. A sphere is tested against four planes together, rejecting between SIMD packets
+//!   reach. A lone sphere is tested against four planes together, rejecting between SIMD packets
 //!   ([`MeshView::sees`], [`crate::Frustum`]): fewer branches on scattered scenes, while coherent
-//!   off-screen spheres skip the remaining planes. View masks test a list four spheres per SIMD
-//!   packet ([`crate::Frustum::cull_spheres`]); scalar-size callers use four-plane packets.
-//! - **Every view at once, stored once** ([`ViewCull`]): a list is tested view by view, each test
-//!   setting one bit of each item's view mask, and each item seen by any view is stored once,
-//!   its items grouped by mask. Instanced draws read a contiguous run of instances, so the
+//!   off-screen spheres skip the remaining planes. A list is tested four spheres a packet
+//!   ([`Spheres`]).
+//! - **Every view at once, stored once** ([`ViewCull`]): a list is told a packet at a time, its
+//!   four spheres worked out once and kept in registers while every view tests them, each test
+//!   setting one bit of each item's view mask ([`seen_by`]). Each item seen by any view is stored
+//!   once, the items grouped by mask. Instanced draws read a contiguous run of instances, so the
 //!   groups are laid out in the Gray-code order of their masks with the first view (the camera)
 //!   as the highest bit: in that order the masks having any one bit fall into few runs (the
 //!   highest two bits into one run each, the next into at most two, ...), so each view draws its
@@ -22,15 +23,18 @@
 //!   view takes or leaves a whole cluster at once and tests one by one only the instances of
 //!   clusters across its edge, and those only against the planes the cluster crosses (plane
 //!   masking: Assarsson and Möller, *Optimized View Frustum Culling Algorithms for Bounding
-//!   Boxes*, 2000). The caller's order is kept by a permutation, so a set is addressed as it was
-//!   given, whatever order it is stored in.
+//!   Boxes*, 2000). Clusters and members alike are told four to a SIMD packet. The caller's order
+//!   is kept by a permutation, so a set is addressed as it was given, whatever order it is stored
+//!   in.
 
 use std::ops::Range;
 
 use integra_math::hash::Fnv64;
 use integra_math::vec::{dot, sub};
 
-use crate::{Handover, Instance, InstanceBuffer, MeshInstance, SWAY_MARGIN, Shading};
+use crate::frustum::{Four, in_fours, padded};
+use crate::lights::HERO_LEAST;
+use crate::{Handover, Instance, InstanceBuffer, MeshInstance, SWAY_MARGIN, Shading, Spheres};
 
 /// A world-space sphere: centre and radius.
 pub(crate) type Sphere = ([f32; 3], f32);
@@ -81,6 +85,26 @@ pub fn instance_sphere(instance: &MeshInstance, (centre, radius): ([f32; 3], f32
     (world, radius * scale + SWAY_MARGIN)
 }
 
+impl Spheres {
+    /// [`instance_sphere`] of four instances of one mesh. A mesh centred at its origin is where
+    /// each instance stands.
+    #[inline(always)]
+    pub fn of_instances(instances: [&MeshInstance; 4], (centre, radius): ([f32; 3], f32)) -> Spheres {
+        let axis = |k: usize| instances.map(|i| Four::of(i.transform[k]));
+        let axes = [axis(0), axis(1), axis(2)];
+        let mut at = axis(3);
+        if centre != [0.0; 3] {
+            let [cx, cy, cz] = centre.map(Four::splat);
+            let along = |k: usize| axes[0][k].times(cx).plus(axes[1][k].times(cy)).plus(axes[2][k].times(cz));
+            at = std::array::from_fn(|k| along(k).plus(at[k]));
+        }
+        let [x, y, z, _] = Four::columns(at);
+        let [a, b, c, _] = Four::columns(axes[0]);
+        let scale = a.times(a).plus(b.times(b)).plus(c.times(c)).root();
+        Spheres([x, y, z, scale.times(Four::splat(radius)).plus(Four::splat(SWAY_MARGIN))])
+    }
+}
+
 /// A convex view volume: the camera's frustum, a cascade's caster prism, the shelter map's
 /// column (four planes, the other two zero: a zero plane holds everything). A local light's view
 /// (a hero shadow, lights.rs) also keeps only what its light reaches and what is large enough,
@@ -125,27 +149,36 @@ impl MeshView {
         self.sees_carrying(c, r, SWAY_MARGIN)
     }
 
-    /// Append the visible instances of one mesh in input order. The bounds are
-    /// the mesh-space centre and radius. Local lights also test reach and size.
+    /// Append the instances of one mesh (`bounds`: its sphere, centre in mesh space and radius)
+    /// this view sees to `out`, in order, four at a time: what the renderer does per view and
+    /// batch when it packs static meshes.
     pub fn cull_instances(&self, instances: &[MeshInstance], bounds: ([f32; 3], f32), out: &mut Vec<MeshInstance>) {
-        if self.local_light() {
-            crate::cull_instances(instances, bounds, |c, r| self.sees(c, r), out);
-        } else {
-            crate::static_mesh::cull_instances_frustum(instances, bounds, &self.frustum, out);
-        }
-    }
-
-    /// Add this view's bit to the masks of all the spheres it sees.
-    pub(crate) fn mark(&self, spheres: &[[f32; 4]], masks: &mut [u16], bit: u16, margin: f32) {
-        if self.local_light() {
-            for (m, s) in masks.iter_mut().zip(spheres) {
-                if self.sees_carrying([s[0], s[1], s[2]], s[3], margin) {
-                    *m |= bit;
+        out.reserve(instances.len());
+        let start = out.len();
+        let spare = &mut out.spare_capacity_mut()[..instances.len()];
+        let mut kept = 0;
+        let mut keep = |four: &[MeshInstance], seen: u32| {
+            if seen == 15 {
+                spare[kept..kept + 4].write_copy_of_slice(four);
+                kept += 4;
+            } else if seen != 0 {
+                // Each is written to the next free slot and kept by moving past it only when it is
+                // seen: no branch on what is unpredictable over a scattered scene.
+                for (k, instance) in four.iter().enumerate() {
+                    spare[kept].write(*instance);
+                    kept += (seen >> k & 1) as usize;
                 }
             }
-        } else {
-            self.frustum.cull_spheres(spheres, masks, |m, seen| *m |= bit * seen as u16);
+        };
+        let (packets, rest) = instances.as_chunks::<4>();
+        for four in packets {
+            keep(four, self.sees4(&Spheres::of_instances(four.each_ref(), bounds), SWAY_MARGIN));
         }
+        if let Some(padded) = padded(rest) {
+            keep(rest, self.sees4(&Spheres::of_instances(padded, bounds), SWAY_MARGIN) & ((1 << rest.len()) - 1));
+        }
+        // SAFETY: `kept` moved past a slot only once an instance was written there.
+        unsafe { out.set_len(start + kept) };
     }
 
     /// Whether a sphere whose radius `r` carries `margin` over its item's own (the sway a static
@@ -154,21 +187,33 @@ impl MeshView {
     /// ([`MeshView::reaches`]). Planes are tested in SIMD packets.
     #[inline]
     pub(crate) fn sees_carrying(&self, c: [f32; 3], r: f32, margin: f32) -> bool {
-        let mut inside = self.frustum.intersects_sphere(c, r);
-        if self.local_light() {
-            inside &= self.reaches(c, r, margin);
-        }
-        inside
+        self.frustum.intersects_sphere(c, r)
+            && (!self.local_light() || self.reaches(&Spheres::of([[c[0], c[1], c[2], r]; 4]), margin) != 0)
     }
 
-    /// A sphere (its radius `r` carrying `margin`, as [`MeshView::sees_carrying`] has it) within
-    /// a local light's reach and not too small seen from it ([`crate::lights::too_small`], by
-    /// `r - margin`): cull.wgsl's `in_view` for a local light's view, term for term (its margin is
-    /// [`SWAY_MARGIN`]: it culls static mesh instances only).
-    #[inline]
-    fn reaches(&self, c: [f32; 3], r: f32, margin: f32) -> bool {
-        let d = (0..3).map(|k| (c[k] - self.light[k]).powi(2)).sum::<f32>().sqrt();
-        !(d - r > self.light[3] || crate::lights::too_small(r - margin, d))
+    /// [`MeshView::sees_carrying`] of four spheres, a bit each.
+    #[inline(always)]
+    fn sees4(&self, s: &Spheres, margin: f32) -> u32 {
+        let seen = self.frustum.sees4(s);
+        if seen != 0 && self.local_light() { seen & self.reaches(s, margin) } else { seen }
+    }
+
+    /// Which of four spheres (their radii carrying `margin`, as [`MeshView::sees_carrying`] has
+    /// it) lie within a local light's reach and are not too small, seen from it, to be drawn into
+    /// its hero shadow: their own radius, without the margin (or a twig would cast for the wind it
+    /// might move in), under [`HERO_LEAST`] of their distance. cull.wgsl's `in_view` for a local
+    /// light's view, term for term (its margin is [`SWAY_MARGIN`]: it culls static mesh instances
+    /// only).
+    fn reaches(&self, &Spheres([x, y, z, r]): &Spheres, margin: f32) -> u32 {
+        let from = |at: Four, light: f32| {
+            let d = at.plus(Four::splat(-light));
+            d.times(d)
+        };
+        let [lx, ly, lz, reach] = self.light;
+        let d = from(x, lx).plus(from(y, ly)).plus(from(z, lz)).root();
+        let past = Four::splat(reach).under(d.plus(r.times(Four::splat(-1.0))));
+        let small = r.plus(Four::splat(-margin)).under(Four::splat(HERO_LEAST).times(d));
+        !(past.bits() | small.bits()) & 15
     }
 
     /// Where a sphere holding others lies: `None` wholly outside; else the planes it crosses (bit
@@ -177,24 +222,49 @@ impl MeshView {
     pub(crate) fn classify(&self, (center, radius): Sphere) -> Option<u8> {
         let mut crossed = 0u8;
         if self.local_light() {
-            let d2: f32 = (0..3).map(|k| (center[k] - self.light[k]).powi(2)).sum();
-            if d2 > (self.light[3] + radius).powi(2) {
+            if self.out_of_reach(center, radius) {
                 return None;
             }
             crossed |= LOCAL;
         }
-        for i in 0..6 {
-            let p = self.frustum.plane(i);
-            if p[..3] == [0.0; 3] {
-                continue;
+        let (outside, planes) = self.frustum.holders4(&[[center[0], center[1], center[2], radius]; 4]);
+        (outside == 0).then_some(crossed | planes as u8)
+    }
+
+    /// [`MeshView::classify`] of each of `spheres` ([x, y, z, radius]) not wholly outside, in
+    /// order, by its index.
+    fn classify_each(&self, spheres: &[[f32; 4]], mut each: impl FnMut(usize, u8)) {
+        let (fours, rest) = spheres.as_chunks::<4>();
+        let last = padded(rest).map(|four| four.map(|s| *s));
+        for (k, four) in fours.iter().copied().chain(last).enumerate() {
+            let (outside, crossed) = self.frustum.holders4(&four);
+            let mut seen = !outside & if k < fours.len() { 15 } else { (1 << rest.len()) - 1 };
+            while seen != 0 {
+                let lane = seen.trailing_zeros() as usize;
+                seen &= seen - 1;
+                let mut planes = (crossed >> (8 * lane)) as u8;
+                if self.local_light() {
+                    let [x, y, z, r] = four[lane];
+                    if self.out_of_reach([x, y, z], r) {
+                        continue;
+                    }
+                    planes |= LOCAL;
+                }
+                each(4 * k + lane, planes);
             }
-            let d = p[0] * center[0] + p[1] * center[1] + p[2] * center[2] + p[3];
-            if d < -radius {
-                return None;
-            }
-            crossed |= ((d < radius) as u8) << i;
         }
-        Some(crossed)
+    }
+
+    /// Whether a sphere holding others is wholly past a local light's reach.
+    fn out_of_reach(&self, center: [f32; 3], radius: f32) -> bool {
+        let d2: f32 = (0..3).map(|k| (center[k] - self.light[k]).powi(2)).sum();
+        d2 > (self.light[3] + radius).powi(2)
+    }
+
+    /// Whether any of `spheres`, each holding others and `margin` wider than it is given, may be
+    /// drawn into this view.
+    pub(crate) fn sees_any(&self, spheres: &[[f32; 4]], margin: f32) -> bool {
+        spheres.iter().any(|&[x, y, z, r]| self.classify(([x, y, z], r + margin)).is_some())
     }
 }
 
@@ -207,18 +277,31 @@ pub(crate) const LOCAL: u8 = 1 << 6;
 /// reads them.
 pub type Buckets = Vec<(u16, Range<u32>)>;
 
+/// Which of `views` see each of four spheres (their radii carrying `margin`): a view mask each,
+/// of the views `asked` has a bit for.
+#[inline(always)]
+pub(crate) fn seen_by(views: &[MeshView], asked: u16, spheres: &Spheres, margin: f32) -> [u16; 4] {
+    let mut seen = 0u64;
+    for (v, view) in views.iter().enumerate() {
+        if asked >> v & 1 != 0 {
+            // Lane k's bit to the first of mask k, and on to the view's.
+            let lanes = view.sees4(spheres, margin) as u64 * 0x0000_2000_4000_8001 & 0x0001_0001_0001_0001;
+            seen |= lanes << v;
+        }
+    }
+    std::array::from_fn(|k| (seen >> (16 * k)) as u16)
+}
+
 /// The scratch of [`ViewCull::cull`], kept from frame to frame, and the margin its items' spheres
 /// carry over their own radius ([`MeshView::sees_carrying`]).
 pub struct ViewCull {
     margin: f32,
-    spheres: Vec<[f32; 4]>,
-    masks: Vec<u16>,
-    /// Per view mask: the pass it was last seen in, and its group's index there.
-    seen: Vec<u32>,
-    slot: Vec<u32>,
-    pass: u32,
-    /// This pass's groups: order key, mask, then its cursor while items are written.
-    groups: Vec<(u32, u16, u32)>,
+    /// Per item its view mask, four at a time.
+    masks: Vec<[u16; 4]>,
+    /// Per view mask how many items have it, then where the next of them goes; none between passes.
+    count: Vec<u32>,
+    /// This pass's groups: order key and mask.
+    groups: Vec<(u32, u16)>,
 }
 
 impl Default for ViewCull {
@@ -237,25 +320,17 @@ impl ViewCull {
     /// For items whose spheres carry `margin` over their own radius (0: boxes and spheres, which
     /// do not sway).
     pub(crate) fn carrying(margin: f32) -> ViewCull {
-        ViewCull {
-            margin,
-            spheres: Vec::new(),
-            masks: Vec::new(),
-            seen: Vec::new(),
-            slot: Vec::new(),
-            pass: 0,
-            groups: Vec::new(),
-        }
+        ViewCull { margin, masks: Vec::new(), count: Vec::new(), groups: Vec::new() }
     }
 
-    /// Test `items` (each one's sphere by `sphere`) against every view of `views` whose bit
-    /// `allowed` has, append each seen by any of them to `out` once, grouped by the views that see
-    /// it, and append the groups to `buckets` (see the module docs for their order). Returns how
-    /// many were appended.
+    /// Test `items` (four at a time their spheres by `spheres`) against every view of `views` whose
+    /// bit `allowed` has, append each seen by any of them to `out` once, grouped by the views that
+    /// see it, and append the groups to `buckets` (see the module docs for their order). Returns
+    /// how many were appended.
     pub fn cull<T: Copy>(
         &mut self,
         items: &[T],
-        sphere: impl Fn(&T) -> ([f32; 3], f32),
+        spheres: impl Fn([&T; 4]) -> Spheres,
         views: &[MeshView],
         allowed: u16,
         out: &mut Vec<T>,
@@ -265,68 +340,67 @@ impl ViewCull {
         if items.is_empty() || views.is_empty() {
             return 0;
         }
-        self.spheres.clear();
-        self.spheres.extend(items.iter().map(|i| {
-            let (c, r) = sphere(i);
-            [c[0], c[1], c[2], r]
-        }));
-        self.masks.clear();
-        self.masks.resize(items.len(), 0);
-        for (v, view) in views.iter().enumerate() {
-            if allowed >> v & 1 == 0 {
-                continue;
-            }
-            view.mark(&self.spheres, &mut self.masks, 1 << v, self.margin);
-        }
-
-        // The masks that occur, and how many items have each.
         let size = 1usize << views.len();
-        if self.seen.len() < size {
-            self.seen.resize(size, 0);
-            self.slot.resize(size, 0);
+        if self.count.len() < size {
+            self.count.resize(size, 0);
         }
-        self.pass = self.pass.wrapping_add(1);
-        if self.pass == 0 {
-            self.seen.iter_mut().for_each(|s| *s = 0);
-            self.pass = 1;
-        }
+        self.masks.clear();
         self.groups.clear();
-        for &m in &self.masks {
-            if m == 0 {
+        // What no view sees is no group: its count starts past the first.
+        self.count[0] = 1;
+        let mut tell = |four: [&T; 4], lanes: usize| {
+            let mut masks = seen_by(views, allowed, &spheres(four), self.margin);
+            masks[lanes..].fill(0);
+            if masks != [0; 4] {
+                for m in masks {
+                    let count = &mut self.count[m as usize];
+                    if *count == 0 {
+                        self.groups.push((gray_rank(m as usize, views.len()), m));
+                    }
+                    *count += 1;
+                }
+            }
+            self.masks.push(masks);
+        };
+        let (packets, rest) = items.as_chunks::<4>();
+        for four in packets {
+            tell(four.each_ref(), 4);
+        }
+        if let Some(four) = padded(rest) {
+            tell(four, rest.len());
+        }
+        self.groups.sort_unstable();
+
+        // Each group's place, then every item seen written once into its group's, and what no view
+        // sees over and over past the last: no branch on what is unpredictable over a scattered
+        // scene.
+        let base = out.len() as u32;
+        let mut total = 0;
+        for &(_, mask) in &self.groups {
+            let count = std::mem::replace(&mut self.count[mask as usize], total);
+            buckets.push((mask, base + total..base + total + count));
+            total += count;
+        }
+        self.count[0] = total;
+        out.reserve(total as usize + 1);
+        let spare = &mut out.spare_capacity_mut()[..=total as usize];
+        for (four, masks) in items.chunks(4).zip(&self.masks) {
+            if *masks == [0; 4] {
                 continue;
             }
-            let m = m as usize;
-            if self.seen[m] != self.pass {
-                self.seen[m] = self.pass;
-                self.slot[m] = self.groups.len() as u32;
-                self.groups.push((gray_rank(m, views.len()), m as u16, 0));
-            }
-            self.groups[self.slot[m] as usize].2 += 1;
-        }
-        self.groups.sort_unstable_by_key(|g| g.0);
-
-        // Each group's place, then every item seen written once into its group's.
-        let base = out.len() as u32;
-        let mut at = base;
-        for group in &self.groups {
-            self.slot[group.1 as usize] = at - base;
-            buckets.push((group.1, at..at + group.2));
-            at += group.2;
-        }
-        let total = (at - base) as usize;
-        out.reserve(total);
-        let spare = &mut out.spare_capacity_mut()[..total];
-        for (item, &m) in items.iter().zip(&self.masks) {
-            if m != 0 {
-                let cursor = &mut self.slot[m as usize];
+            for (item, &m) in four.iter().zip(masks) {
+                let cursor = &mut self.count[m as usize];
                 spare[*cursor as usize].write(*item);
-                *cursor += 1;
+                *cursor += u32::from(m != 0);
             }
         }
-        // SAFETY: the groups tile `base..at`, and every group's cursor ran from its start to its
-        // end over its own items: each of the `total` slots past `base` was written once.
-        unsafe { out.set_len(base as usize + total) };
-        total
+        for &(_, mask) in &self.groups {
+            self.count[mask as usize] = 0;
+        }
+        // SAFETY: the groups tile the `total` slots past `base`, and every group's cursor ran from
+        // its start to its end over its own items: each of them was written once.
+        unsafe { out.set_len((base + total) as usize) };
+        total as usize
     }
 }
 
@@ -404,7 +478,8 @@ impl ShapeInstances {
         self.buckets.clear();
         let spherical = self.spherical;
         let sphere = |i: &Instance| (i.center, if spherical { i.half[0].abs() } else { dot(i.half, i.half).sqrt() });
-        self.cull.cull(instances, sphere, views, u16::MAX, &mut self.packed, &mut self.buckets);
+        let spheres = |four: [&Instance; 4]| Spheres::of(four.map(|i| packed(sphere(i))));
+        self.cull.cull(instances, spheres, views, u16::MAX, &mut self.packed, &mut self.buckets);
         self.solid = leaving.handover.to <= 0.0
             || !instances.iter().any(|i| i.drawn_near() && leaving.hands_over(true, false, sphere(i)));
         self.ranges.resize_with(views.len(), Vec::new);
@@ -416,29 +491,35 @@ impl ShapeInstances {
     }
 
     /// A fingerprint of where the shapes view `view` draws are (shadow_cache.rs: what a depth
-    /// view of them depends on), onto `key`.
+    /// view of them depends on), onto `key`: the same in whatever order they are packed, which follows
+    /// what the other views see of them.
     pub(crate) fn view_key(&self, view: usize, key: &mut Fnv64) {
+        let (mut sum, mut count) = (0u64, 0u64);
         for range in self.ranges.get(view).into_iter().flatten() {
             for i in &self.packed[range.start as usize..range.end as usize] {
-                i.center.iter().chain(&i.half).for_each(|&x| key.write_f32(x));
+                let mut shape = Fnv64::new();
+                i.center.iter().chain(&i.half).for_each(|&x| shape.write_f32(x));
+                sum = sum.wrapping_add(shape.finish());
             }
+            count += u64::from(range.end - range.start);
         }
-        key.write(&u32::MAX.to_le_bytes());
+        key.write(&sum.to_le_bytes());
+        key.write(&count.to_le_bytes());
     }
 }
 
-/// A run of an [`InstanceSet`]'s instances and the sphere round all of them.
-pub(crate) struct Cluster {
-    pub(crate) range: Range<u32>,
-    pub(crate) sphere: Sphere,
+/// The items of a set of `len` its cluster `c` holds: every [`CLUSTER_SIZE`] stored ones are one.
+pub(crate) fn cluster_run(c: usize, len: usize) -> Range<usize> {
+    c * CLUSTER_SIZE..((c + 1) * CLUSTER_SIZE).min(len)
+}
+
+/// A sphere as a packet's lanes take it: [x, y, z, radius].
+pub(crate) fn packed((c, r): Sphere) -> [f32; 4] {
+    [c[0], c[1], c[2], r]
 }
 
 /// A sphere round every sphere of `bounds` (round their box).
-pub(crate) fn enclosing(bounds: &[Sphere]) -> Sphere {
-    enclosing_iter(bounds.iter().copied())
-}
-
-fn enclosing_iter(bounds: impl Iterator<Item = Sphere>) -> Sphere {
+pub(crate) fn enclosing(bounds: impl Iterator<Item = Sphere>) -> Sphere {
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     let mut any = false;
     for (c, r) in bounds {
@@ -542,9 +623,11 @@ pub struct InstanceSet {
     slot: Vec<u32>,
     /// The mesh's sphere (centre in mesh space, radius).
     pub(crate) local_bounds: Sphere,
-    bounds: Vec<Sphere>,
+    /// Per stored instance its sphere, and the one round each cluster's ([`cluster_run`]), as
+    /// [`packed`] has them.
+    bounds: Vec<[f32; 4]>,
     pub(crate) root: Sphere,
-    pub(crate) clusters: Vec<Cluster>,
+    pub(crate) clusters: Vec<[f32; 4]>,
     /// Whether any of them is dissolved ([`MeshInstance::dissolved`]), or gives way to the
     /// subject ([`MeshInstance::giving_way`]).
     pub(crate) fades: Fades,
@@ -556,8 +639,8 @@ impl InstanceSet {
     /// The exact world sphere of a lone instance. The enclosing cluster and root
     /// are both looser and cannot improve the visibility decision for one item.
     pub(crate) fn single(&self) -> Option<[f32; 4]> {
-        let [([x, y, z], r)] = self.bounds.as_slice() else { return None };
-        Some([*x, *y, *z, *r])
+        let [sphere] = self.bounds.as_slice() else { return None };
+        Some(*sphere)
     }
 
     /// The set of `data` (the caller's order) of a mesh whose sphere is `local_bounds`.
@@ -585,9 +668,9 @@ impl InstanceSet {
         self.fades = Fades::of(data);
         self.slot = slots(&order);
         self.bounds.clear();
-        self.bounds.extend(self.data.iter().map(|i| instance_sphere(i, self.local_bounds)));
+        self.bounds.extend(self.data.iter().map(|i| packed(instance_sphere(i, self.local_bounds))));
         (self.clusters, self.root) = clusters(&self.bounds);
-        self.largest = self.bounds.iter().fold(0.0, |most, b| most.max(b.1));
+        self.largest = self.bounds.iter().fold(0.0, |most, b| most.max(b[3]));
     }
 
     pub fn len(&self) -> usize {
@@ -623,17 +706,14 @@ impl InstanceSet {
             for (d, &at) in data.iter().zip(&self.slot) {
                 let at = at as usize;
                 self.data[at] = *d;
-                self.bounds[at] = instance_sphere(d, local);
-                self.largest = self.largest.max(self.bounds[at].1);
+                self.bounds[at] = packed(instance_sphere(d, local));
+                self.largest = self.largest.max(self.bounds[at][3]);
             }
             runs.clear();
             if !self.data.is_empty() {
                 runs.push(0..self.data.len() as u32);
             }
-            for c in &mut self.clusters {
-                c.sphere = enclosing(&self.bounds[c.range.start as usize..c.range.end as usize]);
-            }
-            self.root = enclosing_iter(self.clusters.iter().map(|c| c.sphere));
+            (self.clusters, self.root) = clusters(&self.bounds);
             self.fades = Fades::of(data);
             return;
         }
@@ -641,8 +721,8 @@ impl InstanceSet {
         for (i, d) in data.iter().enumerate() {
             let at = self.slot[first + i] as usize;
             self.data[at] = *d;
-            self.bounds[at] = instance_sphere(d, self.local_bounds);
-            self.largest = self.largest.max(self.bounds[at].1);
+            self.bounds[at] = packed(instance_sphere(d, self.local_bounds));
+            self.largest = self.largest.max(self.bounds[at][3]);
         }
         changed.sort_unstable();
         runs.clear();
@@ -717,44 +797,42 @@ pub(crate) fn slots(order: &[u32]) -> Vec<u32> {
     slot
 }
 
-/// Stored items' spheres cut into clusters of [`CLUSTER_SIZE`], and the sphere round them all.
-pub(crate) fn clusters(bounds: &[Sphere]) -> (Vec<Cluster>, Sphere) {
-    let clusters: Vec<Cluster> = bounds
-        .chunks(CLUSTER_SIZE)
-        .enumerate()
-        .map(|(i, b)| Cluster {
-            range: (i * CLUSTER_SIZE) as u32..(i * CLUSTER_SIZE + b.len()) as u32,
-            sphere: enclosing(b),
-        })
-        .collect();
-    let root = enclosing_iter(clusters.iter().map(|c| c.sphere));
+/// The sphere round each cluster of stored items ([`cluster_run`]) whose spheres are `bounds`,
+/// and the one round them all.
+pub(crate) fn clusters(bounds: &[[f32; 4]]) -> (Vec<[f32; 4]>, Sphere) {
+    let clusters: Vec<[f32; 4]> = bounds.chunks(CLUSTER_SIZE).map(|run| packed(round(run))).collect();
+    let root = round(&clusters);
     (clusters, root)
+}
+
+/// [`enclosing`] of [`packed`] spheres.
+fn round(spheres: &[[f32; 4]]) -> Sphere {
+    enclosing(spheres.iter().map(|&[x, y, z, r]| ([x, y, z], r)))
 }
 
 /// Fit again the clusters holding the stored items `changed` (sorted) to their spheres
 /// `bounds`: the sphere round them all.
-pub(crate) fn refit(clusters: &mut [Cluster], bounds: &[Sphere], changed: &[u32]) -> Sphere {
+pub(crate) fn refit(clusters: &mut [[f32; 4]], bounds: &[[f32; 4]], changed: &[u32]) -> Sphere {
     let mut last = usize::MAX;
     for at in changed {
         let cluster = *at as usize / CLUSTER_SIZE;
         if cluster != last {
-            let c = &mut clusters[cluster];
-            c.sphere = enclosing(&bounds[c.range.start as usize..c.range.end as usize]);
+            clusters[cluster] = packed(round(&bounds[cluster_run(cluster, bounds.len())]));
             last = cluster;
         }
     }
-    enclosing_iter(clusters.iter().map(|c| c.sphere))
+    round(clusters)
 }
 
-/// Append to `out` the stored ranges `view` draws of items clustered as `clusters` (their
-/// spheres `bounds`, the sphere round them all `root`), each item's sphere carrying `margin` over
+/// Append to `out` the stored ranges `view` draws of items whose spheres are `bounds` (those
+/// round their clusters `clusters`, round them all `root`), each item's sphere carrying `margin` over
 /// its own radius ([`MeshView::sees_carrying`]). `coarse`: a cluster across the view's edge is
 /// drawn whole rather than told item by item.
 pub(crate) fn cluster_ranges(
     view: &MeshView,
     root: Sphere,
-    clusters: &[Cluster],
-    bounds: &[Sphere],
+    clusters: &[[f32; 4]],
+    bounds: &[[f32; 4]],
     coarse: bool,
     margin: f32,
     out: &mut Vec<Range<u32>>,
@@ -770,44 +848,27 @@ pub(crate) fn cluster_ranges(
         }
         Some(_) => {}
     }
-    for cluster in clusters {
-        let crossed = match view.classify(cluster.sphere) {
-            None => continue,
-            Some(0) => {
-                append_range(out, cluster.range.clone());
-                continue;
-            }
-            Some(_) if coarse => {
-                append_range(out, cluster.range.clone());
-                continue;
-            }
-            Some(crossed) => crossed,
-        };
-        // Only the planes the cluster crosses: it is wholly inside the others, and so is
-        // every item in it.
-        let mut planes = [[0.0f32; 4]; 6];
-        let mut k = 0;
-        for (i, p) in view.planes().iter().enumerate() {
-            if crossed >> i & 1 == 1 {
-                planes[k] = *p;
-                k += 1;
-            }
+    view.classify_each(clusters, |c, crossed| {
+        let run = cluster_run(c, bounds.len());
+        if crossed == 0 || coarse {
+            append_range(out, run.start as u32..run.end as u32);
+            return;
         }
-        let local = crossed & LOCAL != 0;
-        for i in cluster.range.clone() {
-            let (c, r) = bounds[i as usize];
-            let mut inside = true;
-            for p in &planes[..k] {
-                inside &= p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] >= -r;
-            }
-            if local {
-                inside &= view.reaches(c, r, margin);
-            }
-            if inside {
-                append_range(out, i..i + 1);
-            }
+        // Only the planes the cluster crosses: it is wholly inside the others, and so is every
+        // item in it.
+        let (first, held) = (run.start as u32, &bounds[run]);
+        let mut inside = view.frustum.inside(held, crossed & !LOCAL);
+        if crossed & LOCAL != 0 {
+            inside &= in_fours(held, |s| view.reaches(s, margin));
         }
-    }
+        // A run of ones at a time.
+        while inside != 0 {
+            let from = inside.trailing_zeros();
+            let to = from + (inside >> from).trailing_ones();
+            append_range(out, first + from..first + to);
+            inside &= u32::MAX.checked_shl(to).unwrap_or(0);
+        }
+    });
 }
 
 /// Plan what each of `views` draws of a clustered set whose stored items are `data` (`ranges`
@@ -908,7 +969,7 @@ mod tests {
                 .chain([MeshView::local(square([0.0, 0.0], 500.0).planes(), [10.0, 0.0, 10.0], 60.0)])
                 .collect();
             let (mut cull, mut out, mut buckets) = (ViewCull::new(), Vec::new(), Vec::new());
-            cull.cull(&list, |i| instance_sphere(i, BOUNDS), &views, u16::MAX, &mut out, &mut buckets);
+            cull.cull(&list, |four| Spheres::of_instances(four, BOUNDS), &views, u16::MAX, &mut out, &mut buckets);
             let stored = out.len();
             let any = list
                 .iter()
@@ -937,10 +998,23 @@ mod tests {
     }
 
     #[test]
+    fn four_instances_have_the_spheres_each_has_alone() {
+        let list = scatter(64);
+        for bounds in [BOUNDS, ([0.0; 3], 1.5), ([0.3, -2.0, 0.01], 0.0)] {
+            for four in list.as_chunks::<4>().0 {
+                let Spheres(columns) = Spheres::of_instances(four.each_ref(), bounds);
+                let Spheres(alone) = Spheres::of(four.map(|i| packed(instance_sphere(&i, bounds))));
+                for (told, own) in columns.into_iter().zip(alone) {
+                    assert_eq!(told.at_most(own).and(own.at_most(told)).bits(), 15);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn four_sphere_packets_keep_every_view_decision() {
-        // ViewCull culls lists from four spheres four at a time, a last sphere left over alone and
-        // two or three in a packet overlapping the one before. Every list length from 0 to 70 (each
-        // packet boundary, the old threshold of 64 and around it), started at many
+        // ViewCull tells lists four at a time, one to three left over in a last packet filled up
+        // with the last. Every list length from 0 to 70 (each packet boundary), started at many
         // places in a pool of spheres tangent to each plane, crossing it, either side of it, on
         // every edge and corner, non-finite, and random camera-scale ones: each view draws
         // exactly the spheres its own single-sphere test keeps.
@@ -992,7 +1066,7 @@ mod tests {
                 let list = &pool[start..start + len];
                 out.clear();
                 buckets.clear();
-                cull.cull(list, |s| ([s[0], s[1], s[2]], s[3]), &views, u16::MAX, &mut out, &mut buckets);
+                cull.cull(list, |four| Spheres::of(four.map(|&s| s)), &views, u16::MAX, &mut out, &mut buckets);
                 for (v, view) in views.iter().enumerate() {
                     ranges.clear();
                     view_ranges(&buckets, v, &mut out, &mut ranges);
@@ -1066,7 +1140,17 @@ mod tests {
         let near = [light[0] + 3.0, light[1], light[2]];
         assert!(view.sees_carrying(near, 0.05, 0.0));
         let (mut cull, mut out, mut buckets) = (ViewCull::carrying(0.0), Vec::new(), Vec::new());
-        assert_eq!(cull.cull(&[near], |&c| (c, 0.05), &[view], 1, &mut out, &mut buckets), 1);
+        assert_eq!(
+            cull.cull(
+                &[near],
+                |four| Spheres::of(four.map(|&c| packed((c, 0.05)))),
+                &[view],
+                1,
+                &mut out,
+                &mut buckets
+            ),
+            1
+        );
     }
 
     #[test]

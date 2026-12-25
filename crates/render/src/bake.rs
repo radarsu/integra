@@ -6,11 +6,10 @@
 //! the sun and sky change). Deterministic: the same scene bakes the same, bit for bit, on every
 //! target and thread, so a caller may bake off its page's thread and hand the result over.
 //!
-//! What light meets is the caller's ([`Surroundings`]): solids, each a box ([`Solid`]) the tracer
-//! buckets in columns over the ground and meets on its box or, for an `exact` one, on the shape
-//! the caller traces inside it (a convex hull); the ground under them, a heightfield marched in
-//! steps that grow with distance, skipping whole tiles while the ray is over their highest
-//! sample, and water over it; and what is translucent or roofed:
+//! What light meets is the caller's ([`Surroundings`]): solids, each a box ([`Solid`]) in a tree
+//! (`bake/tree.rs`), met on its box or, for an `exact` one, on the shape the caller traces inside it
+//! (a convex hull); the ground under them, a heightfield's own triangles (`bake/ground.rs`), and
+//! water over it; and what is translucent or roofed:
 //!
 //! - **Panes** ([`Pane`]): patches of a solid that are clear glass (a window in a wall): a ray
 //!   that meets the solid inside one goes on through it as through an opening, so the sky, the
@@ -28,18 +27,25 @@
 //!   [`PROBE_SPACING`](crate::PROBE_SPACING)), each of [`PROBE_RAYS`](crate::PROBE_RAYS) rays ends
 //!   on the sky or on a surfel ([`SURFEL`]-metre patches shared by every ray that meets them): its
 //!   albedo, which sun directions reach it, how open it is, the light of the caller's lamps
-//!   falling on it ([`Lamp`]), and the probe in front of it, whose light it throws on.
+//!   falling on it ([`Lamp`]), and the probe in front of it, whose light it throws on. Between a
+//!   probe and the next, what stands there is found too ([`ProbeWalls`](crate::ProbeWalls)).
 //!
 //! Work is counted in rays ([`Tracer::rays`]), so a caller can slice it.
 //!
 //! [`BuiltVertex::with_light`]: crate::BuiltVertex::with_light
 //! [`Instance::with_light`]: crate::Instance::with_light
 
-use std::collections::{BTreeMap, HashMap};
+mod ground;
+mod tree;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use ground::Ground;
+use tree::Tree;
 
 use integra_math::vec::{UP, add, cross, dot, neg, normalize_or, perpendicular, scale, sub};
 
-use crate::{PROBE_SKY, PROBE_SPACING, PROBE_SUN_BINS, Probe, ProbeSet, Surfel};
+use crate::{PROBE_SKY, PROBE_SPACING, PROBE_SUN_BINS, Probe, ProbeSet, ProbeWalls, Surfel};
 
 /// Side of the columns the tracer buckets solids in, metres.
 const COLUMN: f32 = 2.0;
@@ -54,9 +60,6 @@ pub const SUN_REACH: f32 = 64.0;
 pub const SURFACE_RAYS: usize = 12;
 /// Side of a surfel, metres.
 pub const SURFEL: f32 = 2.0;
-/// Samples of the ground along each side of the tiles whose highest points let rays over the
-/// ground skip ahead.
-const TILE: usize = 8;
 /// Off a surface, before a ray starts, metres.
 const LIFT: f32 = 0.03;
 /// How far round a room's box a surface still counts as inside it, and how far off a surface the
@@ -73,8 +76,6 @@ pub trait Surroundings {
     /// Where the ray from `o` along unit `d` first meets the shape of exact solid `solid` (one
     /// whose box it meets), and the shape's outward normal there; none if it misses it.
     fn meet(&self, solid: u32, o: [f32; 3], d: [f32; 3]) -> Option<(f32, [f32; 3])>;
-    /// The ground's height at `(x, z)`.
-    fn height(&self, x: f32, z: f32) -> f32;
     /// The water's level over the ground at `(x, z)`, where there is water.
     fn water(&self, x: f32, z: f32) -> Option<f32>;
     /// The ground's albedo at `(x, z)` (linear RGB).
@@ -137,22 +138,12 @@ pub struct Hit {
 /// ground, the ground's tiles, the panes and the rooms.
 pub struct Tracer {
     solids: Vec<Solid>,
+    tree: Tree,
+    ground: Ground,
+    /// The columns the rooms are bucketed in: their corner, how many across and along.
     origin: [f32; 2],
     cols: usize,
     rows: usize,
-    columns: Vec<Vec<u32>>,
-    /// The highest top in each column, and anywhere.
-    tops: Vec<f32>,
-    top: f32,
-    /// The ground's grid, its highest point, and in each tile of [`TILE`] samples a side.
-    heights: Heights,
-    peak: f32,
-    tiles: Vec<f32>,
-    tiles_x: usize,
-    tiles_z: usize,
-    /// The last ray that tested each solid (so one in several columns is tested once a ray).
-    stamps: Vec<u32>,
-    ray: u32,
     panes: Vec<Pane>,
     /// The panes in each solid that has any.
     panes_of: HashMap<u32, Vec<u32>>,
@@ -187,44 +178,12 @@ impl Tracer {
         let origin = [lo[0] - COLUMN, lo[1] - COLUMN];
         let cols = ((hi[0] - origin[0]) / COLUMN).ceil() as usize + 2;
         let rows = ((hi[1] - origin[1]) / COLUMN).ceil() as usize + 2;
-        let mut columns = vec![Vec::new(); cols * rows];
-        let mut tops = vec![f32::MIN; cols * rows];
         let column = |x: f32, z: f32| {
             (
                 ((x - origin[0]) / COLUMN).floor().clamp(0.0, (cols - 1) as f32) as usize,
                 ((z - origin[1]) / COLUMN).floor().clamp(0.0, (rows - 1) as f32) as usize,
             )
         };
-        let mut top = f32::MIN;
-        for (i, s) in solids.iter().enumerate() {
-            let (c0, r0) = column(s.min[0], s.min[2]);
-            let (c1, r1) = column(s.max[0], s.max[2]);
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    columns[r * cols + c].push(i as u32);
-                    tops[r * cols + c] = tops[r * cols + c].max(s.max[1]);
-                }
-            }
-            top = top.max(s.max[1]);
-        }
-        let (tiles_x, tiles_z) = ((heights.nx - 1).div_ceil(TILE), (heights.nz - 1).div_ceil(TILE));
-        let mut tiles = vec![f32::MIN; tiles_x * tiles_z];
-        let mut peak = f32::MIN;
-        for j in 0..heights.nz {
-            for i in 0..heights.nx {
-                let h = sample(i, j);
-                peak = peak.max(h);
-                // A sample on a tile's edge counts for the tiles either side.
-                for tj in [j / TILE, j.saturating_sub(1) / TILE] {
-                    for ti in [i / TILE, i.saturating_sub(1) / TILE] {
-                        if ti < tiles_x && tj < tiles_z {
-                            let t = &mut tiles[tj * tiles_x + ti];
-                            *t = t.max(h);
-                        }
-                    }
-                }
-            }
-        }
         let mut panes_of: HashMap<u32, Vec<u32>> = HashMap::new();
         for (i, p) in panes.iter().enumerate() {
             panes_of.entry(p.solid).or_default().push(i as u32);
@@ -240,20 +199,12 @@ impl Tracer {
             }
         }
         Tracer {
-            stamps: vec![0; solids.len()],
+            tree: Tree::new(&solids.iter().map(|s| (s.min, s.max)).collect::<Vec<_>>()),
+            ground: Ground::new(heights, sample),
             solids,
             origin,
             cols,
             rows,
-            columns,
-            tops,
-            top,
-            heights,
-            peak,
-            tiles,
-            tiles_x,
-            tiles_z,
-            ray: 0,
             panes,
             panes_of,
             rooms,
@@ -295,22 +246,17 @@ impl Tracer {
         any: bool,
     ) -> Option<Hit> {
         self.rays += 1;
-        let mut best: Option<Hit> = None;
-        let mut limit = reach;
-        if let Some(h) = self.first_solid(surroundings, o, d, limit, any) {
-            if any {
-                return Some(h);
-            }
-            limit = h.t;
-            best = Some(h);
+        let mut best = self.first_solid(surroundings, o, d, reach, any);
+        if any && best.is_some() {
+            return best;
         }
-        if let Some(h) = self.ground(surroundings, o, d, limit) {
-            best = Some(h);
+        if let Some(met) = self.first_ground(surroundings, o, d, best.map_or(reach, |b| b.t)) {
+            best = Some(met);
         }
         best
     }
 
-    /// The nearest solid the ray meets within `reach`, column by column along it.
+    /// The nearest solid the ray meets within `reach` (with `any`, one it meets).
     fn first_solid(
         &mut self,
         surroundings: &impl Surroundings,
@@ -319,185 +265,56 @@ impl Tracer {
         reach: f32,
         any: bool,
     ) -> Option<Hit> {
-        if o[1] > self.top && d[1] >= 0.0 {
-            return None;
-        }
-        self.ray = self.ray.wrapping_add(1);
-        if self.ray == 0 {
-            self.stamps.iter_mut().for_each(|s| *s = 0);
-            self.ray = 1;
-        }
-        // The ray's span over the columns' rectangle.
-        let size = [self.cols as f32 * COLUMN, self.rows as f32 * COLUMN];
-        let (mut t0, mut t1) = (0.0f32, reach);
-        for (k, axis) in [(0usize, 0usize), (1, 2)] {
-            let (lo, hi) = (self.origin[k], self.origin[k] + size[k]);
-            if d[axis].abs() < 1e-9 {
-                if o[axis] < lo || o[axis] > hi {
-                    return None;
-                }
-            } else {
-                let (a, b) = ((lo - o[axis]) / d[axis], (hi - o[axis]) / d[axis]);
-                t0 = t0.max(a.min(b));
-                t1 = t1.min(a.max(b));
-            }
-        }
-        if t0 > t1 {
-            return None;
-        }
-        let start = add(o, scale(d, t0));
-        let mut c = (((start[0] - self.origin[0]) / COLUMN).floor() as i64).clamp(0, self.cols as i64 - 1);
-        let mut r = (((start[2] - self.origin[1]) / COLUMN).floor() as i64).clamp(0, self.rows as i64 - 1);
-        let step = |v: f32| if v > 0.0 { 1i64 } else { -1 };
-        let (sc, sr) = (step(d[0]), step(d[2]));
-        let next = |cell: i64, s: i64, origin: f32, o: f32, d: f32| {
-            if d.abs() < 1e-9 {
-                f32::INFINITY
-            } else {
-                let edge = origin + (cell + i64::from(s > 0)) as f32 * COLUMN;
-                (edge - o) / d
-            }
-        };
-        let mut tc = next(c, sc, self.origin[0], o[0], d[0]);
-        let mut tr = next(r, sr, self.origin[1], o[2], d[2]);
-        let dc = if d[0].abs() < 1e-9 { f32::INFINITY } else { COLUMN / d[0].abs() };
-        let dr = if d[2].abs() < 1e-9 { f32::INFINITY } else { COLUMN / d[2].abs() };
+        let (solids, panes, panes_of) = (&self.solids, &self.panes, &self.panes_of);
         let mut best: Option<Hit> = None;
-        let mut enter = t0;
-        loop {
-            let exit = tc.min(tr).min(t1);
-            let limit = best.map_or(t1, |b| b.t);
-            if enter > limit {
-                break;
+        self.tree.walk(o, d, reach, |i, limit| {
+            let solid = &solids[i as usize];
+            if solid.gone {
+                return Some(limit);
             }
-            let index = r as usize * self.cols + c as usize;
-            let low = (o[1] + d[1] * enter).min(o[1] + d[1] * exit);
-            if low <= self.tops[index] {
-                for &i in &self.columns[index] {
-                    let s = &mut self.stamps[i as usize];
-                    let solid = &self.solids[i as usize];
-                    if *s == self.ray || solid.gone {
-                        continue;
-                    }
-                    *s = self.ray;
-                    let limit = best.map_or(reach, |b| b.t);
-                    // The engine's slab test: the ray's span inside the box, if it is ahead.
-                    if !integra_math::ray::intersect(solid.min, solid.max, o, d).is_some_and(|(near, _)| near <= limit)
-                    {
-                        continue;
-                    }
-                    let met =
-                        if solid.exact { surroundings.meet(i, o, d) } else { box_entry(o, d, solid.min, solid.max) };
-                    if let Some((t, normal)) = met
-                        && t > 0.0
-                        && t < limit
-                    {
-                        // Through a pane, as through an opening: the solid is not met.
-                        let through = self.panes_of.get(&i).is_some_and(|panes| {
-                            let at = add(o, scale(d, t));
-                            panes.iter().any(|&p| {
-                                let b = &self.panes[p as usize];
-                                let out = b.out.map(f32::abs);
-                                (0..3).all(|k| {
-                                    let margin = PANE_MARGIN * (1.0 - out[k]) - 0.01 * out[k];
-                                    at[k] > b.min[k] + margin && at[k] < b.max[k] - margin
-                                })
-                            })
-                        });
-                        if through {
-                            continue;
-                        }
-                        let hit = Hit { t, normal, solid: Some(i), water: false };
-                        if any {
-                            return Some(hit);
-                        }
-                        best = Some(hit);
-                    }
-                }
+            let met = if solid.exact { surroundings.meet(i, o, d) } else { box_entry(o, d, solid.min, solid.max) };
+            let Some((t, normal)) = met else { return Some(limit) };
+            // Of two met at once, the first of them, whatever order they came in.
+            if !(t > 0.0 && (t < limit || t == limit && best.is_some_and(|b| Some(i) < b.solid))) {
+                return Some(limit);
             }
-            if exit >= t1 {
-                break;
+            // Through a pane, as through an opening: the solid is not met.
+            let through = panes_of.get(&i).is_some_and(|held| {
+                let at = add(o, scale(d, t));
+                held.iter().any(|&p| {
+                    let b = &panes[p as usize];
+                    let out = b.out.map(f32::abs);
+                    (0..3).all(|k| {
+                        let margin = PANE_MARGIN * (1.0 - out[k]) - 0.01 * out[k];
+                        at[k] > b.min[k] + margin && at[k] < b.max[k] - margin
+                    })
+                })
+            });
+            if through {
+                return Some(limit);
             }
-            if tc < tr {
-                c += sc;
-                tc += dc;
-            } else {
-                r += sr;
-                tr += dr;
-            }
-            if c < 0 || r < 0 || c >= self.cols as i64 || r >= self.rows as i64 {
-                break;
-            }
-            enter = exit;
-        }
+            best = Some(Hit { t, normal, solid: Some(i), water: false });
+            if any { None } else { Some(t) }
+        });
         best
     }
 
-    /// Where the ray first goes under the ground (or the water over it) within `reach`, marching
-    /// in steps that grow with distance and bisecting the crossing.
-    fn ground(&self, surroundings: &impl Surroundings, o: [f32; 3], d: [f32; 3], reach: f32) -> Option<Hit> {
-        let height = |p: [f32; 3]| surroundings.height(p[0], p[2]);
-        let frame = self.heights;
-        let side = frame.cell * TILE as f32;
-        let mut t = 0.0f32;
-        let mut prev = 0.0f32;
-        while t < reach {
-            // Over the highest point of the tile it is in: on to where it leaves the tile or
-            // comes down to that height, whichever is first.
-            let p = add(o, scale(d, t));
-            let ti = (((p[0] - frame.origin[0]) / side).floor().max(0.0) as usize).min(self.tiles_x - 1);
-            let tj = (((p[2] - frame.origin[1]) / side).floor().max(0.0) as usize).min(self.tiles_z - 1);
-            let top = self.tiles[tj * self.tiles_x + ti];
-            if p[1] > top {
-                let mut skip = f32::INFINITY;
-                for (k, cell) in [(0usize, ti), (2, tj)] {
-                    let lo = frame.origin[k / 2] + cell as f32 * side;
-                    if d[k] > 1e-9 {
-                        skip = skip.min((lo + side - o[k]) / d[k]);
-                    } else if d[k] < -1e-9 {
-                        skip = skip.min((lo - o[k]) / d[k]);
-                    }
-                }
-                if d[1] < -1e-9 {
-                    skip = skip.min((top - o[1]) / d[1]);
-                }
-                if p[1] > self.peak && d[1] >= 0.0 || skip >= reach {
-                    return None;
-                }
-                prev = t;
-                t = skip.max(t + 0.05);
-                continue;
+    /// Where the ray first goes under the ground (or the water over it) within `reach`.
+    fn first_ground(&self, surroundings: &impl Surroundings, o: [f32; 3], d: [f32; 3], reach: f32) -> Option<Hit> {
+        let met = self.ground.cross(o, d, reach)?;
+        let at = add(o, scale(d, met.t));
+        // Water over the ground there: met at its top, if the ray comes down to it.
+        if let Some(level) = surroundings.water(at[0], at[2])
+            && level > at[1]
+            && d[1] < 0.0
+        {
+            let t = (level - o[1]) / d[1];
+            if t > 0.0 && t <= met.t {
+                return Some(Hit { t, normal: UP, solid: None, water: true });
             }
-            let step = (0.5 + t * 0.08).min(3.0);
-            t = (t + step).min(reach);
-            let p = add(o, scale(d, t));
-            if p[1] < height(p) {
-                let (mut a, mut b) = (prev, t);
-                for _ in 0..5 {
-                    let m = 0.5 * (a + b);
-                    let q = add(o, scale(d, m));
-                    if q[1] < height(q) { b = m } else { a = m }
-                }
-                let at = add(o, scale(d, b));
-                // Water over the ground there: met at its top, if the ray comes down to it.
-                if let Some(level) = surroundings.water(at[0], at[2])
-                    && level > at[1]
-                    && d[1] < 0.0
-                {
-                    let tw = (level - o[1]) / d[1];
-                    if tw > 0.0 && tw <= b {
-                        return Some(Hit { t: tw, normal: [0.0, 1.0, 0.0], solid: None, water: true });
-                    }
-                }
-                let e = 0.5;
-                let gx = height([at[0] + e, 0.0, at[2]]) - height([at[0] - e, 0.0, at[2]]);
-                let gz = height([at[0], 0.0, at[2] + e]) - height([at[0], 0.0, at[2] - e]);
-                let normal = normalize_or([-gx, 2.0 * e, -gz], UP);
-                return Some(Hit { t: b, normal, solid: None, water: false });
-            }
-            prev = t;
         }
-        None
+        let normal = normalize_or([-met.slope[0], 1.0, -met.slope[1]], UP);
+        Some(Hit { t: met.t, normal, solid: None, water: false })
     }
 
     /// The ambient occlusion and the sky seen at `p` on a surface facing unit `n` (each 0..1).
@@ -623,13 +440,16 @@ fn basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 }
 
 /// [`SURFACE_RAYS`] directions over the hemisphere round +y, spread as the cosine is (more
-/// towards the normal), in its frame: `[across, along the normal, across]`.
+/// towards the normal), in its frame: `[across, along the normal, across]`. Hammersley's points
+/// (as far out as they come, turned by van der Corput's sequence): of twelve rays against a
+/// thousand over four valleys' towns they are off by a sixth less than a golden spiral's, whose
+/// turns happen to line up with walls.
 fn cosine_rays() -> [[f32; 3]; SURFACE_RAYS] {
-    let golden = std::f32::consts::PI * (3.0 - 5.0f32.sqrt());
     std::array::from_fn(|i| {
         let r = ((i as f32 + 0.5) / SURFACE_RAYS as f32).sqrt();
-        let a = golden * i as f32;
-        [r * a.cos(), (1.0 - r * r).max(0.0).sqrt(), r * a.sin()]
+        let turn = (i as u32).reverse_bits() as f32 / 4_294_967_296.0;
+        let (sin, cos) = integra_math::elementary::sin_cos(std::f32::consts::TAU * turn);
+        [r * cos, (1.0 - r * r).max(0.0).sqrt(), r * sin]
     })
 }
 
@@ -660,6 +480,9 @@ pub struct Probing {
     next: usize,
     lamps: Vec<Lamp>,
     set: ProbeSet,
+    /// What stands between the cells, by the lower of the two (`ProbeWalls`).
+    walls: BTreeMap<[i32; 3], [u8; 3]>,
+    buried: HashSet<[i32; 3]>,
     surfels: HashMap<([i32; 3], u8, u32), u16>,
     /// Where each surfel is lit: where a ray first met it.
     at: Vec<[f32; 3]>,
@@ -669,7 +492,18 @@ impl Probing {
     /// Probes at `cells` (each traced), and `fills` (each given a neighbour's light: inside a
     /// solid, under the ground), their surfels lit by `lamps`.
     pub fn new(cells: Vec<[i32; 3]>, fills: Vec<[i32; 3]>, lamps: Vec<Lamp>) -> Probing {
-        Probing { cells, fills, next: 0, lamps, set: ProbeSet::default(), surfels: HashMap::new(), at: Vec::new() }
+        let buried = fills.iter().copied().collect();
+        Probing {
+            cells,
+            fills,
+            next: 0,
+            lamps,
+            set: ProbeSet::default(),
+            walls: BTreeMap::new(),
+            buried,
+            surfels: HashMap::new(),
+            at: Vec::new(),
+        }
     }
 
     /// Trace probes until `tracer` has cast `until` rays; whether all are done.
@@ -688,8 +522,29 @@ impl Probing {
                     Some(hit) => self.surfel(tracer, surroundings, add(o, scale(directions[i], hit.t)), &hit),
                 });
             self.set.probes.push(Probe { cell, rays });
+            self.wall_in(tracer, surroundings, cell);
         }
         true
+    }
+
+    /// The walls between the probe of `cell` and the next ones up its axes, and those between it
+    /// and a cell to fill down them (nothing is traced from inside a solid).
+    fn wall_in(&mut self, tracer: &mut Tracer, surroundings: &impl Surroundings, cell: [i32; 3]) {
+        let o = ProbeSet::centre(cell);
+        for k in 0..3 {
+            let mut way = [0.0; 3];
+            way[k] = 1.0;
+            if let Some(hit) = tracer.trace(surroundings, o, way, PROBE_SPACING, false) {
+                self.walls.entry(cell).or_default()[k] = ProbeWalls::step(hit.t / PROBE_SPACING);
+            }
+            let mut behind = cell;
+            behind[k] -= 1;
+            if self.buried.contains(&behind)
+                && let Some(hit) = tracer.trace(surroundings, o, neg(way), PROBE_SPACING, false)
+            {
+                self.walls.entry(behind).or_default()[k] = ProbeWalls::step(1.0 - hit.t / PROBE_SPACING);
+            }
+        }
     }
 
     /// The surfel where a ray met `hit` at `at` (made the first time one meets its patch).
@@ -779,9 +634,10 @@ impl Probing {
         i
     }
 
-    /// The probes traced, with each cell to fill given the first of its neighbours that is a
-    /// probe (above first, then beside, then below), and each surfel the probe in front of it
-    /// (in the cell half a lattice step off it, else a step), whose light it throws on.
+    /// The probes traced and the walls between them, with each cell to fill given the first of its
+    /// neighbours that is a probe (above first, then beside, then below), and each surfel the probe
+    /// in front of it (in the cell half a lattice step off it, else a step), whose light it throws
+    /// on.
     pub fn finish(mut self) -> ProbeSet {
         let mut index: BTreeMap<[i32; 3], u32> =
             self.set.probes.iter().enumerate().map(|(i, p)| (p.cell, i as u32)).collect();
@@ -802,6 +658,8 @@ impl Probing {
                 self.set.fills.push((cell, p));
             }
         }
+        self.set.walls =
+            std::mem::take(&mut self.walls).into_iter().map(|(cell, at)| ProbeWalls { cell, at }).collect();
         index.extend(self.set.fills.iter().copied());
         for (s, at) in self.set.surfels.iter_mut().zip(&self.at) {
             let off = |k: f32| ProbeSet::cell_of(add(*at, scale(s.normal, PROBE_SPACING * k)));
@@ -847,9 +705,6 @@ mod tests {
         fn meet(&self, _: u32, _: [f32; 3], _: [f32; 3]) -> Option<(f32, [f32; 3])> {
             None
         }
-        fn height(&self, _: f32, _: f32) -> f32 {
-            0.0
-        }
         fn water(&self, _: f32, _: f32) -> Option<f32> {
             None
         }
@@ -892,5 +747,62 @@ mod tests {
         // beside it, the wall is.
         assert!(glazed.trace(&Flat, behind, facing, 10.0, true).is_none());
         assert!(glazed.trace(&Flat, [3.0, 2.0, 0.6], facing, 10.0, true).is_some());
+    }
+
+    /// Probes two metres apart: a wall between the first and the second, a pillar round the
+    /// third's place, the ground half a metre over a fourth's.
+    #[test]
+    fn what_stands_between_two_probes_is_found_and_between_one_and_a_cell_to_fill() {
+        let solid = |min, max| Solid { min, max, albedo: [0.5; 3], exact: false, gone: false };
+        let wall = solid([0.6, 0.0, -9.0], [0.9, 9.0, 9.0]);
+        let pillar = solid([3.5, 0.0, -0.5], [4.5, 9.0, 0.5]);
+        let heights = Heights { origin: [-20.0, -20.0], cell: 1.0, nx: 41, nz: 41 };
+        let mut tracer = Tracer::new(vec![wall, pillar], Vec::new(), Vec::new(), heights, |_, _| 0.5, 0.5);
+        let cells = vec![[0, 1, 0], [1, 1, 0], [3, 1, 0]];
+        let mut probing = Probing::new(cells, vec![[2, 1, 0], [0, 0, 0]], Vec::new());
+        while !probing.step(&mut tracer, &Flat, u64::MAX) {}
+        let walls: Vec<_> = probing.finish().walls.iter().map(|w| (w.cell, w.at)).collect();
+        assert_eq!(
+            walls,
+            [([0, 0, 0], [0, 32, 0]), ([0, 1, 0], [38, 0, 0]), ([1, 1, 0], [95, 0, 0]), ([2, 1, 0], [32, 0, 0])]
+        );
+    }
+
+    /// Boxes and a rolling ground: of every ray the first thing it meets, as looking at each finds.
+    #[test]
+    fn a_ray_meets_the_nearest_of_all_the_boxes_the_first_of_those_met_at_once() {
+        let mut state = 5u32;
+        let mut next = move || {
+            state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+            ((state >> 12 ^ state) >> 8) as f32 / 16_777_216.0
+        };
+        let heights = Heights { origin: [-200.0, -200.0], cell: 100.0, nx: 5, nz: 5 };
+        for count in [1, 2, 3, 4, 5, 9, 64, 700] {
+            let solids: Vec<Solid> = (0..count)
+                .map(|i| {
+                    let lo = [0, 1, 2].map(|_| (next() * 40.0 - 20.0).round());
+                    let size = [5, 7, 99].map(|flat| if i % flat == 0 { 0.0 } else { next() * next() * 9.0 });
+                    let (min, max) = if i % 11 == 10 { ([1.0; 3], [2.0; 3]) } else { (lo, add(lo, size)) };
+                    Solid { min, max, albedo: [0.0; 3], exact: false, gone: false }
+                })
+                .collect();
+            let mut tracer = Tracer::new(solids.clone(), Vec::new(), Vec::new(), heights, |_, _| -500.0, 0.5);
+            for ray in 0..400 {
+                let o = [0, 1, 2].map(|_| (next() * 60.0 - 30.0).round());
+                let d = [1, 2, 4].map(|k| if ray / k % 4 == 0 { 0.0 } else { next() * 2.0 - 1.0 });
+                let (d, reach) = (normalize_or(d, UP), next() * 60.0);
+                let mut nearest: Option<(f32, u32)> = None;
+                for (i, s) in solids.iter().enumerate() {
+                    if let Some((t, _)) = box_entry(o, d, s.min, s.max)
+                        && t < nearest.map_or(reach, |n| n.0)
+                    {
+                        nearest = Some((t, i as u32));
+                    }
+                }
+                let hit = tracer.trace(&Flat, o, d, reach, false);
+                assert_eq!(hit.map(|h| (h.t, h.solid.unwrap())), nearest, "{count} boxes: {o:?} {d:?}");
+                assert_eq!(tracer.trace(&Flat, o, d, reach, true).is_some(), nearest.is_some());
+            }
+        }
     }
 }

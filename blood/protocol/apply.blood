@@ -1,0 +1,264 @@
+/// A snapshot made again of what a [[Delta]] says and the one it was coded against.
+namespace ig.protocol
+
+/// Append to `out` the snapshot `coded` says, which was coded against `previous` as `learned` was then, and
+/// learns from it.
+priv fn apply_delta(
+    previous: [u8], coded: [u8], mut learned: Learned, mut taught: Taught, mut out: Vec<u8>,
+) fails { DecodeError } {
+    if previous.len() < HEADER + 8 { fail no_baseline() }
+    let entities_end = HEADER + 4 + std.bytes.load_u32_le(previous, HEADER).to_u64() * 8
+    if entities_end > previous.len() - 4 { fail no_baseline() }
+    let columns = std.bytes.load_u32_le(previous, entities_end).to_u64()
+    if columns > previous.len() { fail no_baseline() }
+    let (r, rows) = (CodeReader.new(coded), RowMatch {})
+    learned.fit(columns)
+    out.reserve(previous.len() + 256)
+    out.push_bytes(previous[..HEAD_FROM])
+    for word in 0..HEAD_WORDS {
+        let is = word_at(previous, HEAD_FROM, HEADER, word)
+        let here = word * WORD_CONTEXTS
+        if r.bit(coded, mut learned.shared[here]) {
+            is = take_change(mut r, coded, mut learned.shared, here + 2, HEAD_LOW, is)
+        }
+        out.push_u32_le(is)
+    }
+    if r.bit(coded, mut learned.shared[ENTITIES]) {
+        take_entities(mut r, coded, mut learned.shared, previous[HEADER + 4..entities_end], mut rows, mut out)?
+    } else {
+        out.push_bytes(previous[HEADER..entities_end])
+    }
+    let entities = (out.len() - HEADER - 4) / 8
+    out.push_u32_le(columns.to_u32())
+
+    let at = entities_end + 4
+    for column in 0..columns {
+        let .Some(a) = column_at(previous, at) else { fail no_baseline() }
+        at = a.end
+        if !r.bit(coded, mut learned.shared[CHANGED + column]) {
+            room_for(out, a.end - a.start)?
+            out.push_bytes(previous[a.start..a.end])
+            continue
+        }
+        let block = taught.learning(mut learned, column, contexts_of(a.size))
+        out.push_bytes(previous[a.start..a.ids - 4])
+        take_rows(
+            mut r, coded, mut taught.blocks[block], mut learned.shared, previous, a, entities, mut rows, mut out,
+        )?
+        take_values(mut r, coded, mut taught.blocks[block], previous, a, rows.was, mut out)
+    }
+    if r.at < coded.len() { fail DecodeError { why: "a delta goes on past its state" } }
+}
+
+priv fn no_baseline() -> DecodeError { DecodeError { why: "a delta against what is no snapshot" } }
+
+/// Whether `bytes` more keep a snapshot within its limit.
+priv fn room_for(out: Vec<u8>, bytes: u64) fails { DecodeError } {
+    if out.len() > MAX_SNAPSHOT_BYTES || bytes > MAX_SNAPSHOT_BYTES - out.len() {
+        fail DecodeError { why: "snapshot too large" }
+    }
+}
+
+/// The entities of the new list, written to `out` with their count. `old`: the ids there were.
+priv fn take_entities(
+    mut r: CodeReader, coded: [u8], mut shared: Vec<u16>, old: [u8], mut rows: RowMatch, mut out: Vec<u8>,
+) fails { DecodeError } {
+    let olds = old.len() / 8
+    take_places(mut r, coded, mut shared, ENTITIES_GONE, ENTITY_GONE, olds, mut rows.gone)?
+    for place in rows.gone { rows.entities_gone.push(id_at(old, 0, place)) }
+    let count = take_length_coded(mut r, coded, mut shared, ENTITIES_CAME)
+    let stayed = olds - rows.gone.len()
+    if count > MAX_SNAPSHOT_BYTES / 8 || stayed + count > MAX_SNAPSHOT_BYTES / 8 {
+        fail DecodeError { why: "snapshot too large" }
+    }
+    rows.came.clear()
+    if count > 0 {
+        let newest = if olds == 0 { 0 } else { id_at(old, 0, olds - 1) }
+        let older = r.bit(coded, mut shared[OLDER])
+        let away = take_length_coded(mut r, coded, mut shared, FIRST_CAME)
+        if (if older { away > newest } else { away > std.u64.MAX - newest }) { fail past_last_id() }
+        let id = if older { newest - away } else { newest + away }
+        rows.came.push(id)
+        for _ in 1..count {
+            let apart = take_length_coded(mut r, coded, mut shared, ENTITY_CAME)
+            if id == std.u64.MAX || apart > std.u64.MAX - id - 1 { fail past_last_id() }
+            id += apart + 1
+            rows.came.push(id)
+        }
+    }
+    out.push_u32_le((stayed + count).to_u32())
+    let (gone, came): (u64, u64) = (0, 0)
+    for place in 0..olds {
+        if gone < rows.gone.len() && rows.gone[gone] == place {
+            gone += 1
+            continue
+        }
+        let id = id_at(old, 0, place)
+        while came < count && rows.came[came] < id {
+            out.push_u64_le(rows.came[came])
+            came += 1
+        }
+        out.push_u64_le(id)
+    }
+    for came in came..count { out.push_u64_le(rows.came[came]) }
+}
+
+priv fn past_last_id() -> DecodeError { DecodeError { why: "an entity past the last id" } }
+
+/// The rows of a column that was `a`: their count and ids written to `out`, and what each was to `rows.was`.
+/// `entities`: how many the new list in `out` has.
+priv fn take_rows(
+    mut r: CodeReader, coded: [u8], mut contexts: Vec<u16>, mut shared: Vec<u16>, previous: [u8], a: ColumnSpan,
+    entities: u64, mut rows: RowMatch, mut out: Vec<u8>,
+) fails { DecodeError } {
+    rows.stay(previous, a)
+    rows.was.clear()
+    if !r.bit(coded, mut contexts[ROWS]) {
+        room_for(out, 4 + rows.stayed.len() * (8 + a.size))?
+        out.push_u32_le(rows.stayed.len().to_u32())
+        for was in rows.stayed {
+            out.push_u64_le(id_at(previous, a.ids, was.to_u64()))
+            rows.was.push(was)
+        }
+        return
+    }
+    take_places(mut r, coded, mut shared, ROWS_GONE, ROW_GONE, rows.stayed.len(), mut rows.gone)?
+    take_places(mut r, coded, mut shared, ROWS_CAME, ROW_CAME, entities, mut rows.came)?
+    let count = rows.stayed.len() - rows.gone.len() + rows.came.len()
+    room_for(out, 4 + count * (8 + a.size))?
+    out.push_u32_le(count.to_u32())
+    let (gone, came): (u64, u64) = (0, 0)
+    for place in 0..rows.stayed.len() {
+        if gone < rows.gone.len() && rows.gone[gone] == place {
+            gone += 1
+            continue
+        }
+        let was = rows.stayed[place]
+        let id = id_at(previous, a.ids, was.to_u64())
+        while came < rows.came.len() {
+            let new = id_at(out, HEADER + 4, rows.came[came])
+            if new >= id { break }
+            out.push_u64_le(new)
+            rows.was.push(NEW_ROW)
+            came += 1
+        }
+        out.push_u64_le(id)
+        rows.was.push(was)
+    }
+    for came in came..rows.came.len() {
+        let new = id_at(out, HEADER + 4, rows.came[came])
+        out.push_u64_le(new)
+        rows.was.push(NEW_ROW)
+    }
+}
+
+/// The values of a column that was `a`, each row the one `was` says it was.
+priv fn take_values(
+    mut r: CodeReader, coded: [u8], mut contexts: Vec<u16>, previous: [u8], a: ColumnSpan, was: [u32],
+    mut out: Vec<u8>,
+) {
+    let size = a.size
+    if size == 0 { return }
+    let (stay, came) = (stayed_contexts(size), came_contexts())
+    let grouped = was.len() > GROUP_ROWS
+    let (before, first): (u64, u64) = (0, 0)
+    while first < was.len() {
+        let end = std.num.min(first + GROUP_ROWS, was.len())
+        let told = true
+        if grouped {
+            let all_new = true
+            for row in first..end { if was[row] != NEW_ROW { all_new = false } }
+            if !all_new { told = r.bit(coded, mut contexts[GROUP]) }
+        }
+        for row in first..end {
+            let at = out.len()
+            if was[row] == NEW_ROW {
+                out.resize_u8(at + size, 0)
+                take_row(mut r, coded, mut contexts, came, mut out, at, size)
+                continue
+            }
+            let from = a.values + was[row].to_u64() * size
+            out.push_bytes(previous[from..from + size])
+            if !told { continue }
+            let moved = r.bit(coded, mut contexts[ROW + before])
+            before = if moved { 1 } else { 0 }
+            if moved { take_row(mut r, coded, mut contexts, stay, mut out, at, size) }
+        }
+        first = end
+    }
+}
+
+/// Make the row at `row` of `out`, as it was, what it is.
+priv fn take_row(
+    mut r: CodeReader, coded: [u8], mut contexts: Vec<u16>, at: RowContexts, mut out: Vec<u8>, row: u64, size: u64,
+) {
+    let words = (size + 3) / 4
+    let (before, first): (u64, u64) = (0, 0)
+    while first < words {
+        let end = std.num.min(first + BLOCK_WORDS, words)
+        let changed = words <= LONG || r.bit(coded, mut contexts[at.blocks + first / BLOCK_WORDS * at.block])
+        if changed {
+            for word in first..end {
+                let here = at.words + word * at.word
+                let moved = r.bit(coded, mut contexts[here + before])
+                before = if moved { 1 } else { 0 }
+                if !moved { continue }
+                let was = word_at(out, row, row + size, word)
+                let is = take_change(mut r, coded, mut contexts, here + 2, at.low, was)
+                let to = row + word * 4
+                if to + 4 <= row + size {
+                    out.put_u32_le(to, is)
+                } else {
+                    for i in to..row + size { out[i] = (is >> ((i - to) * 8).to_u32() & 255).to_u8() }
+                }
+            }
+        }
+        first = end
+    }
+}
+
+@inline @overflow(wrap)
+priv fn take_change(
+    mut r: CodeReader, coded: [u8], mut contexts: Vec<u16>, here: u64, low: u64, was: u32,
+) -> u32 {
+    let back = r.bit(coded, mut contexts[here])
+    let node: u64 = 1
+    for _ in 0..5 {
+        let yes = r.bit(coded, mut contexts[if node <= TOPS { here + node } else { low + node - TOPS - 1 }])
+        node = node * 2 + (if yes { 1 } else { 0 })
+    }
+    let below = (node - 32).to_u32()
+    let far = 1u32 << below | (if below > 0 { r.raw(coded, below) } else { 0 })
+    if back { was - far } else { was + far }
+}
+
+priv fn take_length_coded(mut r: CodeReader, coded: [u8], mut shared: Vec<u16>, kind: u64) -> u64 {
+    let (tree, node): (u64, u64) = (NUMBERS + kind * NUMBER, 1)
+    for _ in 0..6 {
+        let yes = r.bit(coded, mut shared[tree + node])
+        node = node * 2 + (if yes { 1 } else { 0 })
+    }
+    let length = (node - NUMBER).to_u32()
+    if length == 0 { return 0 }
+    let (value, below): (u64, u32) = (1, length - 1)
+    if below > 32 {
+        value = value << (below - 32) | r.raw(coded, below - 32).to_u64()
+        below = 32
+    }
+    if below > 0 { value = value << below | r.raw(coded, below).to_u64() }
+    value
+}
+
+/// Places a [[put_places]] wrote, all below `limit`.
+priv fn take_places(
+    mut r: CodeReader, coded: [u8], mut shared: Vec<u16>, count: u64, each: u64, limit: u64, mut places: Vec<u64>,
+) fails { DecodeError } {
+    places.clear()
+    let next: u64 = 0
+    for _ in 0..take_length_coded(mut r, coded, mut shared, count) {
+        let over = take_length_coded(mut r, coded, mut shared, each)
+        if over >= limit || next >= limit - over { fail DecodeError { why: "a delta names a row there is not" } }
+        places.push(next + over)
+        next += over + 1
+    }
+}

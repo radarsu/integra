@@ -296,7 +296,7 @@ fn finish(s: Surface, world: vec3<f32>, pixel: vec2<f32>) -> vec4<f32> {
 // `holds` (common.wgsl `weathered`).
 fn finish_weathered(surface: Surface, world: vec3<f32>, pixel: vec2<f32>, porous: f32, holds: f32) -> vec4<f32> {
     if (baking() != 0u) {
-        return bake_output(surface, world);
+        return bake_output(surface, world, 0.0);
     }
     let s = weathered(surface, world, porous, holds);
     let depth = view_depth(world);
@@ -1216,10 +1216,26 @@ fn foliage_leaf(in: MeshOut) -> vec3<f32> {
     return leaf;
 }
 
+// Leaves' light: `leaf` of the surface `s` (of `base` before the weather) is leaves, which pass
+// light on. What a crown's outer leaves shade still glows a little, more so near the outside of the
+// crown (`open`), and the sun comes through them: strongest looking towards it past them, and on
+// the shaded side of the crown.
+fn shade_leaves(s: Surface, base: vec3<f32>, world: vec3<f32>, ao: f32, shadow: f32, open: f32, leaf: f32) -> vec3<f32> {
+    let lit = mix(shadow, 1.0, mix(0.08, 0.3, open) * leaf);
+    let v = normalize(view.eye.xyz - world);
+    let l = scene.sun_dir.xyz;
+    let through = pow(clamp(dot(-v, l), 0.0, 1.0), 4.0);
+    let back = clamp(-dot(s.geometric, l) * 0.5 + 0.35, 0.0, 1.0);
+    let transmit = base * vec3<f32>(0.95, 1.2, 0.45) * (0.6 * through + 0.2 * back);
+    return shade_surface(s, world, ao, lit) + transmit * scene.sun_color.rgb * lit * open * leaf;
+}
+
 @fragment
 fn fs_foliage(in: MeshOut) -> @location(0) vec4<f32> {
     let leaf = foliage_leaf(in);
-    if (leaf.x < scene.wind.w || dissolved(in.clip.xy, in.dissolve)) {
+    // (An atlas's texel is a leaf or is not, whatever the scene is multisampled to.)
+    let cut = select(scene.wind.w, 0.5, baking() != 0u);
+    if (leaf.x < cut || dissolved(in.clip.xy, in.dissolve)) {
         discard;
     }
     // Bent normals (pointing out of the crown) shade the cards like one volume.
@@ -1231,26 +1247,13 @@ fn fs_foliage(in: MeshOut) -> @location(0) vec4<f32> {
     // Rough enough that bent crown normals at grazing angles do not light up in white sheets.
     // Snow settles on the crown's upper cards; rain leaves the leaves a little darker and glossier.
     if (baking() != 0u) {
-        return bake_output(base_surface(base, n, n, 0.78, open), in.world);
+        return bake_output(base_surface(base, n, n, 0.78, open), in.world, 1.0);
     }
     let s = weathered(base_surface(base, n, n, 0.78, open), in.world, 0.3, 0.9);
     let depth = view_depth(in.world);
     let ao = screen_ao(in.clip.xy, depth);
-    // Leaves pass light on: what a crown's outer leaves shade still glows a little, more so
-    // near the outside of the crown.
     let shadow = sun_shadow(in.world, n, depth);
-    let leak = mix(0.08, 0.3, open);
-    let lit = mix(shadow, 1.0, leak);
-    var color = shade_surface(s, in.world, ao, lit);
-    // Light through the leaves: strongest looking towards the sun past them, and on the shaded
-    // side of the crown.
-    let v = normalize(view.eye.xyz - in.world);
-    let l = scene.sun_dir.xyz;
-    let through = pow(clamp(dot(-v, l), 0.0, 1.0), 4.0);
-    let back = clamp(-dot(n, l) * 0.5 + 0.35, 0.0, 1.0);
-    let transmit = base * vec3<f32>(0.95, 1.2, 0.45) * (0.6 * through + 0.2 * back);
-    color = color + transmit * scene.sun_color.rgb * lit * open;
-    let out = encode_hdr(apply_fog(color, in.world));
+    let out = encode_hdr(apply_fog(shade_leaves(s, base, in.world, ao, shadow, open, 1.0), in.world));
     return vec4<f32>(out.rgb, leaf.x * (1.0 - in.thin));
 }
 
@@ -1432,15 +1435,23 @@ fn fs_water(in: MeshOut) -> @location(0) vec4<f32> {
 // The bake draws a prop's own meshes with their own shading, but `baking()` (common.wgsl) makes
 // their fragments write what the atlas keeps instead of light: see `bake_output`.
 
+// An impostor keeps its occlusion in so much of a channel: a leaf at its top, anything else at its
+// foot, and what lies between tells the two apart where the atlas's levels have mixed them.
+const BAKED_OCCLUSION: f32 = 0.45;
+
 // What a baked fragment of `s` at `world` writes: albedo (mode 1), or normal, depth and occlusion
-// (mode 2). The bake places the prop's sphere at the origin and its eye twice its radius off.
-fn bake_output(s: Surface, world: vec3<f32>) -> vec4<f32> {
+// (mode 2), with whether it is a `leaf` (1, else 0) in the last. The bake places the prop's sphere at
+// the origin and its eye twice its radius off.
+fn bake_output(s: Surface, world: vec3<f32>, leaf: f32) -> vec4<f32> {
     if (baking() == 1u) {
         return vec4<f32>(s.base, 1.0);
     }
     let radius = length(view.eye.xyz) * 0.5;
     let depth = clamp((view_depth(world) - radius) / (2.0 * radius), 0.0, 1.0);
-    return vec4<f32>(octahedral(s.n) * 0.5 + 0.5, depth, s.occlusion);
+    // The normal as the frame sees it (right, up, towards its eye): what it shows faces it, so the
+    // octahedron's fold, across which no two codes may be averaged, is behind.
+    let n = (view.view * vec4<f32>(s.n, 0.0)).xyz;
+    return vec4<f32>(octahedral(n) * 0.5 + 0.5, depth, s.occlusion * BAKED_OCCLUSION + leaf * (1.0 - BAKED_OCCLUSION));
 }
 
 // A direction (any length) → the octahedron, -1..1 each way; a zero one lands on +Z, as

@@ -71,15 +71,18 @@ struct Layer {
 @group(0) @binding(0) var<uniform> step: Step;
 @group(0) @binding(1) var<storage, read> layers: array<Layer>;
 @group(0) @binding(2) var<storage, read_write> particles: array<Particle>;
+@group(0) @binding(3) var<storage, read> heights: array<f32>;
+// Each block of 64 slots: its layer and its first slot.
+@group(0) @binding(4) var<storage, read> blocks: array<vec2<u32>>;
+@group(0) @binding(5) var depth: texture_depth_2d;
+
+// What a step alone counts in: a group of its own, as a pass has no more than eight storage
+// buffers everywhere (WebGPU's default) and the draw writes two of its own.
 // Each range's children spawned so far (where the next goes in its ring; by its first block), kept
 // from step to step.
-@group(0) @binding(3) var<storage, read_write> heads: array<atomic<u32>>;
+@group(1) @binding(4) var<storage, read_write> heads: array<atomic<u32>>;
 // Each layer's events fired this step (hits, deaths): cleared before every step.
-@group(0) @binding(4) var<storage, read_write> fired: array<atomic<u32>>;
-@group(0) @binding(5) var<storage, read> heights: array<f32>;
-// Each block of 64 slots: its layer and its first slot.
-@group(0) @binding(6) var<storage, read> blocks: array<vec2<u32>>;
-@group(0) @binding(7) var depth: texture_depth_2d;
+@group(1) @binding(5) var<storage, read_write> fired: array<atomic<u32>>;
 
 const ALIVE: u32 = 0x80000000u;
 const CHILD: u32 = 0x40000000u;

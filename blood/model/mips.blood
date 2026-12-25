@@ -2,12 +2,14 @@
 /// can afford), and block-compressed ([[Blocks]]: BC7 for desktop GPUs, ASTC 4×4 for mobile ones) with
 /// their whole mip chains, which the renderer cannot make for compressed maps itself.
 ///
-/// Every level is made by the CPU's one mip filter, [[resize_map]], as the renderer makes the levels of
-/// uncompressed maps on the GPU (its `mipmaps.wgsl`, to within a byte): an area filter over the level
-/// above (a 2×2 box where the size is even), colour averaged in linear light, a normal as the
-/// renormalised sum of its texels' directions, the rest as stored. So a tier is the full-size maps' own
-/// mip level, and a compressed chain holds the same levels as the uncompressed maps' would. A decal
-/// atlas's levels are made by the same filter. Encoding blocks is a tool's.
+/// Every level is made by the CPU's one mip filter ([[Textures.resized]], and [[resize_map]] of a map
+/// that stands alone), as the renderer makes the levels of uncompressed maps on the GPU (its
+/// `mipmaps.wgsl`, to within a byte): an area filter over the level above (a 2×2 box where the size is
+/// even), colour averaged in linear light, a normal as the renormalised sum of its texels' directions,
+/// the rest as stored but for roughness, widened by how far those normals part ([[widened]]): a bump too
+/// fine for its level goes on scattering light. So a tier is the full-size maps' own mip level, and a
+/// compressed chain holds the same levels as the uncompressed maps' would. A decal atlas's levels are
+/// made by the same filter. Encoding blocks is a tool's.
 namespace ig.model
 
 /// A block-compressed format of a model's surface maps: 16 bytes per 4×4 texels.
@@ -94,18 +96,69 @@ pub fn level_size(width: u32, height: u32, level: u64) -> Size {
 pub fn Textures.halved(maps: Textures) -> Textures { maps.resized(maps.width / 2, maps.height / 2) }
 
 /// `maps` filtered down to `width`×`height` (no larger than they are, nor smaller than 1), each texel
-/// the area-weighted average of what it covers. Maps are addressed by normalised UVs, so any size draws
-/// the same surface.
+/// the area-weighted average of what it covers, its roughness [[widened]] by how far the normals it
+/// covers part. Maps are addressed by normalised UVs, so any size draws the same surface.
 pub fn Textures.resized(maps: Textures, width: u32, height: u32) -> Textures {
     let from = Size { w: maps.width, h: maps.height }
     let to = Size { w: std.num.clamp(width, 1, from.w), h: std.num.clamp(height, 1, from.h) }
-    Textures {
-        width: to.w,
-        height: to.h,
-        base_color: resize_map(maps.base_color.view_of(), from, to, .Color),
-        normal: resize_map(maps.normal.view_of(), from, to, .Normal),
-        orm: resize_map(maps.orm.view_of(), from, to, .Linear),
-    }
+    // How far the normals under each texel agree: 1 where they are one, 0 where they cancel. (Of their
+    // own lengths, which a byte's rounding leaves a little off 1.)
+    let agree: Vec<f64> = []
+    let normal: Vec<u8> = []
+    area_filter(from, to, |i| {
+        let n = maps.normal[i * 4..i * 4 + 4]
+        let x = DIRECTION[n[0].to_u64()]
+        let y = DIRECTION[n[1].to_u64()]
+        let z = DIRECTION[n[2].to_u64()]
+        [x, y, z, n[3].to_f64(), direction_length(x, y, z)]
+    }, |sum, weight| {
+        push_direction(mut normal, sum)
+        normal.push((sum[3] / weight).round().to_u8())
+        agree.push(direction_length(sum[0], sum[1], sum[2]) / sum[4].max(1e-6))
+    })
+    let orm: Vec<u8> = []
+    area_filter(from, to, |i| {
+        let v = maps.orm[i * 4..i * 4 + 4]
+        [v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64(), 0.0]
+    }, |sum, weight| {
+        let roughness = widened(sum[1] / weight / 255.0, agree[orm.len() / 4]) * 255.0
+        orm.push((sum[0] / weight).round().to_u8())
+        orm.push(roughness.round().to_u8())
+        orm.push((sum[2] / weight).round().to_u8())
+        orm.push((sum[3] / weight).round().to_u8())
+    })
+    let base_color = resize_map(maps.base_color.view_of(), from, to, .Color)
+    Textures { width: to.w, height: to.h, base_color, normal, orm }
+}
+
+/// The roughness of a texel that stands for several of mean roughness `roughness` whose normals' mean is
+/// `agree` long (0..1).
+///
+/// The mean of unit normals falls short of 1 as they part: they are taken for a von Mises-Fisher lobe of
+/// concentration κ = (3a − a³) / (1 − a²) (Banerjee et al. 2005, as in Toksvig's and Olano & Baker's
+/// filtering), whose spread is a rough surface's slope variance, and variances add: α² gains
+/// `PARTED` / κ. Level by level, each on the one above, they add up to the whole chain's.
+pub fn widened(roughness: f64, agree: f64) -> f64 {
+    let a = agree.min(1.0)
+    let parted = PARTED * (1.0 - a * a) / (a * (3.0 - a * a))
+    let square = roughness * roughness
+    (square * square + parted).min(1.0).sqrt().sqrt()
+}
+
+/// What a lobe of normals of concentration 1 adds to a surface's α² (`mipmaps.wgsl` has the same).
+/// Beckmann's α² is twice the slopes' variance on an axis, 1 / κ here, which would make it 2; the GGX lobe
+/// the renderer shades with is longer in the tail than the normals' own, and is nearest the mean of what
+/// the texels themselves reflect at this.
+priv const PARTED: f64 = 1.0
+
+@inline(always)
+priv fn direction_length(x: f64, y: f64, z: f64) -> f64 { (x * x + y * y + z * z).sqrt() }
+
+/// The first three of a sum, a direction, renormalised as a normal map's bytes.
+@inline(always)
+priv fn push_direction(mut out: Vec<u8>, sum: [f64; 5]) {
+    let length = direction_length(sum[0], sum[1], sum[2]).max(1e-6)
+    for c in 0u64..3 { out.push(((sum[c] / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round().to_u8()) }
 }
 
 /// `maps` halved until their longer side is at most `size` (as they are if it already is), then trimmed
@@ -172,11 +225,29 @@ pub fn resize_map(rgba: [u8], from: Size, to: Size, texels: Texels) -> Vec<u8> {
         .Normal => DIRECTION
         .Linear => STORED
     }
+    let out: Vec<u8> = []
+    area_filter(from, to, |i| {
+        let v = rgba[i * 4..i * 4 + 4]
+        [values[v[0].to_u64()], values[v[1].to_u64()], values[v[2].to_u64()], v[3].to_f64(), 0.0]
+    }, |sum, weight| {
+        match texels {
+            .Color => for c in 0u64..3 { out.push(ig.math.linear_to_srgb8((sum[c] / weight).to_f32())) }
+            .Normal => push_direction(mut out, sum)
+            .Linear => for c in 0u64..3 { out.push((sum[c] / weight).round().to_u8()) }
+        }
+        out.push((sum[3] / weight).round().to_u8())
+    })
+    out
+}
+
+/// For each texel of a map of `to`, row by row, over those of a map of `from` it covers: `put` with the sum
+/// of their `value`s (by their index), each by the area of it covered, and all that area.
+@inline(always)
+priv fn area_filter(from: Size, to: Size, value: |u64| -> [f64; 5], put: |[f64; 5], f64|) {
     let sw = from.w.to_u64()
     let sh = from.h.to_u64()
     let dw = std.num.clamp(to.w, 1, from.w).to_u64()
     let dh = std.num.clamp(to.h, 1, from.h).to_u64()
-    let out: Vec<u8> = Vec.with_capacity(dw * dh * 4)
     for y in 0..dh {
         // The source rows this one covers, each with its share of it (in units of `dh`).
         let low_y = y * sh
@@ -184,32 +255,20 @@ pub fn resize_map(rgba: [u8], from: Size, to: Size, texels: Texels) -> Vec<u8> {
         for x in 0..dw {
             let low_x = x * sw
             let high_x = (x + 1) * sw
-            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            let sum: [f64; 5] = [0.0; 5]
             let weight = 0.0f64
             for sy in low_y / dh..ceil_div(high_y, dh) {
                 let wy = (std.num.min(high_y, (sy + 1) * dh) - std.num.max(low_y, sy * dh)).to_f64()
                 for sx in low_x / dw..ceil_div(high_x, dw) {
                     let w = (std.num.min(high_x, (sx + 1) * dw) - std.num.max(low_x, sx * dw)).to_f64() * wy
-                    let at = (sy * sw + sx) * 4
-                    for c in 0u64..3 { sum[c] += values[rgba[at + c].to_u64()] * w }
-                    sum[3] += rgba[at + 3].to_f64() * w
+                    let of = value(sy * sw + sx)
+                    for c in 0u64..5 { sum[c] += of[c] * w }
                     weight += w
                 }
             }
-            match texels {
-                .Color => for c in 0u64..3 { out.push(ig.math.linear_to_srgb8((sum[c] / weight).to_f32())) }
-                .Normal => {
-                    let length = (sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]).sqrt().max(1e-6)
-                    for c in 0u64..3 {
-                        out.push(((sum[c] / length * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round().to_u8())
-                    }
-                }
-                .Linear => for c in 0u64..3 { out.push((sum[c] / weight).round().to_u8()) }
-            }
-            out.push((sum[3] / weight).round().to_u8())
+            put(sum, weight)
         }
     }
-    out
 }
 
 /// The whole mip chain of one RGBA8 `width`×`height` map ([[resize_map]] level by level), `base` first,

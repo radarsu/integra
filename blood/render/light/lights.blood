@@ -22,7 +22,7 @@ priv const FADE_FROM: f32 = 0.6
 
 /// How much a light of `brightness` (colour × intensity, its strongest channel) and `radius` matters seen from `d2`
 /// square metres away.
-@inline
+@inline(always)
 pub fn importance(brightness: f32, radius: f32, d2: f32) -> f32 {
     brightness * (radius * radius) / (d2 + radius * radius)
 }
@@ -46,6 +46,7 @@ pub fn waver(seed: u32, time: f32) -> f32 {
 
 /// The share of a light's own light left at `d` metres from the camera when lights reach `reach` metres: 1, fading to
 /// nothing over the last part.
+@inline(always)
 pub fn distance_fade(d: f32, reach: f32) -> f32 {
     let from = reach * FADE_FROM
     if d <= from { return 1.0 }
@@ -59,55 +60,43 @@ pub struct Gathered {
     importance: Vec<f32> = []
     /// Which of them ask for a hero shadow.
     shadow: Vec<bool> = []
-    /// The lights in the order they came, while they are ranked.
-    priv came: Vec<Came> = []
+    /// Where each came (the plain lights, then the lamps), ranked, and how strong it shines this frame, by where it came.
     priv ranks: DepthOrder = DepthOrder {}
+    priv strengths: Vec<f32> = []
 }
-
-@derive(Copy)
-priv struct Came { light: GpuLight, shadow: bool }
 
 /// Where lights are seen from, when, and how far they reach.
 @derive(Copy)
 pub struct LightView { eye: ig.math.Vec3, time: f32, reach: f32 }
 
-/// Every light flickered and faded as it is seen at `view`, those that still light anything and reach into `visible`
-/// (a sphere's centre and radius), most important first; equal ones keep the order they came in.
+/// Every light flickered and faded as it is seen at `view`, those that still light anything and reach into `frustum`,
+/// most important first; equal ones keep the order they came in.
 pub fn Gathered.gather(
     mut g: Gathered,
     points: [PointLight],
     lamps: [Lamp],
     view: LightView,
-    visible: |ig.math.Vec3, f32| -> bool,
+    frustum: Frustum,
 ) {
-    g.came.clear()
     g.ranks.clear()
-    for light in points {
-        let (fade, d2) = left_at(light, view) ?? continue
-        let strength = light.intensity * fade
-        if strength > 0.0 && visible(light.position, light.radius) { g.add(light, strength, d2, .None) }
+    let count = points.len() + lamps.len()
+    while g.strengths.len() < count { g.strengths.push(0.0) }
+    for at in 0..points.len() {
+        let (fade, d2) = left_at(points[at], view) ?? continue
+        g.rank(at, points[at], points[at].intensity * fade, d2, frustum)
     }
-    for lamp in lamps {
-        let light = lamp.light
-        let (fade, d2) = left_at(light, view) ?? continue
-        let strength = light.intensity * lamp_flicker(lamp.flicker, lamp.seed, view.time) * fade
-        if strength > 0.0 && visible(light.position, light.radius) { g.add(light, strength, d2, .Some(lamp)) }
+    for i in 0..lamps.len() {
+        let (fade, d2) = left_at(lamps[i].light, view) ?? continue
+        let flicker = lamp_flicker(lamps[i].flicker, lamps[i].seed, view.time)
+        g.rank(points.len() + i, lamps[i].light, lamps[i].light.intensity * flicker * fade, d2, frustum)
     }
     g.ranks.sort()
-    g.lights.clear()
-    g.importance.clear()
-    g.shadow.clear()
-    for i in 0..g.ranks.len() {
-        let came = g.came[g.ranks.index(i).to_u64()]
-        g.lights.push(came.light)
-        g.importance.push(g.ranks.key(i))
-        g.shadow.push(came.shadow)
-    }
+    g.list(points, lamps)
 }
 
 /// The share of a light's own light left where it is seen from, and how far that is, squared; none out of reach, or if
 /// it lights nothing.
-@inline
+@inline(always)
 priv fn left_at(light: PointLight, view: LightView) -> Option<(f32, f32)> {
     if !(light.radius > 0.0 && light.intensity > 0.0 && light.position.is_finite()) { return .None }
     let d2 = light.position.sub(view.eye).length_squared()
@@ -115,34 +104,71 @@ priv fn left_at(light: PointLight, view: LightView) -> Option<(f32, f32)> {
     .Some((distance_fade(d2.sqrt(), view.reach), d2))
 }
 
-priv fn Gathered.add(mut g: Gathered, light: PointLight, strength: f32, d2: f32, lamp: Option<Lamp>) {
-    let c = ig.math.Vec3 {
-        x: light.color.x.max(0.0) * strength, y: light.color.y.max(0.0) * strength
-        z: light.color.z.max(0.0) * strength
+/// What `light` gives off `strength` strong: its colour, none of it under nothing.
+@inline(always)
+priv fn shone(light: PointLight, strength: f32) -> ig.math.Vec3 {
+    ig.math.Vec3 {
+        x: greater(light.color.x, 0.0) * strength, y: greater(light.color.y, 0.0) * strength
+        z: greater(light.color.z, 0.0) * strength
     }
-    let brightness = 0.0f32.max(c.x).max(c.y).max(c.z)
+}
+
+/// Ranks the light that came `at` its place, `strength` strong and `d2` square metres away, if it is any brighter
+/// than nothing and reaches into `frustum`.
+@inline(always)
+priv fn Gathered.rank(mut g: Gathered, at: u64, light: PointLight, strength: f32, d2: f32, frustum: Frustum) {
+    if !(strength > 0.0 && frustum.sees(light.position, light.radius)) { return }
+    let c = shone(light, strength)
+    let brightness = greater(greater(c.x, c.y), c.z)
     if brightness <= 0.0 { return }
-    let made = GpuLight {
-        position: light.position, radius: light.radius, color: c, axis: .{ x: 0.0, y: -1.0, z: 0.0 }, outer: -2.0
-        tile: -1.0
+    g.ranks.push(importance(brightness, light.radius, d2), at.to_u32())
+    g.strengths[at] = strength
+}
+
+/// Lists the lights as the shaders read them, in the order they are ranked.
+priv fn Gathered.list(mut g: Gathered, points: [PointLight], lamps: [Lamp]) {
+    let count = g.ranks.len()
+    while g.lights.len() < count {
+        g.lights.push(.{})
+        g.importance.push(0.0)
+        g.shadow.push(false)
     }
-    let shadow = false
-    if lamp is .Some(lamp) {
-        shadow = lamp.shadow
-        if lamp.shape == .Paper { made.shape = 1.0 }
+    g.lights.truncate(count)
+    g.importance.truncate(count)
+    g.shadow.truncate(count)
+    for i in 0..count {
+        let at = g.ranks.index(i).to_u64()
+        g.importance[i] = g.ranks.key(i)
+        if at < points.len() {
+            g.lights[i] = shown(points[at], g.strengths[at])
+            g.shadow[i] = false
+            continue
+        }
+        let lamp = lamps[at - points.len()]
+        let light = shown(lamp.light, g.strengths[at])
+        if lamp.shape == .Paper { light.shape = 1.0 }
         if lamp.cone is .Some(cone) {
             let inner = ig.math.cos(cone.inner.min(cone.outer))
-            made.axis = cone.direction.normalize_or_zero()
-            made.outer = ig.math.cos(cone.outer)
-            made.fade = 1.0 / (inner - made.outer).max(1e-3)
+            light.axis = cone.direction.normalize_or_zero()
+            light.outer = ig.math.cos(cone.outer)
+            light.fade = 1.0 / (inner - light.outer).max(1e-3)
         }
+        g.lights[i] = light
+        g.shadow[i] = lamp.shadow
     }
-    g.ranks.push(importance(brightness, light.radius, d2), g.came.len().to_u32())
-    g.came.push(.{ light: made, shadow })
+}
+
+/// A bare light, all round, casting no shadow, as the shaders read it.
+@inline(always)
+priv fn shown(light: PointLight, strength: f32) -> GpuLight {
+    GpuLight {
+        position: light.position, radius: light.radius, color: shone(light, strength)
+        axis: .{ x: 0.0, y: -1.0, z: 0.0 }, outer: -2.0, tile: -1.0
+    }
 }
 
 /// Whether two are the same light a frame apart.
-@inline
+@inline(always)
 priv fn same_light(a: ig.math.Vec3, b: ig.math.Vec3) -> bool {
     a.sub(b).length_squared() < SAME_LIGHT * SAME_LIGHT
 }

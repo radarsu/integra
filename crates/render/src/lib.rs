@@ -74,7 +74,8 @@
 //!                  seen from straight above
 //! hero shadows  ── (High, `Settings::hero_shadows`) a few lamps' views, a tile of a small atlas
 //!                  each (kept while its lamp and casters stand still)
-//! prepass       ── half-resolution view normals + depth ─► SAO ambient occlusion ─► 4×4 blur
+//! prepass       ── half-resolution view normals + depth ─► visibility-bitmask ambient occlusion
+//!                  and contact shadows ─► their blur over each pixel's own surface (`occlusion.wgsl`)
 //!                  (High: what GPU culling keeps of the camera's view, `cull`)
 //! clouds        ── (High, `Settings::cloud_reuse`) the sky's clouds marched at half resolution,
 //!                  a quarter of its pixels a frame on a 2×2 schedule, the rest carried over from
@@ -352,7 +353,7 @@ mod weather;
 mod weathering;
 
 pub use crate::frame::*;
-pub use crate::frustum::Frustum;
+pub use crate::frustum::{Frustum, Spheres};
 pub use crate::gpu::*;
 pub use crate::models::*;
 pub use crate::pipelines::*;
@@ -394,7 +395,8 @@ pub use crate::guides::{Drape, Flow, Glyph, Ground, GuideMesh, GuideVertex, Guid
 pub use crate::impostor::{IMPOSTOR_BYTES, IMPOSTOR_FRAME_TEXELS, IMPOSTOR_FRAMES, IMPOSTOR_LEVELS, ImpostorStats};
 pub use crate::indirect::{
     Probe, ProbeSet, ProbeStats, ProbesId, RAYS as PROBE_RAYS, SKY as PROBE_SKY, SPACING as PROBE_SPACING,
-    SUN_BINS as PROBE_SUN_BINS, Surfel, ray_directions as probe_ray_directions, sun_bins as probe_sun_bins,
+    SUN_BINS as PROBE_SUN_BINS, Surfel, Walls as ProbeWalls, ray_directions as probe_ray_directions,
+    sun_bins as probe_sun_bins,
 };
 pub use crate::lighting::{Clouds, Deck, DirectionalLight, Fog, Glow, Grade, Lighting, STORM_GLOWS, Sky, Storm};
 pub use crate::lights::{
@@ -408,8 +410,8 @@ pub use crate::particles::{Particle, Sprite, back_to_front};
 pub use crate::post::{Exposure, Focus, Lens};
 use crate::static_mesh::StaticMeshes;
 pub use crate::static_mesh::{
-    Built, BuiltVertex, LOD_BAND, Level, Lods, MAX_LEVELS, MeshBatch, MeshId, MeshInstance, MeshInstancesId, MeshVertex,
-    SWAY_MARGIN, Shading, SurfaceMapsId, cull_instances,
+    Built, BuiltVertex, LOD_BAND, Level, Lods, MAX_LEVELS, MeshBatch, MeshId, MeshInstance, MeshInstancesId,
+    MeshVertex, SWAY_MARGIN, Shading, SurfaceMapsId,
 };
 pub use crate::scenery::scan_levels;
 pub use crate::tier::{Tier, Variant, shaders};

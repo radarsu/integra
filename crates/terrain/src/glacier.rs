@@ -29,6 +29,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::evolve::{Drainage, Lattice};
 use crate::num::{max, min};
 
 /// How steeply a glacier's surface falls away across the valley from its trunk, rise over run.
@@ -82,123 +83,177 @@ impl Ice {
     }
 }
 
-/// The ice over the evolving land, with its working space.
+/// The ice over the evolving land, with its working space, on a [`Lattice`].
 pub(crate) struct Glaciers {
     /// Ice passing through each sample (the snow gathered upstream less what melted), m² of
     /// snow-line-relief-weighted area.
     flux: Vec<f32>,
-    /// The ice surface over each sample and how much further it spreads, metres.
+    /// The ice surface over each sample and how much further it spreads, metres (none on the rim).
     surface: Vec<f32>,
     reach: Vec<f32>,
     /// Ice depth over each sample, metres.
     pub(crate) depth: Vec<f32>,
+    /// 1 where ice spreading from a neighbour may have more to say than when it was last asked.
+    stale: Vec<u8>,
 }
 
 impl Glaciers {
-    pub(crate) fn new(n: usize) -> Glaciers {
-        Glaciers { flux: vec![0.0; n], surface: vec![0.0; n], reach: vec![0.0; n], depth: vec![0.0; n] }
+    pub(crate) fn new(lattice: Lattice) -> Glaciers {
+        let none = vec![0.0; lattice.len()];
+        Glaciers {
+            flux: none.clone(),
+            surface: none.clone(),
+            reach: none.clone(),
+            depth: none,
+            stale: vec![0; lattice.len()],
+        }
     }
 
-    /// Find the ice over the land `h` (`nx` by `nz`, `dx` apart), whose water runs from each
-    /// sample to `receiver` (itself at an outlet or a pit), `order` listing every sample after
-    /// its receiver, snow falling as `rain`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn settle(
-        &mut self,
-        spec: &Ice,
-        h: &[f32],
-        nx: usize,
-        nz: usize,
-        dx: f32,
-        order: &[u32],
-        receiver: &[u32],
-        rain: &[f32],
-    ) {
-        let n = h.len();
-        let (low, high) = h.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), &v| (min(a, v), max(b, v)));
+    /// Find the ice over the land `h` (samples `dx` apart), whose water runs as `drainage` says, snow falling as
+    /// `rain`.
+    pub(crate) fn settle(&mut self, spec: &Ice, h: &[f32], dx: f32, drainage: &Drainage, rain: &[f32]) {
+        let lattice = drainage.lattice;
+        let (low, high) = lattice.rows().fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), row| {
+            let (a, b) = range(&h[row]);
+            (min(low, a), max(high, b))
+        });
         let relief = max(high - low, 1e-3);
         let line = low + spec.snowline * relief;
-        let cell = dx * dx;
 
-        // Mass balance, passed down the drainage from the heads (the reverse of `order`).
-        for k in 0..n {
-            let above = (h[k] - line) / relief;
-            self.flux[k] = cell * if above > 0.0 { above * rain[k] } else { spec.melt * above };
+        // Mass balance, passed down the drainage from the heads.
+        for row in lattice.rows() {
+            balance(&mut self.flux[row.clone()], &h[row.clone()], &rain[row], [line, relief, dx * dx, spec.melt]);
         }
-        let mut most = 0.0f32;
-        for &k in order.iter().rev() {
-            let k = k as usize;
-            let f = max(0.0, self.flux[k]);
-            self.flux[k] = f;
-            most = max(most, f);
-            let r = receiver[k] as usize;
-            if r != k {
-                self.flux[r] += f;
-            }
+        drainage.pass_down(&mut self.flux, |flux| max(0.0, flux));
+        let most = lattice.rows().fold(0.0, |most, row| max(most, range(&self.flux[row]).1));
+        if most <= 0.0 {
+            self.depth.fill(0.0);
+            return;
         }
 
         // Each sample's own ice, then the surface spread across the valleys.
         let mut widest = 0.0f32;
-        for k in 0..n {
-            let f = self.flux[k];
-            if f > 0.0 && most > 0.0 {
-                let share = f / most;
-                // Powers by square roots only (the simulation's math): share^0.3125 and share^0.375.
-                let quarter = share.sqrt().sqrt();
-                let eighth = quarter.sqrt();
-                let thick = spec.thickness * quarter * eighth.sqrt(); // share^0.3125
-                let wide = spec.width * quarter * eighth; // share^0.375
-                self.surface[k] = h[k] + thick;
-                self.reach[k] = 0.5 * wide;
-                widest = max(widest, 0.5 * wide);
-            } else {
-                self.surface[k] = f32::NEG_INFINITY;
-                self.reach[k] = 0.0;
+        for row in lattice.rows() {
+            own(
+                [&mut self.surface[row.clone()], &mut self.reach[row.clone()]],
+                [&self.flux[row.clone()], &h[row.clone()]],
+                [most, spec.thickness, spec.width],
+            );
+            widest = max(widest, range(&self.reach[row]).1);
+        }
+        self.spread(h, dx, lattice, min_usize((widest / dx).floor() as usize + 1, MOST_PASSES));
+        for ((depth, surface), h) in self.depth.iter_mut().zip(&self.surface).zip(h) {
+            *depth = max(0.0, surface - h);
+        }
+    }
+
+    /// Spread the ice's surface over the ground `h` lower than it, in at most `passes` sweeps of the map, each sample
+    /// taking the highest that reaches it from its neighbours as they stand.
+    ///
+    /// Asked again, a sample answers as before unless a neighbour's ice has changed: only then is it.
+    fn spread(&mut self, h: &[f32], dx: f32, lattice: Lattice, passes: usize) {
+        let Glaciers { surface, reach, stale, .. } = self;
+        let s = lattice.stride;
+        // Straight across, then aslant; and how far those are.
+        let around = [
+            1usize.wrapping_neg(),
+            1,
+            s.wrapping_neg(),
+            s,
+            (s + 1).wrapping_neg(),
+            (s - 1).wrapping_neg(),
+            s - 1,
+            s + 1,
+        ];
+        let steps: [f32; 8] = std::array::from_fn(|n| if n < 4 { 1.0 } else { std::f32::consts::SQRT_2 } * dx);
+        let falls = steps.map(|step| SURFACE_FALL * step);
+        stale.fill(0);
+        for row in lattice.rows() {
+            for k in row {
+                if reach[k] >= steps[0] {
+                    around.iter().for_each(|step| stale[k.wrapping_add(*step)] = 1);
+                }
             }
         }
-        let passes = min_usize((widest / dx).floor() as usize + 1, MOST_PASSES);
-        let steps: [(isize, isize, f32); 8] = [
-            (-1, 0, 1.0),
-            (1, 0, 1.0),
-            (0, -1, 1.0),
-            (0, 1, 1.0),
-            (-1, -1, std::f32::consts::SQRT_2),
-            (1, -1, std::f32::consts::SQRT_2),
-            (-1, 1, std::f32::consts::SQRT_2),
-            (1, 1, std::f32::consts::SQRT_2),
-        ];
         for _ in 0..passes {
             let mut changed = false;
-            for j in 0..nz as isize {
-                for i in 0..nx as isize {
-                    let k = j as usize * nx + i as usize;
-                    for &(di, dj, d) in &steps {
-                        let (a, b) = (i + di, j + dj);
-                        if a < 0 || b < 0 || a >= nx as isize || b >= nz as isize {
-                            continue;
+            for row in lattice.rows() {
+                let mut k = row.start;
+                while k < row.end {
+                    // Eight at a time while there is nothing to ask.
+                    if stale[k..].first_chunk::<8>().is_some_and(|eight| u64::from_le_bytes(*eight) == 0) {
+                        k += 8;
+                        continue;
+                    }
+                    if std::mem::take(&mut stale[k]) == 1 {
+                        let before = max(surface[k], h[k]);
+                        let (mut highest, mut left) = (before, 0.0);
+                        for n in 0..8 {
+                            let m = k.wrapping_add(around[n]);
+                            let level = surface[m] - falls[n];
+                            if reach[m] >= steps[n] && level > highest {
+                                (highest, left) = (level, reach[m] - steps[n]);
+                            }
                         }
-                        let m = b as usize * nx + a as usize;
-                        let step = d * dx;
-                        if self.reach[m] < step {
-                            continue;
-                        }
-                        let surface = self.surface[m] - SURFACE_FALL * step;
-                        if surface > self.surface[k] && surface > h[k] {
-                            self.surface[k] = surface;
-                            self.reach[k] = self.reach[m] - step;
+                        if highest > before {
+                            (surface[k], reach[k]) = (highest, left);
                             changed = true;
+                            if left >= steps[0] {
+                                around.iter().for_each(|step| stale[k.wrapping_add(*step)] = 1);
+                            }
                         }
                     }
+                    k += 1;
                 }
             }
             if !changed {
                 break;
             }
         }
-        for k in 0..n {
-            self.depth[k] = max(0.0, self.surface[k] - h[k]);
+    }
+}
+
+/// What a row of samples gathers of snow, or loses to melting (below 0), by the land's heights `h`: the snow `line`,
+/// the land's `relief`, the area of a sample and how fast ice melts.
+#[inline(never)]
+fn balance(flux: &mut [f32], h: &[f32], rain: &[f32], [line, relief, cell, melt]: [f32; 4]) {
+    for ((flux, h), rain) in flux.iter_mut().zip(h).zip(rain) {
+        let above = (h - line) / relief;
+        *flux = cell * if above > 0.0 { above * rain } else { melt * above };
+    }
+}
+
+/// The surface of a row of samples' own ice over the ground `h` and how far it spreads, by the ice passing through
+/// against the `most` anywhere, where that is `thickness` deep and `width` across.
+#[inline(never)]
+fn own([surface, reach]: [&mut [f32]; 2], [flux, h]: [&[f32]; 2], [most, thickness, width]: [f32; 3]) {
+    let n = surface.len();
+    let (reach, flux, h) = (&mut reach[..n], &flux[..n], &h[..n]);
+    for i in 0..n {
+        let share = flux[i] / most;
+        // Powers by square roots only (the simulation's math): share^0.3125 and share^0.375.
+        let quarter = share.sqrt().sqrt();
+        let eighth = quarter.sqrt();
+        let thick = thickness * quarter * eighth.sqrt();
+        let wide = width * quarter * eighth;
+        surface[i] = if flux[i] > 0.0 { h[i] + thick } else { f32::NEG_INFINITY };
+        reach[i] = if flux[i] > 0.0 { 0.5 * wide } else { 0.0 };
+    }
+}
+
+/// The lowest and highest of `values`, eight running ones at a time.
+fn range(values: &[f32]) -> (f32, f32) {
+    let (mut low, mut high) = ([f32::INFINITY; 8], [f32::NEG_INFINITY; 8]);
+    let (eights, rest) = values.as_chunks::<8>();
+    for eight in eights {
+        for n in 0..8 {
+            low[n] = min(low[n], eight[n]);
+            high[n] = max(high[n], eight[n]);
         }
     }
+    let low = low.iter().chain(rest).fold(f32::INFINITY, |a, &b| min(a, b));
+    let high = high.iter().chain(rest).fold(f32::NEG_INFINITY, |a, &b| max(a, b));
+    (low, high)
 }
 
 fn min_usize(a: usize, b: usize) -> usize {

@@ -1,6 +1,6 @@
 # integra in Blood
 
-The whole engine again, written in [Blood](https://blood-lang.org) 0.0.19: every mechanism of the Rust crates in
+The whole engine again, written in [Blood](https://blood-lang.org) 0.0.22: every mechanism of the Rust crates in
 `../crates`, from the kernel to the renderer, the server, the browser client and the command-line tools. Each crate
 `integra-x` is the package `ig.x` in `x/`. `../ARCHITECTURE.md` and `../docs/architecture/` describe the mechanisms;
 they hold here too, but for [what differs](#what-differs-from-the-rust).
@@ -12,7 +12,7 @@ together.
 ## Working on it
 
 ```sh
-# Blood itself: the archive of its release 0.0.19 (github.com/anomalyco/blood/releases), unpacked on the PATH.
+# Blood itself: the archive of its release 0.0.22 (github.com/anomalyco/blood/releases), unpacked on the PATH.
 # It links with clang and lld.
 blood check                       # types and ownership, the whole workspace: about a minute
 blood test math/ray.blood         # a file's tests; `blood test kernel` a package's; add --release for the golden sweeps
@@ -150,14 +150,26 @@ unless the code would look wrong without.
   pointers moves out of a parameter: keep them in one place and name them by index.
 - In generic code call a trait's function by the trait's name (`EventKey.id(key, bank)`): `key.id(..)` is refused as
   soon as any other package has a trait with an `id`.
-- Generic traits (`trait Game<C>`) and generic methods in traits cannot be called statically: use a
-  struct of `fn` pointers.
+- Generic methods in traits cannot be called statically: use a struct of `fn` pointers. A generic trait's functions can,
+  by the trait's name and the type (`Culled.spheres<T>(list, at, by)`).
 - `region`, `self`, `copy` and `test` are taken. `Map.lookup(k)` is the `Option` one, `Map.get` fails.
   A closure passed last goes after the call: `f(a, mut b) { x, mut y => .. }`, with no parameters
   `f(a) { now() }`. Test helpers of one package share one namespace: name them after what they test.
 - `blood build` leaves out files named `*_tests.blood`, `*_test.blood` and `*_spec.blood`: nothing a program uses goes in one.
-- `@inline` still passes vectors through memory: `@inline(always)` on a small function of a hot loop (1.3 times in the
-  ragdoll). `v.push` checks its capacity each time: reserve, then write blocks, where thousands are pushed.
+- **Inlining.** `@inline` is a hint, and 0.0.22 follows few of them: write `@inline(always)` on whatever a hot loop
+  calls. Every hint of the engine made strict at once: `play.fire` 0.64 of the time on the web, `play.paths` 0.65,
+  `ecs.spawn` 0.7, `mesh.gltf` 0.54 natively and 0.76 there; over all cases 6 and 3% less, for 4% more code. It
+  loses where a long scalar function lands in a loop that V8 then runs out of registers for: the polynomials of
+  `math/elementary.blood` and `math/power.blood` keep the hint (`vfx.*`, `shown.synth`: 10 to 14% slower with them
+  strict), and so do `march`, `crossing` and `Land.surface_at` of the terrain (`terrain.raycast`: 26%).
+- A closure given to an inlined function is still called each time, its answer passed in memory: a trait's function
+  marked `@inline(always)` is not (`ViewCull.cull`: 76 to 61 µs).
+- A value handed back as an `Option` that nobody reads is copied all the same: offer the caller one that answers nothing
+  (`Column.forget` beside `Column.remove`: `ecs.despawn` 40 to 29 µs).
+- `v.push` checks its capacity each time: reserve, then write blocks, where thousands are pushed.
+- A rare path a hot loop calls takes plain numbers, not vectors, and is `@cold`: a vector handed over by where it is lies
+  in memory for the common path too, whether the call is ever made or not (`ig.math.ray_box`: 51 to 12 µs). It shows only
+  once the compiler stops folding the rare path in, which any other change of the program can bring about.
 - A test that takes a `std.Tape` runs only on the VM (`blood test` without `--release`), and there no `Vec.cap()`, no
   `MemFs`. A test has 30 s unless `--timeout` says more: pictures drawn on a busy CPU need it.
 

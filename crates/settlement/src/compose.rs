@@ -11,12 +11,14 @@
 //!   is swayed aside at even joints, so no street runs straight for longer; inside the town's edge a
 //!   road that runs square ([`crate::recipe::Square`]) jogs aside at right angles and back instead
 //!   (kagi-no-te), and what is still too straight is broken last.
-//! - **Salient ground** ([`seen_from`]): how much of the town's viewpoints see a point over the
+//! - **Salient ground** ([`Salience`]): how much of the town's viewpoints see a point over the
 //!   land: what sites the landmarks that should call (hilltops, lookouts with a `seen` weight).
 //! - **Wealth by centrality** ([`crate::planner::Planner::wealth_at`]): each lot records its
 //!   tier ([`crate::Lot::wealth`]) for a style or its materials to read.
 
+use integra_kernel::math::Vec3;
 use integra_terrain::num::{lerp, max};
+use integra_terrain::tops::Tops;
 
 use crate::planner::{Claim, Planner};
 use crate::recipe::Place;
@@ -66,21 +68,27 @@ fn viewpoints(p: &Planner, plaza: u32, every: Option<f32>, reach: f32, eye: f32,
     out
 }
 
-/// Whether the land lets `from` see `to` (sampled every two metres; the last metres before `to`
-/// are its own).
-fn sees(p: &Planner, from: [f32; 3], to: [f32; 3]) -> bool {
+/// Whether the land (whose tops `tops` are) lets `from` see `to` (sampled every two metres; the last
+/// metres before `to` are its own).
+fn sees(p: &Planner, tops: &Tops, from: [f32; 3], to: [f32; 3]) -> bool {
     let (dx, dz) = (to[0] - from[0], to[2] - from[2]);
     let len = (dx * dx + dz * dz).sqrt();
     let steps = (len / 2.0).floor() as usize;
-    (1..steps).all(|k| {
-        let t = k as f32 * 2.0 / len;
-        if len * (1.0 - t) < 3.0 {
-            return true;
-        }
-        let (x, z) = (from[0] + dx * t, from[2] + dz * t);
-        p.land.ground.height_at(x, z) < lerp(from[1], to[1], t)
+    let share = |k: usize| k as f32 * 2.0 / len;
+    let at = |t: f32| Vec3::new(from[0] + dx * t, lerp(from[1], to[1], t), from[2] + dz * t);
+    (1..steps).step_by(SIGHT_RUN).all(|k| {
+        // A run whose ends are over the tops of the blocks it crosses is over the land.
+        let end = (k + SIGHT_RUN).min(steps);
+        tops.clears(at(share(k)), at(share(end - 1)))
+            || (k..end).map(share).all(|t| {
+                let on = at(t);
+                len * (1.0 - t) < 3.0 || p.land.ground.height_at(on.x, on.z) < on.y
+            })
     })
 }
+
+/// How many samples of a line of sight are asked of the tops at once.
+const SIGHT_RUN: usize = 8;
 
 /// Keep the views of the core landmark open ([`crate::recipe::Views`]): every corridor under a
 /// sightline that passes lower over the ground than `clear` is claimed as a view, where the
@@ -178,17 +186,30 @@ pub fn hides_crown(p: &Planner, at: [f32; 2], radius: f32, up: f32) -> bool {
     })
 }
 
-/// The share of the town's viewpoints (round the plaza, along the exits) that see `at` over the
-/// land: how salient the ground is.
-pub fn seen_from(p: &Planner, points: &[[f32; 3]], at: [f32; 3]) -> f32 {
-    if points.is_empty() {
-        return 0.0;
+/// What judges how salient ground is: the town's viewpoints and the tops of its land.
+pub struct Salience {
+    points: Vec<[f32; 3]>,
+    tops: Tops,
+}
+
+impl Salience {
+    /// Of the land as it is now.
+    pub fn of(p: &Planner) -> Salience {
+        Salience { points: salience_points(p), tops: Tops::of(&p.land) }
     }
-    points.iter().filter(|&&v| sees(p, v, at)).count() as f32 / points.len() as f32
+
+    /// The share of the town's viewpoints (round the plaza, along the exits) that see `at` over the
+    /// land.
+    pub fn seen_from(&self, p: &Planner, at: [f32; 3]) -> f32 {
+        if self.points.is_empty() {
+            return 0.0;
+        }
+        self.points.iter().filter(|&&v| sees(p, &self.tops, v, at)).count() as f32 / self.points.len() as f32
+    }
 }
 
 /// The viewpoints salience is judged from: round the plaza and along the exits (every 24 m).
-pub fn salience_points(p: &Planner) -> Vec<[f32; 3]> {
+fn salience_points(p: &Planner) -> Vec<[f32; 3]> {
     let core = p.core;
     viewpoints(p, 8, Some(24.0), 1e6, 1.7, core)
 }

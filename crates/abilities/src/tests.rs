@@ -66,6 +66,8 @@ fn a_file_past_what_a_move_or_a_step_tells_apart_is_refused_by_name() {
     let cues = |n: usize| json!({ "cues": vec![json!({ "at": { "phase": "p" }, "name": "c" }); n] });
     assert_eq!((bad(hits(32)), bad(cues(32))), (None, None));
     assert!(bad(hits(33)).unwrap().contains("32 hits") && bad(cues(33)).unwrap().contains("32 cues"));
+    let group = |group: u8| json!({ "hits": [{ "at": { "phase": "p" }, "group": group }] });
+    assert!(bad(group(7)).is_none() && bad(group(8)).unwrap().contains("group 8 of the 8"));
     let phases = |n: usize| json!({ "phases": (0..n).map(|i| json!({ "name": format!("p{i}"), "ticks": 1 })).collect::<Vec<_>>() });
     assert_eq!(bad(phases(255)), None);
     assert!(bad(phases(256)).unwrap().contains("255 phases"));

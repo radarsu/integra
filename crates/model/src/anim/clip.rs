@@ -170,11 +170,15 @@ impl Sample {
     /// Model-space rotation of every canonical bone (the root's included): a humanoid's sample.
     pub fn globals(&self) -> [Quat; BONE_COUNT] {
         let mut out = [Quat::IDENTITY; BONE_COUNT];
+        let rotations = &self.rotations[..BONE_COUNT];
+        // Most bones hang from the one before them: its turn is kept at hand, not read back.
+        let mut last = Quat::IDENTITY;
         for i in 0..BONE_COUNT {
-            out[i] = match PARENTS[i] {
-                Some(p) => out[p] * self.rotations[i],
-                None => self.rotations[i],
+            last = match PARENTS[i] {
+                Some(p) => (if p + 1 == i { last } else { out[p] }) * rotations[i],
+                None => rotations[i],
             };
+            out[i] = last;
         }
         out
     }

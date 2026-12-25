@@ -52,45 +52,53 @@
 //! be advanced a slice at a time and picked up again (a client drawing a long route over frames).
 //!
 //! **Flow fields and steering.** Many agents bound for one place (a crowd making for a gate) can ask
-//! one [`flow::Flow`] instead of a path each; for a place a whole map away, a [`flow::Beacon`] is
+//! one [`Flow`] instead of a path each; for a place a whole map away, a [`Beacon`] is
 //! the same over the entrances only, its tiles' floors worked out where an agent asks. Agents keep out of each other with
-//! [`steer::avoid`]: velocities sampled round the one wanted and scored by how soon they would
-//! meet each neighbour, reciprocally (RVO), ties to the first sample. ORCA's linear programs
-//! would answer as well for a few agents and less predictably at the edges of their feasible
-//! regions; sampling costs a fixed number of tests and needs nothing but basic arithmetic.
+//! [`steer::avoid`]: the velocity nearest the one wanted that meets no neighbour, each doing half
+//! of what keeps two apart (ORCA).
 //!
-//! **Deterministic like the rules.** Integer costs, integer line walks, `BinaryHeap`s ordered by
+//! **Deterministic like the rules.** Integer costs, integer line walks, what is expanded in the order of
 //! cost then node, maps used only for lookups, basic float operations and `sqrt`: a server and
 //! every client walk the same paths.
 
 use integra_kernel::math::Vec3;
+use integra_math::grid::{Coord, Grid};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-pub mod flow;
+mod beacon;
+mod board;
+mod field;
+mod flow;
 mod layer;
+mod line;
 mod profile;
 mod query;
 mod route;
+mod search;
 pub mod source;
 pub mod steer;
 mod tile;
 
+pub use beacon::Beacon;
+pub use flow::Flow;
 pub use profile::{Link, Profile};
-pub use query::{Corner, Limits, Path, Query, Ray, Search};
+pub use query::{Corner, Path, Query, Ray};
 pub use route::{Budget, Replan, Route};
+pub use search::{Limits, Search};
 pub use source::{Area, Columns, Run, Source};
 
 use layer::Layer;
-use tile::Tile;
+use tile::{MOST_FLOORS, Quarry, Tile};
 
 /// How the world is cut into columns and tiles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Config {
     /// A column's width, metres.
     pub cell: f32,
-    /// A tile's width, in columns.
+    /// A tile's width, in columns (more than `reach`).
     pub tile: u32,
     /// How many rings of columns clearance is counted out to: the widest profile it serves is
     /// `reach * cell` either way.
@@ -104,34 +112,42 @@ impl Config {
     pub const fn margin(&self) -> u32 {
         self.reach + 2
     }
+
+    /// How many columns a tile's window is across.
+    const fn window(&self) -> u32 {
+        self.tile + 2 * self.margin()
+    }
 }
 
 /// Quarter-metre columns, 8 m tiles, profiles up to 1.25 m either way.
 pub const DEFAULT: Config = Config { cell: 0.25, tile: 32, reach: 5 };
 
+/// No floor, no entrance, no cost: none.
+const NOWHERE: u32 = u32::MAX;
+
 /// A floor anywhere: its column and which of the column's floors, bottom up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct Spot {
-    pub i: i32,
-    pub k: i32,
-    pub n: u8,
+struct Spot {
+    i: i32,
+    k: i32,
+    n: u8,
 }
 
 impl Spot {
     /// One number for it, ordered as nothing in particular but the same everywhere.
-    pub fn key(self) -> u64 {
+    fn key(self) -> u64 {
         (u64::from(self.i as u32) & 0xFF_FFFF) << 40 | (u64::from(self.k as u32) & 0xFF_FFFF) << 16 | u64::from(self.n)
     }
 
-    pub fn of_key(key: u64) -> Spot {
+    fn of_key(key: u64) -> Spot {
         let wide = |v: u64| ((v as u32) << 8) as i32 >> 8;
-        Spot { i: wide(key >> 40 & 0xFF_FFFF), k: wide(key >> 16 & 0xFF_FFFF), n: (key & 0xFF) as u8 }
+        Spot { i: wide(key >> 40), k: wide(key >> 16), n: key as u8 }
     }
 }
 
 /// A hasher for keys that are already well mixed integers (lookups only: nothing iterates a map).
 #[derive(Default)]
-pub(crate) struct Mix(u64);
+struct Mix(u64);
 
 impl Hasher for Mix {
     fn finish(&self) -> u64 {
@@ -156,16 +172,17 @@ impl Hasher for Mix {
     }
 }
 
-pub(crate) type Map<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;
+type Map<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;
 
 /// The most tiles and layers a [`Mesh`] keeps: past these the least lately used go (only time
 /// depends on what is kept). Enough for a whole battlefield's (some 900 tiles: its beacons read
-/// every one, [`flow::Beacon`]) with room for the other partitions' walkers.
+/// every one, [`Beacon`]) with room for the other partitions' walkers.
 const MOST_TILES: usize = 1536;
 const MOST_LAYERS: usize = 2048;
 /// The numbers tiles are given as they are built.
-static TILE_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// How many epochs' tiles are kept found (a server's partitions, a client's predictions).
+static TILE_IDS: AtomicU64 = AtomicU64::new(1);
+/// How many epochs' tiles are kept found (a server's partitions, a client's predictions), and how many
+/// [`Desk`]s.
 const EPOCHS: usize = 16;
 
 /// Navigation's memo for one [`Config`]: the tiles built and the layers found, kept by what they
@@ -174,10 +191,12 @@ const EPOCHS: usize = 16;
 pub struct Mesh {
     config: Config,
     cache: Mutex<Cache>,
+    /// The desks nobody works at now, the last left last.
+    desks: Mutex<Vec<Box<Desk>>>,
 }
 
 /// The tiles found for an epoch, by tile.
-type Found = Map<[i32; 2], Arc<Tile>>;
+type Found = Map<Coord, Arc<Tile>>;
 
 /// Something kept, and when it was last used (the memo's clock).
 type Used<T> = (Arc<T>, u64);
@@ -185,7 +204,7 @@ type Used<T> = (Arc<T>, u64);
 #[derive(Default)]
 struct Cache {
     /// Tiles built, by tile, each with when it was last used.
-    tiles: Map<[i32; 2], Vec<Used<Tile>>>,
+    tiles: Map<Coord, Vec<Used<Tile>>>,
     count: usize,
     /// The tiles found for recent epochs.
     epochs: Vec<(u64, Found)>,
@@ -208,7 +227,11 @@ pub struct Stats {
 
 impl Mesh {
     pub fn new(config: Config) -> Mesh {
-        Mesh { config, cache: Mutex::new(Cache::default()) }
+        let Config { tile, reach, .. } = config;
+        assert!(reach > 0 && tile > reach, "a tile is wider than its clearance reaches: {config:?}");
+        let floors = (config.window() * config.window()) as usize * MOST_FLOORS;
+        assert!(floors <= 1 << 16, "a tile's floors are numbered in 16 bits: {config:?} could have {floors}");
+        Mesh { config, cache: Mutex::default(), desks: Mutex::default() }
     }
 
     pub fn config(&self) -> &Config {
@@ -222,30 +245,54 @@ impl Mesh {
 
     /// What it has built and keeps.
     pub fn stats(&self) -> Stats {
-        let c = self.cache.lock().expect("no panic holds it");
+        let c = self.cache();
         Stats { tiles_built: c.built.0, layers_built: c.built.1, tiles: c.count, layers: c.layers.len() }
     }
 
     /// Forget everything (a test's cold start).
     pub fn clear(&self) {
-        *self.cache.lock().expect("no panic holds it") = Cache::default();
+        *self.cache() = Cache::default();
+        self.desks().clear();
+    }
+
+    fn cache(&self) -> MutexGuard<'_, Cache> {
+        self.cache.lock().expect("no panic holds it")
+    }
+
+    fn desks(&self) -> MutexGuard<'_, Vec<Box<Desk>>> {
+        self.desks.lock().expect("no panic holds it")
+    }
+
+    /// A desk to work at over the world `epoch` as `profile` walks it: the one last left of the same, with what
+    /// was found there, else another, cleared.
+    fn sit(&self, epoch: u64, profile: &Profile) -> Box<Desk> {
+        let key = profile.key();
+        let mut desks = self.desks();
+        let same = desks.iter().rposition(|d| d.land.epoch == epoch && d.land.key == key);
+        if let Some(at) = same {
+            return desks.remove(at);
+        }
+        let mut desk = if desks.len() < EPOCHS { Box::default() } else { desks.remove(0) };
+        desk.land.open(epoch, key);
+        desk
+    }
+
+    /// Leave `desk` for whoever works on the same next.
+    fn leave(&self, desk: Box<Desk>) {
+        self.desks().push(desk);
     }
 
     /// Tile `coord` of `source` as it is now: found for its epoch, else kept with the same words,
     /// else built.
-    fn tile(&self, source: &dyn Source, coord: [i32; 2]) -> Arc<Tile> {
+    fn tile(&self, source: &dyn Source, coord: Coord, quarry: &mut Quarry) -> Arc<Tile> {
         let epoch = source.epoch();
-        {
-            let mut c = self.cache.lock().expect("no panic holds it");
-            if let Some(t) = c.epochs.iter().find(|(e, _)| *e == epoch).and_then(|(_, m)| m.get(&coord)).cloned() {
-                return t;
-            }
-            let _ = &mut c;
+        if let Some(t) = self.cache().found(epoch, coord) {
+            return t;
         }
         let mut inputs = Vec::new();
         source.inputs(tile::window(&self.config, coord), &mut inputs);
         let kept = {
-            let mut c = self.cache.lock().expect("no panic holds it");
+            let mut c = self.cache();
             c.clock += 1;
             let clock = c.clock;
             c.tiles.get_mut(&coord).and_then(|list| {
@@ -259,10 +306,10 @@ impl Mesh {
             Some(t) => t,
             None => {
                 // Never the same number twice in the process, even past a clear: a tile kept by
-                // number elsewhere (`flow::Beacon`) is never taken for another.
-                let id = TILE_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let built = Arc::new(tile::build(&self.config, coord, source, inputs, id));
-                let mut c = self.cache.lock().expect("no panic holds it");
+                // number elsewhere (a `Beacon`) is never taken for another.
+                let id = TILE_IDS.fetch_add(1, Ordering::Relaxed);
+                let built = Arc::new(tile::build(&self.config, coord, source, inputs, id, quarry));
+                let mut c = self.cache();
                 c.built.0 += 1;
                 c.clock += 1;
                 let clock = c.clock;
@@ -270,11 +317,12 @@ impl Mesh {
                 c.count += 1;
                 if c.count > MOST_TILES {
                     c.forget_tile();
+                    self.desks().clear();
                 }
                 built
             }
         };
-        let mut c = self.cache.lock().expect("no panic holds it");
+        let mut c = self.cache();
         let at = match c.epochs.iter().position(|(e, _)| *e == epoch) {
             Some(at) => at,
             None => {
@@ -289,12 +337,11 @@ impl Mesh {
         tile
     }
 
-    /// Tile `coord` of `source` as `profile` walks it.
-    fn layer(&self, source: &dyn Source, coord: [i32; 2], profile: &Profile) -> Arc<Layer> {
-        let tile = self.tile(source, coord);
+    /// `tile` as `profile` walks it: kept with the tile, else laid.
+    fn layer(&self, tile: Arc<Tile>, profile: &Profile) -> Arc<Layer> {
         let key = (tile.id, profile.key());
         {
-            let mut c = self.cache.lock().expect("no panic holds it");
+            let mut c = self.cache();
             c.clock += 1;
             let clock = c.clock;
             if let Some((l, used)) = c.layers.get_mut(&key) {
@@ -303,7 +350,7 @@ impl Mesh {
             }
         }
         let layer = Arc::new(Layer::new(&self.config, tile, *profile));
-        let mut c = self.cache.lock().expect("no panic holds it");
+        let mut c = self.cache();
         c.built.1 += 1;
         c.clock += 1;
         let clock = c.clock;
@@ -312,12 +359,22 @@ impl Mesh {
             && let Some(oldest) = c.layers.iter().min_by_key(|(_, (_, used))| *used).map(|(k, _)| *k)
         {
             c.layers.remove(&oldest);
+            self.desks().clear();
         }
         layer
     }
 }
 
 impl Cache {
+    /// The tile found at `coord` for `epoch`, used now.
+    fn found(&mut self, epoch: u64, coord: Coord) -> Option<Arc<Tile>> {
+        let tile = self.epochs.iter().find(|(e, _)| *e == epoch)?.1.get(&coord)?;
+        self.clock += 1;
+        let mut same = self.tiles.get_mut(&coord)?.iter_mut().filter(|(t, _)| Arc::ptr_eq(t, tile));
+        same.next()?.1 = self.clock;
+        Some(tile.clone())
+    }
+
     /// Let the least lately used tile go (and every epoch's finding of it).
     fn forget_tile(&mut self) {
         let Some((coord, at)) = self
@@ -343,8 +400,98 @@ impl Cache {
     }
 }
 
+/// What a question works in ([`Query`]): the world it is asked of as far as it was looked at, and lists used
+/// again from one question to the next. Left with the [`Mesh`] when the query is done, for the next one of the
+/// same world and walker, which so asks neither the world nor the memo about ground already looked at.
+#[derive(Default)]
+struct Desk {
+    land: Land,
+    walk: field::Walk,
+    search: search::Work,
+    cells: Vec<(Spot, Link)>,
+}
+
+/// Who asks what: a query without its desk.
+#[derive(Clone, Copy)]
+struct Asked<'a> {
+    mesh: &'a Mesh,
+    source: &'a dyn Source,
+    profile: &'a Profile,
+}
+
+/// One world as one profile walks it, as far as it was looked at: its tiles and layers, by tile.
+#[derive(Default)]
+struct Land {
+    epoch: u64,
+    key: [u32; 8],
+    tiles: Vec<Arc<Tile>>,
+    tile_at: Grid,
+    layers: Vec<Arc<Layer>>,
+    layer_at: Grid,
+    /// The layer asked for last: the first column of its core, how many it is across, and its place.
+    last: (Coord, u32, usize),
+    quarry: Quarry,
+}
+
+impl Land {
+    fn open(&mut self, epoch: u64, key: [u32; 8]) {
+        (self.epoch, self.key) = (epoch, key);
+        self.tiles.clear();
+        self.tile_at.clear();
+        self.layers.clear();
+        self.layer_at.clear();
+        self.last = ((0, 0), 0, 0);
+    }
+
+    /// The tile at `coord`.
+    fn tile(&mut self, asked: Asked, coord: Coord) -> &Arc<Tile> {
+        let at = match self.tile_at.get(coord) {
+            Some(at) => at as usize,
+            None => {
+                self.tiles.push(asked.mesh.tile(asked.source, coord, &mut self.quarry));
+                self.tile_at.insert(coord, self.tiles.len() as u32 - 1);
+                self.tiles.len() - 1
+            }
+        };
+        &self.tiles[at]
+    }
+
+    /// The layer of the tile whose core holds global column `(i, k)`: its place in `layers`.
+    #[inline]
+    fn at(&mut self, asked: Asked, i: i32, k: i32) -> usize {
+        let ((i0, k0), across, place) = self.last;
+        if (i.wrapping_sub(i0) as u32) < across && (k.wrapping_sub(k0) as u32) < across {
+            return place;
+        }
+        self.over(asked, asked.mesh.config.tile_of(i, k))
+    }
+
+    /// The layer of the tile at `coord`: its place in `layers`.
+    fn over(&mut self, asked: Asked, coord: Coord) -> usize {
+        let place = match self.layer_at.get(coord) {
+            Some(at) => at as usize,
+            None => {
+                let tile = self.tile(asked, coord).clone();
+                self.layers.push(asked.mesh.layer(tile, asked.profile));
+                self.layer_at.insert(coord, self.layers.len() as u32 - 1);
+                self.layers.len() - 1
+            }
+        };
+        let across = asked.mesh.config.tile;
+        self.last = ((coord.0 * across as i32, coord.1 * across as i32), across, place);
+        place
+    }
+}
+
+impl Config {
+    /// The tile whose core holds global column `(i, k)`.
+    fn tile_of(&self, i: i32, k: i32) -> Coord {
+        (i.div_euclid(self.tile as i32), k.div_euclid(self.tile as i32))
+    }
+}
+
 /// The point `p` with its height replaced (a corner at a floor's height).
-pub(crate) fn at_height(p: Vec3, y: f32) -> Vec3 {
+fn at_height(p: Vec3, y: f32) -> Vec3 {
     Vec3::new(p.x, y, p.z)
 }
 

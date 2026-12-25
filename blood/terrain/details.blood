@@ -27,6 +27,9 @@ namespace ig.terrain
 pub const DETAIL_CELL: i32 = 4
 /// How close to the best competitor's score a species still grows, as a share of it.
 priv const TIE: f32 = 0.08
+/// What a bound is raised by to stay one whatever the rounding of what it bounds: a product of a few shares, none of them
+/// over 1 but by a last bit or two.
+priv const ROUNDING: f32 = 1.001
 
 /// One piece, ready to draw. Plain data (generated where there is time for it and handed over).
 @repr(C)
@@ -49,6 +52,8 @@ pub struct Piece {
 /// A layer ready to generate from: what it is sown by, its noises, and the other layers it shares the ground with.
 priv struct DetailSown {
     sown: Sown
+    /// What it asks of a site but for the sun.
+    but_sun: Ecology
     seed: u64
     patches: Fractal
     vigour: Fractal
@@ -84,8 +89,8 @@ pub fn Details.of(land: Land, props: Props, sun: ig.math.Vec3) -> Details {
             }
         }
         DetailSown {
-            sown: Sown { most: most_of(density), density }, seed, patches: Fractal.fbm(derive(seed, 1).to_u32(), 3),
-            vigour: Fractal.fbm(derive(seed, 2).to_u32(), 2), rivals,
+            sown: sown(density), but_sun: Ecology { sun: .None, ..spec.ecology.clone() }, seed,
+            patches: Fractal.fbm(derive(seed, 1).to_u32(), 3), vigour: Fractal.fbm(derive(seed, 2).to_u32(), 2), rivals,
         }
     })
     let up = ig.math.Vec3.UP
@@ -107,34 +112,46 @@ pub fn Details.pieces(
 ) -> Vec<Piece> {
     let pieces: Vec<Piece> = []
     let share = clamp01(density)
-    if share <= 0.0 { return pieces }
+    let grown = Vec.from_fn(d.layers.len(), { l => d.layers[l].sown.most > 0.0 && wanted(l) })
+    if share <= 0.0 || !grown.any({ grows => grows }) { return pieces }
     // Rounded down, also under 0.
     let first_x = (x.to_f32() / DETAIL_CELL.to_f32()).floor().to_i32()
     let first_z = (z.to_f32() / DETAIL_CELL.to_f32()).floor().to_i32()
     let n = (size.to_i32() + DETAIL_CELL - 1) / DETAIL_CELL
+    let cells = sown_cells(land, first_x, first_z, n, DETAIL_CELL.to_f32())
+    let square = Square {
+        x: first_x * DETAIL_CELL, z: first_z * DETAIL_CELL, size: n * DETAIL_CELL,
+        seeds: Vec.from_fn(d.layers.len(), { _l => .None }),
+    }
     for l in 0..d.layers.len() {
-        if d.layers[l].sown.most <= 0.0 || !wanted(l) { continue }
-        land.ground.frame.each_cell(first_x, first_z, n, DETAIL_CELL.to_f32(), { cx, cz =>
-            d.grow_cell(land, look, l, cx, cz, share, mut pieces)
-        })
+        if !grown[l] { continue }
+        for cell in cells {
+            // A cell where the layer cannot grow is not looked at: each draws numbers of its own.
+            if cell.zones & d.layers[l].sown.zones != 0 { d.grow_cell(land, look, l, cell, share, mut square, mut pieces) }
+        }
     }
     pieces
 }
 
+/// The square of the map pieces are asked for (its first corner and its side, whole metres), and what is found once for all
+/// of it: the seeds of each layer's clumps, once they are asked after.
+priv struct Square { x: i32, z: i32, size: i32, seeds: Vec<Option<Seeds>> }
+
 /// One cell of layer `index`.
 priv fn Details.grow_cell(
-    d: Details, land: Land, look: Appearance, index: u64, cx: i32, cz: i32, density: f32, mut pieces: Vec<Piece>,
+    d: Details, land: Land, look: Appearance, index: u64, cell: SownCell, density: f32, mut square: Square,
+    mut pieces: Vec<Piece>,
 ) {
     let spec = land.recipe.details[index]
     let layer = d.layers[index]
     let side = DETAIL_CELL.to_f32()
-    let (rng, count) = cell_stream(layer.seed, cx, cz, layer.sown.most * side * side)
+    let (rng, count) = cell_stream(layer.seed, cell.x, cell.z, layer.sown.most * side * side)
     let frame = land.ground.frame
     let variants = std.num.max(spec.variants, 1)
     for _ in 0..count {
         // Every candidate draws the same numbers whether kept or not, so neighbours stay put.
-        let x = (cx.to_f32() + rng.unit()) * side
-        let z = (cz.to_f32() + rng.unit()) * side
+        let x = (cell.x.to_f32() + rng.unit()) * side
+        let z = (cell.z.to_f32() + rng.unit()) * side
         let keep = rng.unit()
         let yaw = rng.unit() * TAU
         let size = rng.unit()
@@ -142,14 +159,24 @@ priv fn Details.grow_cell(
         let tilt = rng.unit()
         let shade = rng.unit()
         if !frame.contains(x, z) { continue }
+        // What tells most candidates away for the least work first: no suit and no clumping makes more of a place than its
+        // zone does.
         let at = frame.cell_at(x, z)
         let by_zone = land.density_at(layer.sown.density, spec.ramp, at)
-        if by_zone <= 0.0 { continue }
-        let site = d.shade.offer(land, d.sun, x, z)
+        let zone_share = by_zone / layer.sown.most
+        if by_zone <= 0.0 || keep >= clamp01(zone_share * ROUNDING) * density { continue }
+        let site = d.shade.shaded(land, x, z, at)
         if spec.ecology.shore.is_none() && land.water_in(at) is .Some(level) && level > site.height - 0.05 { continue }
-        let here = layer.share(spec, by_zone, site, x, z)
+        let suit = layer.but_sun.suit(site)
+        if suit <= 0.0 || keep >= clamp01(zone_share * suit * ROUNDING) * density { continue }
+        site = site.lit(land.ground, d.sun, x, z)
+        if spec.ecology.sun.is_some() {
+            suit = spec.ecology.suit(site)
+            if suit <= 0.0 { continue }
+        }
+        let here = clamp01(zone_share * suit * d.clumped(land, mut square, index, x, z))
         if here <= 0.0 || keep >= here * density { continue }
-        if !d.wins(land, index, site, here, x, z) { continue }
+        if !d.wins(land, mut square, index, site, at, here, x, z) { continue }
         let scale = if spec.taper is .Some(t) {
             let out = clamp01((site.trees - t.low) / (t.high - t.low).max(1e-3))
             lerp(spec.scale.high, spec.scale.low, out) * (0.88 + 0.24 * size)
@@ -198,52 +225,98 @@ priv fn Pose.set(pose: Pose, yaw: f32, n: ig.math.Vec3, tilt: f32, scale: f32, a
     }
 }
 
-/// The share of a layer's densest that grows at a point its zones give `by_zone`, 0..1: zone, site and clumps.
-priv fn DetailSown.share(layer: DetailSown, spec: DetailLayer, by_zone: f32, site: Offer, x: f32, z: f32) -> f32 {
-    if by_zone <= 0.0 { return 0.0 }
-    let suit = spec.ecology.suit(site)
-    if suit <= 0.0 { return 0.0 }
-    let clumped: f32 = 1.0
-    if spec.clumps is .Some(c) { clumped = layer.clumped(c, x, z) }
-    clamp01(by_zone / layer.sown.most * suit * clumped)
-}
-
-/// A layer's clumping at a point: between `1 - amount` (open ground) and 1 (in a clump).
-priv fn DetailSown.clumped(layer: DetailSown, c: Clumps, x: f32, z: f32) -> f32 {
+/// A layer's clumping at a point: 1 without clumps; else between `1 - amount` (open ground) and 1 (in a clump).
+priv fn Details.clumped(d: Details, land: Land, mut square: Square, index: u64, x: f32, z: f32) -> f32 {
+    let .Some(c) = land.recipe.details[index].clumps else { return 1.0 }
+    let layer = d.layers[index]
     let inside: f32 = 0.0
     if c.scale is .Some(scale) { inside = ig.math.smoothstep(-0.05, 0.35, layer.patches.sample(x / scale, z / scale)) }
     if c.seeds > 0.0 {
-        let seed = derive(layer.seed, 3)
-        let i = (x / SEED_CELL).floor().to_i32()
-        let j = (z / SEED_CELL).floor().to_i32()
-        for b in j - 1..=j + 1 {
-            for a in i - 1..=i + 1 {
-                let rng = ig.math.Rng { state: derive(seed, hash2(seed.to_u32(), a, b).to_u64()) }
-                for _ in 0..chance_count(mut rng, c.seeds * SEED_CELL * SEED_CELL) {
-                    let sx = (a.to_f32() + rng.unit()) * SEED_CELL
-                    let sz = (b.to_f32() + rng.unit()) * SEED_CELL
-                    let r = c.radius.at(rng.unit())
-                    let d = ig.math.vec2(x, z).distance(ig.math.vec2(sx, sz))
-                    inside = inside.max(1.0 - ig.math.smoothstep(r * 0.45, r, d))
-                }
-            }
+        if square.seeds[index].is_none() {
+            square.seeds[index] = .Some(c.seeds_round(layer.seed, square.x, square.z, square.size))
         }
+        if square.seeds[index] is .Some(seeds) { inside = seeds.inside(x, z, inside) }
     }
     1.0 - c.amount + c.amount * inside
 }
 
+/// Where a clump grows, and how wide.
+@derive(Copy)
+priv struct ClumpSeed { x: f32, z: f32, radius: f32 }
+
+/// The seeds of a layer's clumps over a square and a [[SEED_CELL]] round it, cell by cell.
+priv struct Seeds {
+    /// The first cell, and how many there are across.
+    x: i32
+    z: i32
+    across: u64
+    /// Where each cell's begin (and the last's end).
+    starts: Vec<u64>
+    all: Vec<ClumpSeed>
+}
+
+/// The seeds of the clumps of a layer seeded `layer` over the square of side `size` from `(x, z)`, whole metres.
+priv fn Clumps.seeds_round(c: Clumps, layer: u64, x: i32, z: i32, size: i32) -> Seeds {
+    let (first_x, last_x) = (seed_cell(x.to_f32()) - 1, seed_cell((x + size).to_f32()) + 1)
+    let (first_z, last_z) = (seed_cell(z.to_f32()) - 1, seed_cell((z + size).to_f32()) + 1)
+    let seed = derive(layer, 3)
+    let starts: Vec<u64> = [0]
+    let found: Vec<ClumpSeed> = []
+    for b in first_z..=last_z {
+        for a in first_x..=last_x {
+            let rng = ig.math.Rng { state: derive(seed, hash2(seed.to_u32(), a, b).to_u64()) }
+            for _ in 0..chance_count(mut rng, c.seeds * SEED_CELL * SEED_CELL) {
+                let sx = (a.to_f32() + rng.unit()) * SEED_CELL
+                let sz = (b.to_f32() + rng.unit()) * SEED_CELL
+                found.push(ClumpSeed { x: sx, z: sz, radius: c.radius.at(rng.unit()) })
+            }
+            starts.push(found.len())
+        }
+    }
+    Seeds { x: first_x, z: first_z, across: (last_x - first_x + 1).to_u64(), starts, all: found }
+}
+
+@inline priv fn seed_cell(v: f32) -> i32 { (v / SEED_CELL).floor().to_i32() }
+
+/// How far inside a clump a point of the square is, 0..1, at least `inside`: by the seeds of the cell it is in and of those
+/// round it, all whose clump may reach it.
+priv fn Seeds.inside(s: Seeds, x: f32, z: f32, inside: f32) -> f32 {
+    let deepest = inside
+    let a = (seed_cell(x) - s.x - 1).to_u64()
+    let b = (seed_cell(z) - s.z - 1).to_u64()
+    for row in b..b + 3 {
+        for k in s.starts[row * s.across + a]..s.starts[row * s.across + a + 3] {
+            let seed = s.all[k]
+            let apart = ig.math.vec2(x, z).sub(ig.math.vec2(seed.x, seed.z)).length_squared()
+            // A clump is nothing from its edge on.
+            if apart < seed.radius * seed.radius {
+                deepest = deepest.max(1.0 - ig.math.smoothstep(seed.radius * 0.45, seed.radius, apart.sqrt()))
+            }
+        }
+    }
+    deepest
+}
+
 /// Whether a layer that grows `here` at a point wins its ground against the others it competes with.
-priv fn Details.wins(d: Details, land: Land, index: u64, site: Offer, here: f32, x: f32, z: f32) -> bool {
+priv fn Details.wins(
+    d: Details, land: Land, mut square: Square, index: u64, site: Offer, at: Spot, here: f32, x: f32, z: f32,
+) -> bool {
     let rivals = d.layers[index].rivals
-    if rivals.is_empty() { return true }
-    let at = land.ground.frame.cell_at(x, z)
-    let mine = d.score(land, index, here, x, z)
-    !rivals.any({ o =>
+    let mine: Option<f32> = .None
+    for o in rivals {
         let rival = d.layers[o]
         let spec = land.recipe.details[o]
-        let share = rival.share(spec, land.density_at(rival.sown.density, spec.ramp, at), site, x, z)
-        mine < d.score(land, o, share, x, z) * (1.0 - TIE)
-    })
+        let by_zone = land.density_at(rival.sown.density, spec.ramp, at)
+        if by_zone <= 0.0 { continue }
+        let share = by_zone / rival.sown.most * spec.ecology.suit(site)
+        let own = mine ?? d.score(land, index, here, x, z)
+        mine = .Some(own)
+        // At its best, in a clump and at the height of its vigour, a share scores 1.05 times itself.
+        if own >= share * (1.05 * ROUNDING) * (1.0 - TIE) { continue }
+        let grows = clamp01(share * d.clumped(land, mut square, o, x, z))
+        if own < d.score(land, o, grows, x, z) * (1.0 - TIE) { return false }
+    }
+    true
 }
 
 /// How strongly a competing layer that grows `share` at a point holds it: by its vigour there.

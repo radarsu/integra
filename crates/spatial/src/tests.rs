@@ -140,6 +140,76 @@ mod index {
     }
 }
 
+/// Numbers far past any map, and none at all.
+const WILD: [f32; 8] = [1e7, -1e7, 1e30, -1e30, f32::MAX, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+
+mod wild {
+    use super::WILD;
+    use crate::{BodyIndex, Hull, HullIndex, Segment};
+    use integra_kernel::Random;
+    use integra_kernel::math::{Aabb, Vec3};
+
+    /// A point near the middle, now and then with a wild number or a few in it.
+    fn point(r: &mut Random) -> Vec3 {
+        let mut axis = |size: f32| if r.below(4) == 0 { WILD[r.below(8) as usize] } else { r.range(-size, size) };
+        Vec3::new(axis(30.0), axis(4.0), axis(30.0))
+    }
+
+    /// A box, most of them near the middle, some to a wild corner or nowhere.
+    fn boxed(r: &mut Random) -> Aabb {
+        let near = Vec3::new(r.range(-30.0, 30.0), r.range(-4.0, 4.0), r.range(-30.0, 30.0));
+        let half = Vec3::new(r.range(0.1, 3.0), r.range(0.1, 3.0), r.range(0.1, 3.0));
+        match r.below(8) {
+            0 => Aabb { min: point(r), max: point(r) },
+            1 => Aabb::from_center(point(r), half),
+            2 => {
+                let to = point(r);
+                Aabb { min: near.min(to), max: near.max(to) }
+            }
+            _ => Aabb::from_center(near, half),
+        }
+    }
+
+    /// Such a box, but one that is one: a solid's least corner is no further than its most.
+    fn solid(r: &mut Random) -> Hull {
+        loop {
+            let b = boxed(r);
+            if b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z {
+                return Hull::boxed(b);
+            }
+        }
+    }
+
+    #[test]
+    fn an_index_answers_as_testing_each_does_wherever_what_it_holds_and_is_asked_lies() {
+        let mut r = Random::seeded(23);
+        for n in [3, 40, 200] {
+            for _ in 0..20 {
+                let hulls: Vec<Hull> = (0..n).map(|_| solid(&mut r)).collect();
+                let index = HullIndex::new(hulls.clone());
+                let mut boxes: Vec<Aabb> = (0..n).map(|_| boxed(&mut r)).collect();
+                let mut bodies = BodyIndex::of(2.0, boxes.iter().copied());
+                for _ in 0..100 {
+                    let line = Segment::new(point(&mut r), point(&mut r), 1e-3, 0.0);
+                    assert_eq!(index.clear(&line), line.clear_of(&hulls), "{n} hulls, {line:?}");
+                    let region = boxed(&mut r);
+                    let mut found = Vec::new();
+                    index.overlapping(&region, &mut found);
+                    let each: Vec<u32> =
+                        (0..n as u32).filter(|&i| hulls[i as usize].bounds.overlaps(&region)).collect();
+                    assert_eq!(found, each, "{n} hulls, {region:?}");
+                    let slot = r.below(n as u32);
+                    boxes[slot as usize] = boxed(&mut r);
+                    bodies.set(slot, boxes[slot as usize]);
+                    found.clear();
+                    bodies.overlapping(&region, &mut found);
+                    assert_eq!(found, super::bodies::brute(&boxes, &region), "{n} bodies, {region:?}");
+                }
+            }
+        }
+    }
+}
+
 mod segment {
     use crate::Segment;
     use crate::hull::{Hull, Plane};
@@ -272,7 +342,7 @@ mod bodies {
         Aabb::from_center(at, half)
     }
 
-    fn brute(boxes: &[Aabb], region: &Aabb) -> Vec<u32> {
+    pub fn brute(boxes: &[Aabb], region: &Aabb) -> Vec<u32> {
         (0..boxes.len() as u32).filter(|&i| meets(&boxes[i as usize], region)).collect()
     }
 

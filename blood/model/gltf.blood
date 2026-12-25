@@ -154,9 +154,23 @@ priv struct GltfNode {
 priv struct GltfSkin { joints: Vec<u64> = [] }
 
 @derive(std.Json)
-priv struct GltfMesh { primitives: Vec<GltfPrimitive> = [], extras: GltfMeshExtras = GltfMeshExtras {} }
+priv struct GltfMesh { primitives: Vec<GltfPrimitive> = [], extras: Extras<GltfMeshExtras> = Extras { ours: GltfMeshExtras {} } }
 
-@derive(std.Json)
+/// `extras`, where any application may put any JSON: ours where it is an object, else nothing of ours.
+priv struct Extras<T> { ours: T }
+impl<T: std.Json + Default> std.Json for Extras<T> {
+    fn to_json(x: Extras<T>, mut out: [u8], mut at: u64) { std.Json.to_json(x.ours, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Extras<T> fails { std.json.Bad } { Extras.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Extras<T> fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len() && bytes[at] == 0x7b { return Extras { ours: std.Json.from_json_at(bytes, mut at, depth)? } }
+        std.json.skip_value_at(bytes, mut at, depth)?
+        Extras { ours: Default.default() }
+    }
+    fn absent() -> Extras<T> fails { std.json.Bad } { Extras { ours: Default.default() } }
+}
+
+@derive(std.Json, Default)
 @std.Json(rename_all: "camelCase")
 priv struct GltfMeshExtras {
     target_names: Vec<str> = []
@@ -214,7 +228,7 @@ priv struct GltfMaterial {
     alpha_mode: str = "OPAQUE"
     alpha_cutoff: f64 = 0.5
     double_sided: bool = false
-    extras: GltfMaterialExtras = GltfMaterialExtras {}
+    extras: Extras<GltfMaterialExtras> = Extras { ours: GltfMaterialExtras {} }
 }
 
 @derive(std.Json)
@@ -227,7 +241,7 @@ priv struct GltfPbr {
     roughness_factor: f64 = 1.0
 }
 
-@derive(std.Json)
+@derive(std.Json, Default)
 @std.Json(rename_all: "camelCase")
 priv struct GltfMaterialExtras { subsurface: f64 = 0.0, coat: f64 = 0.0, coat_roughness: Option<f64> = .None }
 
@@ -308,8 +322,16 @@ priv fn Elements.at(e: Elements, i: u64) -> u64 { e.from + i * e.stride }
 @inline(always)
 priv fn float_at(bin: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bin, at)) }
 
+/// The signed 16 bits at `at` as -1..1.
+@inline(always)
+@overflow(wrap)
+priv fn short_at(bin: [u8], at: u64) -> f32 {
+    let raw = std.bytes.load_u16_le(bin, at).to_i32()
+    ((raw - ((raw & 0x8000) << 1)).to_f32() / 32767.0).max(-1.0)
+}
+
 /// Number `component` of element `element`, as a float.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn Elements.float(e: Elements, bin: [u8], element: u64, component: u64) -> f32 {
     let at = e.at(element)
@@ -321,9 +343,9 @@ priv fn Elements.float(e: Elements, bin: [u8], element: u64, component: u64) -> 
             if e.normalized { x / 65535.0 } else { x }
         }
         5122 => {
+            if e.normalized { return short_at(bin, at + component * 2) }
             let raw = std.bytes.load_u16_le(bin, at + component * 2).to_i32()
-            let x = (raw - ((raw & 0x8000) << 1)).to_f32()
-            if e.normalized { (x / 32767.0).max(-1.0) } else { x }
+            (raw - ((raw & 0x8000) << 1)).to_f32()
         }
         5121 => {
             let x = bin[at + component].to_f32()
@@ -337,8 +359,20 @@ priv fn Elements.float(e: Elements, bin: [u8], element: u64, component: u64) -> 
     }
 }
 
+/// Element `element`, of three numbers.
+@inline(always)
+@overflow(wrap)
+priv fn Elements.vec3(e: Elements, bin: [u8], element: u64) -> ig.math.Vec3 {
+    if e.kind == 5122 && e.normalized {
+        // (What the targets of a packed mesh are, by the hundred thousand: the kind asked once.)
+        let at = e.at(element)
+        return ig.math.vec3(short_at(bin, at), short_at(bin, at + 2), short_at(bin, at + 4))
+    }
+    ig.math.vec3(e.float(bin, element, 0), e.float(bin, element, 1), e.float(bin, element, 2))
+}
+
 /// The same number as the unsigned integer it is stored as (indices, joints, counts): [[unsigned]] kinds only.
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn Elements.integer(e: Elements, bin: [u8], element: u64, component: u64) -> u64 {
     let at = e.at(element)
@@ -414,16 +448,53 @@ priv fn GltfFile.floats(g: GltfFile, bin: [u8], index: u64, components: u64) -> 
         }
     }
     if a.sparse is .Some(s) {
-        unsigned(s.indices.component_type)?
-        let which = g.elements(bin, s.indices.buffer_view, s.indices.byte_offset, 0, s.indices.component_type, false, s.count, 1)?
-        let to = g.elements(bin, s.values.buffer_view, s.values.byte_offset, 0, a.component_type, a.normalized, s.count, components)?
+        let (which, to) = g.replaced(bin, a, s, components)?
         for i in 0..s.count {
             let at = which.integer(bin, i, 0)
-            if at >= a.count { fail Unreadable { why: "sparse index out of range" } }
             for c in 0..components { out[at * components + c] = to.float(bin, i, c) }
         }
     }
     out
+}
+
+/// The elements accessor `a` has other numbers for by `s`, each once and in order, and those numbers.
+priv fn GltfFile.replaced(
+    g: GltfFile, bin: [u8], a: GltfAccessor, s: GltfSparse, components: u64,
+) -> (Elements, Elements) fails { Unreadable } {
+    unsigned(s.indices.component_type)?
+    let which = g.elements(bin, s.indices.buffer_view, s.indices.byte_offset, 0, s.indices.component_type, false, s.count, 1)?
+    let least = 0u64
+    for i in 0..s.count {
+        let at = which.integer(bin, i, 0)
+        if at < least || at >= a.count {
+            fail Unreadable { why: "sparse indices that do not increase, or reach past their accessor" }
+        }
+        least = at + 1
+    }
+    (which, g.elements(bin, s.values.buffer_view, s.values.byte_offset, 0, a.component_type, a.normalized, s.count, components)?)
+}
+
+/// Whom the morph target of accessor `index` moves, turned by `place`: the vertices it holds more than
+/// zeros for. A sparse one names them (a face's target a few hundred of its thousands).
+priv fn GltfFile.moved(g: GltfFile, bin: [u8], index: u64, place: ig.math.Mat4) -> Vec<Moved> fails { Unreadable } {
+    let a = g.accessor(index, 3)?
+    if a.buffer_view is .None {
+        let .Some(s) = a.sparse else { return [] }
+        let (which, to) = g.replaced(bin, a, s, 3)?
+        let moved: Vec<Moved> = Vec.with_capacity(s.count)
+        for i in 0..s.count {
+            let by = to.vec3(bin, i)
+            if by == ig.math.Vec3.ZERO { continue }
+            moved.push(Moved { vertex: which.integer(bin, i, 0).to_u32(), by: place.turn(by) })
+        }
+        return moved
+    }
+    let moved: Vec<Moved> = []
+    let all = g.points(bin, index)?
+    for v in 0..all.len() {
+        if all[v] != ig.math.Vec3.ZERO { moved.push(Moved { vertex: v.to_u32(), by: place.turn(all[v]) }) }
+    }
+    moved
 }
 
 priv fn GltfFile.stride(g: GltfFile, view: u64) -> u64 {
@@ -441,12 +512,15 @@ priv fn GltfFile.integers(g: GltfFile, bin: [u8], index: u64, components: u64) -
 
 priv fn GltfFile.points(g: GltfFile, bin: [u8], index: u64) -> Vec<ig.math.Vec3> fails { Unreadable } {
     let a = g.accessor(index, 3)?
-    if a.component_type == 5126 && a.sparse is .None && a.buffer_view is .Some(view) {
-        let e = g.elements(bin, view, a.byte_offset, g.stride(view), a.component_type, false, a.count, 3)?
-        return Vec.from_fn(e.count, { i =>
-            let at = e.at(i)
-            ig.math.vec3(float_at(bin, at), float_at(bin, at + 4), float_at(bin, at + 8))
-        })
+    if a.sparse is .None && a.buffer_view is .Some(view) {
+        let e = g.elements(bin, view, a.byte_offset, g.stride(view), a.component_type, a.normalized, a.count, 3)?
+        if e.kind == 5126 {
+            return Vec.from_fn(e.count, { i =>
+                let at = e.at(i)
+                ig.math.vec3(float_at(bin, at), float_at(bin, at + 4), float_at(bin, at + 8))
+            })
+        }
+        return Vec.from_fn(e.count, { i => e.vec3(bin, i) })
     }
     triples(g.floats(bin, index, 3)?)
 }
@@ -484,40 +558,49 @@ priv fn GltfNode.local(node: GltfNode) -> ig.math.Mat4 fails { Unreadable } {
     }
 }
 
-/// The file's nodes as a tree: each one's parent, how it stands in the scene, and which of the skins'
-/// joints it is.
-priv struct Tree { parent: Vec<Option<u64>>, world: Vec<ig.math.Mat4>, joint: Vec<Option<u64>>, skeleton: Skeleton = Skeleton {} }
-
-/// The joint nearest above node `n`.
-priv fn Tree.joint_above(t: Tree, n: u64) -> Option<u64> {
-    let up = t.parent[n]
-    while up is .Some(p) {
-        if t.joint[p].is_some() { return t.joint[p] }
-        up = t.parent[p]
-    }
-    .None
+/// The file's nodes as a tree: how each stands in the scene, which of the skins' joints it is, and the joint
+/// nearest above it.
+priv struct Tree {
+    world: Vec<ig.math.Mat4>
+    joint: Vec<Option<u64>>
+    above: Vec<Option<u64>>
+    skeleton: Skeleton = Skeleton {}
 }
+
+priv const UNKNOWN_DEPTH: u64 = 0xffff_ffff_ffff_ffff
 
 priv fn GltfFile.tree(g: GltfFile) -> Tree fails { Unreadable } {
     let n = g.nodes.len()
-    let t = Tree { parent: Vec.filled(n, .None), world: [node.local()? for node in g.nodes], joint: Vec.filled(n, .None) }
+    let t = Tree {
+        world: [node.local()? for node in g.nodes], joint: Vec.filled(n, .None), above: Vec.filled(n, .None),
+    }
+    let parent: Vec<Option<u64>> = Vec.filled(n, .None)
     for i in 0..n {
         for c in g.nodes[i].children {
-            if c < n { t.parent[c] = .Some(i) }
+            if c < n { parent[c] = .Some(i) }
         }
     }
-    // Parents before children.
-    let order: Vec<(u64, u64)> = []
+    // Parents before children, by how many nodes stand above each: walked up to the first node whose number is
+    // known, so a chain of thousands costs each of them one step.
+    let depth: Vec<u64> = Vec.filled(n, UNKNOWN_DEPTH)
     for i in 0..n {
-        let depth: u64 = 0
-        let up = t.parent[i]
+        let steps: u64 = 0
+        let known: u64 = 0
+        let up = Option.Some(i)
         while up is .Some(p) {
-            if depth == n { fail Unreadable { why: "node $i is its own ancestor" } }
-            depth += 1
-            up = t.parent[p]
+            if depth[p] != UNKNOWN_DEPTH { known = depth[p] + 1; break }
+            if steps == n { fail Unreadable { why: "node $i is its own ancestor" } }
+            steps += 1
+            up = parent[p]
         }
-        order.push((depth, i))
+        let at = i
+        while steps > 0 {
+            steps -= 1
+            depth[at] = known + steps
+            at = parent[at] ?? at
+        }
     }
+    let order: Vec<(u64, u64)> = [(depth[i], i) for i in 0..n]
     order.sort()
     let joints: std.Set<u64> = std.Set.new()
     for skin in g.skins {
@@ -528,10 +611,11 @@ priv fn GltfFile.tree(g: GltfFile) -> Tree fails { Unreadable } {
     }
     let names: std.Set<str> = std.Set.new()
     for (_, i) in order {
-        if t.parent[i] is .Some(p) {
+        if parent[i] is .Some(p) {
             let m = t.world[i]
             let up = t.world[p]
             t.world[i] = up.mul(m)
+            t.above[i] = if t.joint[p].is_some() { t.joint[p] } else { t.above[p] }
         }
         if !joints.contains(i) { continue }
         let at = t.world[i].w
@@ -539,8 +623,10 @@ priv fn GltfFile.tree(g: GltfFile) -> Tree fails { Unreadable } {
         if names.contains(name) { fail Unreadable { why: "two joints are named `$name`" } }
         names.insert(name.clone())
         t.joint[i] = .Some(t.skeleton.bones.len())
-        t.skeleton.bones.push(Bone { name, parent: t.joint_above(i), at: ig.math.vec3(at.x, at.y, at.z) })
+        t.skeleton.bones.push(Bone { name, parent: t.above[i], at: ig.math.vec3(at.x, at.y, at.z) })
     }
+    // A vertex names its joints in 16 bits.
+    if t.skeleton.bones.len() > 65535 { fail Unreadable { why: "${t.skeleton.bones.len()} joints (at most 65535)" } }
     t
 }
 
@@ -590,9 +676,9 @@ priv fn GltfFile.material(g: GltfFile, index: u64) -> MeshMaterial fails { Unrea
         occlusion_texture: g.image_of(m.occlusion_texture),
         metallic: pbr.metallic_factor.to_f32(),
         roughness: pbr.roughness_factor.to_f32(),
-        subsurface: m.extras.subsurface.to_f32().clamp(0.0, 1.0),
-        coat: m.extras.coat.to_f32().clamp(0.0, 1.0),
-        coat_roughness: if m.extras.coat_roughness is .Some(r) { r.to_f32().clamp(0.02, 1.0) } else { COAT_ROUGHNESS },
+        subsurface: m.extras.ours.subsurface.to_f32().clamp(0.0, 1.0),
+        coat: m.extras.ours.coat.to_f32().clamp(0.0, 1.0),
+        coat_roughness: if m.extras.ours.coat_roughness is .Some(r) { r.to_f32().clamp(0.02, 1.0) } else { COAT_ROUGHNESS },
         alpha_cutoff: match m.alpha_mode {
             "MASK" => .Some(m.alpha_cutoff.to_f32()),
             "BLEND" => .Some(0.5),
@@ -631,14 +717,15 @@ priv fn GltfFile.asset(g: GltfFile, bin: [u8]) -> MeshAsset fails { Unreadable }
                 for j in skin.joints { joints.push(tree.joint[j] ?? 0) }
             }
         }
-        for name in mesh.extras.target_names {
-            let .Some(offsets) = mesh.extras.joint_targets.get_view(name) else { continue }
+        let extras = mesh.extras.ours
+        for name in extras.target_names {
+            let .Some(offsets) = extras.joint_targets.get_view(name) else { continue }
             let k = asset.ensure_morph(name.clone())
             for j in mut asset.morphs[k].joints { j = ig.math.Vec3.ZERO }
             for i in 0..std.num.min(offsets.len(), joints.len()) { asset.morphs[k].joints[joints[i]] = triple(offsets[i])? }
         }
-        for name in mesh.extras.target_names { let _ = asset.ensure_morph(name.clone()) }
-        if mesh.extras.groom is .Some(groom) {
+        for name in extras.target_names { let _ = asset.ensure_morph(name.clone()) }
+        if extras.groom is .Some(groom) {
             if asset.groom.is_some() { fail Unreadable { why: "two meshes carry a groom" } }
             asset.groom = .Some(try { g.groom(bin, groom, joints)? } catch {
                 Unreadable { why } => fail Unreadable { why: "mesh node $n: groom: $why" }
@@ -648,9 +735,9 @@ priv fn GltfFile.asset(g: GltfFile, bin: [u8]) -> MeshAsset fails { Unreadable }
         // all, a scan, its vertices name joint 0 of none), and stands where its node does. Skinned meshes
         // are in bind space already.
         let place = if joints.is_empty() { tree.world[n] } else { Rigid.IDENTITY.to_mat4() }
-        let rigid = (tree.joint_above(n) ?? 0).to_u16()
+        let rigid = (tree.above[n] ?? 0).to_u16()
         for p in 0..mesh.primitives.len() {
-            try { g.primitive(bin, mesh.primitives[p], mesh.extras.target_names, joints, rigid, place, mut asset)? } catch {
+            try { g.primitive(bin, mesh.primitives[p], extras.target_names, joints, rigid, place, mut asset)? } catch {
                 Unreadable { why } => fail Unreadable { why: "mesh node $n, primitive $p: $why" }
             }
         }
@@ -660,8 +747,8 @@ priv fn GltfFile.asset(g: GltfFile, bin: [u8]) -> MeshAsset fails { Unreadable }
     }
     if asset.primitives.is_empty() { fail Unreadable { why: "no meshes" } }
     for mesh in g.meshes {
-        if mesh.extras.target_groups.is_empty() { continue }
-        mesh.extras.target_groups.for_each({ name, morphs => asset.groups.push(MorphGroup { name: name.clone(), morphs: morphs.clone() }) })
+        if mesh.extras.ours.target_groups.is_empty() { continue }
+        mesh.extras.ours.target_groups.for_each({ name, morphs => asset.groups.push(MorphGroup { name: name.clone(), morphs: morphs.clone() }) })
         asset.groups.sort_by({ a, b => a.name.cmp(b.name) })
         break
     }
@@ -723,13 +810,9 @@ priv fn GltfFile.primitive(
         let .Some(a) = p.targets[t].position else { continue }
         let k = asset.ensure_morph(if t < targets.len() { targets[t].clone() } else { "target$t" })
         while morphs.len() <= k { morphs.push([]) }
-        let by = g.points(bin, a)?
-        if by.len() != count { fail Unreadable { why: "target $t has ${by.len()} deltas for $count vertices" } }
-        morphs[k] = []
-        for v in 0..count {
-            if by[v] == ig.math.Vec3.ZERO { continue }
-            morphs[k].push(Moved { vertex: v.to_u32(), by: place.turn(by[v]) })
-        }
+        let has = g.accessor(a, 3)?.count
+        if has != count { fail Unreadable { why: "target $t has $has deltas for $count vertices" } }
+        morphs[k] = g.moved(bin, a, place)?
     }
     let material = if p.material is .Some(m) {
         if m >= g.materials.len() { fail Unreadable { why: "material $m missing" } }

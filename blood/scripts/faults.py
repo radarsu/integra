@@ -109,7 +109,7 @@ class Bench:
             os.symlink(os.path.join(ROOT, "..", "crates"), os.path.join(first, "..", "crates"))
             needed = sorted(closure(self.package), key=lambda p: p.dir)
             for p in needed:
-                shutil.copytree(os.path.join(SOURCE, p.dir), os.path.join(first, p.dir))
+                shutil.copytree(os.path.join(SOURCE, p.dir), os.path.join(first, p.dir), dirs_exist_ok=True)
             write(os.path.join(first, "package.lock"), locked(needed))
             write(os.path.join(first, "workspace.blood"),
                   "Workspace { members: [" + ", ".join(f'"{p.dir}"' for p in needed) + "] }\n")
@@ -289,7 +289,7 @@ with tempfile.TemporaryDirectory(prefix="blood-faults-") as TEMP:
     # One copy of the sources as they are now, whatever is written in the checkout while this runs.
     SOURCE = os.path.join(TEMP, "source")
     for p in packages.values():
-        shutil.copytree(os.path.join(ROOT, p.dir), os.path.join(SOURCE, p.dir), ignore=shutil.ignore_patterns(".blood"))
+        shutil.copytree(os.path.join(ROOT, p.dir), os.path.join(SOURCE, p.dir), ignore=shutil.ignore_patterns(".blood"), dirs_exist_ok=True)
     shutil.copy(os.path.join(ROOT, "package.lock"), SOURCE)
     # What tests read outside the packages, by the way they name it: from a copy, `..` is TEMP/PACKAGE.
     for name in ("integra", "shinobi-society"):

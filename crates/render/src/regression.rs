@@ -4,12 +4,15 @@
 
 use super::*;
 
+mod ask;
 mod clouds;
 mod ground;
 mod inset;
 mod kept;
+mod lobes;
 mod materials;
 mod meshes;
+mod occlusion;
 mod passes;
 mod restore;
 mod settings;
@@ -67,6 +70,14 @@ fn frame(models: &[ModelInstance]) -> Frame<'_> {
         tags: crate::Tags::NONE,
         handover: crate::Handover::NONE,
     }
+}
+
+/// The passes the last frame drew, in order, but the atmosphere's own (its tables, on `High`), which is
+/// the lighting's and no setting's.
+fn passes_but_the_air(renderer: &Renderer) -> Vec<&'static str> {
+    let passes: Vec<_> = renderer.frame_stats().passes.iter().map(|p| p.pass).collect();
+    assert_eq!(passes.first() == Some(&"air"), renderer.tier() >= Tier::High, "{passes:?}");
+    passes.into_iter().filter(|&p| p != "air").collect()
 }
 
 /// Every optional feature switched off (the cheapest settings there are).

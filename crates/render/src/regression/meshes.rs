@@ -138,6 +138,184 @@ fn an_impostor_stands_in_for_its_prop() {
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
 
+/// A texel an edge crosses holds less of the prop, not a darker prop: an impostor of slats an
+/// atlas texel or two wide, all edge, is as bright as they are.
+#[test]
+fn an_impostor_of_thin_slats_is_as_bright_as_they_are() {
+    let Some(mut renderer) = renderer(256) else { return };
+    let renderer = &mut renderer;
+    renderer.capture_errors();
+    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+    for i in 0..13 {
+        let data = mesh::cube();
+        let base = vertices.len() as u32;
+        let middle = (i as f32 - 6.0) * 0.1;
+        vertices.extend(data.vertices.iter().map(|v| {
+            let [x, y, z] = v.position;
+            MeshVertex::new([middle + x * 0.02, y * 0.6, z * 0.02], v.normal, [0.7, 0.7, 0.7])
+        }));
+        indices.extend(data.indices.iter().map(|&k| base + k as u32));
+    }
+    let slats = renderer.upload_mesh(&vertices, &indices, Shading::Plain);
+    let impostor = renderer.bake_impostor(&[slats]).expect("every tier bakes impostors");
+    let at = [placed(0.0, 1.0, 2.0)];
+    let mut draw = |mesh: Option<MeshId>| {
+        let batches = mesh.map(|mesh| MeshBatch::Transient { mesh, instances: &at });
+        renderer.render_image(&Frame { meshes: batches.as_slice(), ..frame(&[]) }).expect("draws")
+    };
+    let (sky, meshed, carded) = (draw(None), draw(Some(slats)), draw(Some(impostor)));
+    let (mesh, card, pixels) = brightness_of_both(&sky, &meshed, &carded);
+    assert!(pixels > 2000, "{pixels}");
+    assert!((card / mesh - 1.0).abs() < 0.1, "the slats are {mesh}, their impostor {card}");
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// The mean brightness of two pictures over the pixels both show something else than `sky` in, and
+/// how many those are.
+fn brightness_of_both(sky: &[u8], a: &[u8], b: &[u8]) -> (f32, f32, usize) {
+    let shown = |image: &[u8], i: usize| (0..3).any(|c| image[i + c].abs_diff(sky[i + c]) > 8);
+    let both: Vec<usize> = (0..sky.len()).step_by(4).filter(|&i| shown(a, i) && shown(b, i)).collect();
+    let mean = |image: &[u8]| {
+        both.iter().map(|&i| image[i..i + 3].iter().map(|&c| f32::from(c)).sum::<f32>()).sum::<f32>()
+            / (both.len() * 3) as f32
+    };
+    (mean(a), mean(b), both.len())
+}
+
+/// A crown: `cards` of leaves all over a ball, each across its own way out of it.
+fn crown(renderer: &mut Renderer, cards: u32) -> MeshId {
+    let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+    for k in 0..cards {
+        let (y, turn) = (1.0 - (2 * k + 1) as f32 / cards as f32, k as f32 * 2.399_963);
+        let ring = (1.0 - y * y).sqrt();
+        let (c, s) = (turn.cos(), turn.sin());
+        let base = vertices.len() as u32;
+        for (u, v) in [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+            let (across, up) = ((u - 0.5) * 0.5, (v - 0.5) * 0.5);
+            let position = [0.6 * ring * c - s * across, 0.6 * y + up, 0.6 * ring * s + c * across];
+            vertices.push(MeshVertex {
+                params: [u + k as f32, v, 0.0],
+                ..MeshVertex::new(position, [ring * c, y, ring * s], [0.25, 0.3, 0.1])
+            });
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+    }
+    renderer.upload_mesh(&vertices, &indices, Shading::Foliage)
+}
+
+/// Where a [`crown`] is shown: beside what the camera looks at, for no leaf shows in the way of
+/// that, and as many pixels wide as its impostor's frames have texels, for leaves swell with a pixel.
+fn beside() -> [MeshInstance; 1] {
+    let mut at = placed(3.0, 2.0, -5.0);
+    for axis in 0..3 {
+        at.transform[axis][axis] = 1.6;
+    }
+    [at]
+}
+
+/// A bake is of the prop alone: whatever was drawn before it, or nothing yet, and however the
+/// scene's own edges are drawn, leaves are cut out of their cards where they end.
+#[test]
+fn an_impostor_is_baked_the_same_whenever_it_is() {
+    for msaa in [false, true] {
+        let Some(mut renderer) = renderer(256) else { return };
+        let renderer = &mut renderer;
+        renderer.capture_errors();
+        pollster::block_on(renderer.set_settings(Settings { msaa, ..renderer.settings() }));
+        // (Few enough that the sky shows between them.)
+        let leaves = crown(renderer, 14);
+        let at = beside();
+        let first = renderer.bake_impostor(&[leaves]).expect("every tier bakes impostors");
+        let mut pictures = Vec::new();
+        for mesh in [None, Some(leaves), Some(first)] {
+            let batches = mesh.map(|mesh| MeshBatch::Transient { mesh, instances: &at });
+            pictures.push(renderer.render_image(&Frame { meshes: batches.as_slice(), ..frame(&[]) }).expect("draws"));
+        }
+        let later = renderer.bake_impostor(&[leaves]).expect("every tier bakes impostors");
+        let batches = [MeshBatch::Transient { mesh: later, instances: &at }];
+        let again = renderer.render_image(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws");
+        assert!(again == pictures[2], "baked before the first frame and after some, multisampled {msaa}");
+        let ratio = mean_difference(&pictures[2], &pictures[0]) / mean_difference(&pictures[1], &pictures[0]);
+        // (Where edges are not multisampled, a pixel half the frames show a leaf in is all leaf.)
+        assert!(!msaa || (0.8..1.3).contains(&ratio), "the impostor shows {ratio} of its leaves");
+        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+    }
+}
+
+/// Leaves pass light on, and so does what stands in for them, and for nothing else: against the
+/// sun, where a tree is lit by little else, its impostor's crown is as bright as its cards and its
+/// trunk as dark as its trunk.
+#[test]
+fn an_impostor_of_leaves_passes_light_on_as_they_do() {
+    let Some(mut renderer) = renderer(256) else { return };
+    let renderer = &mut renderer;
+    renderer.capture_errors();
+    let leaves = crown(renderer, 90);
+    let data = mesh::cube();
+    let post = data.vertices.iter().map(|v| {
+        let [x, y, z] = v.position;
+        MeshVertex::new([x * 0.3, y * 0.8 - 1.2, z * 0.3], v.normal, [0.25, 0.3, 0.1])
+    });
+    let indices: Vec<u32> = data.indices.iter().map(|&i| u32::from(i)).collect();
+    let trunk = renderer.upload_mesh(&post.collect::<Vec<_>>(), &indices, Shading::Bark);
+    let impostor = renderer.bake_impostor(&[leaves, trunk]).expect("every tier bakes impostors");
+    let at = beside();
+    let mut draw = |mesh: Option<MeshId>| {
+        let batches = mesh.map(|mesh| MeshBatch::Transient { mesh, instances: &at });
+        let lighting = Lighting::daylight([0.1, 0.35, -0.93]);
+        renderer.render_image(&Frame { meshes: batches.as_slice(), lighting, ..frame(&[]) }).expect("draws")
+    };
+    let (sky, carded) = (draw(None), draw(Some(impostor)));
+    // (A trunk's own edges are half sky, a frame's texel wide.)
+    for (part, name, least, within) in [(leaves, "leaves", 2000, 0.12), (trunk, "trunk", 1000, 0.35)] {
+        let (mesh, card, pixels) = brightness_of_both(&sky, &draw(Some(part)), &carded);
+        assert!(pixels > least, "{pixels}");
+        assert!((card / mesh - 1.0).abs() < within, "the {name}: {mesh}, their impostor's: {card}");
+    }
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// An impostor's normals are the prop's whichever side it is seen from: a ball turned about looks
+/// as it did, though the directions it is baked from lie on every side of the code its normals are
+/// kept in.
+#[test]
+fn an_impostor_is_lit_as_its_prop_from_every_side() {
+    let Some(mut renderer) = renderer(128) else { return };
+    let renderer = &mut renderer;
+    renderer.capture_errors();
+    let data = mesh::sphere(24, 32);
+    let vertices: Vec<MeshVertex> =
+        data.vertices.iter().map(|v| MeshVertex::new(v.position, v.normal, [0.5; 3])).collect();
+    let indices: Vec<u32> = data.indices.iter().map(|&i| u32::from(i)).collect();
+    let ball = renderer.upload_mesh(&vertices, &indices, Shading::Plain);
+    let impostor = renderer.bake_impostor(&[ball]).expect("every tier bakes impostors");
+    let mut draw = |mesh: MeshId, turn: f32| {
+        let mut at = [placed(0.0, 1.0, 0.0)];
+        let (s, c) = turn.sin_cos();
+        at[0].transform[0] = [c, 0.0, -s, 0.0];
+        at[0].transform[2] = [s, 0.0, c, 0.0];
+        let batches = [MeshBatch::Transient { mesh, instances: &at }];
+        renderer.render_image(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws")
+    };
+    for eighth in 0..8 {
+        let turn = eighth as f32 * std::f32::consts::FRAC_PI_4;
+        let (meshed, carded) = (draw(ball, turn), draw(impostor, turn));
+        // Within the ball's outline, where both are drawn whole.
+        let mut worst = 0;
+        for y in 0..128i32 {
+            for x in 0..128i32 {
+                let inside = (x - 64).pow(2) + (y - 64).pow(2) < 16 * 16;
+                let i = ((y * 128 + x) * 4) as usize;
+                if inside {
+                    worst = (0..3).map(|c| meshed[i + c].abs_diff(carded[i + c])).fold(worst, u8::max);
+                }
+            }
+        }
+        assert!(worst < 40, "turned {eighth} eighths, a pixel of the ball is {worst} off");
+    }
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
 /// What is let go is destroyed (gpu.rs), and the frames after draw without it: placements grown
 /// and merged anew, a set released, an impostor and its prop removed, a model released and the
 /// targets made anew at another size, each followed by frames that must not name what went.

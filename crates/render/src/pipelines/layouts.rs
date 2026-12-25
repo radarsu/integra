@@ -207,8 +207,8 @@ pub(crate) fn create_layouts(device: &wgpu::Device, tier: Tier) -> Layouts {
         volumes: (tier >= Tier::High).then(|| std::sync::Arc::new(crate::volume::layouts(device))),
         tags: (tier >= Tier::High).then(|| std::sync::Arc::new(crate::tags::layouts(device))),
         vfx_compute: (tier >= Tier::High).then(|| {
-            let (sim, looks) = crate::vfx_sim::layouts(device);
-            VfxComputeLayouts { emit: crate::vfx_emit::layout(device), sim, looks }
+            let [sim, counters, looks] = crate::vfx_sim::layouts(device);
+            VfxComputeLayouts { emit: crate::vfx_emit::layout(device), sim, counters, looks }
         }),
     }
 }

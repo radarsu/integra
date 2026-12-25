@@ -73,7 +73,11 @@ pub enum Event {
     /// body never says who sent it. `body` is opaque to everything but the game (at most
     /// [`Message::MAX_LEN`](crate::Message::MAX_LEN) bytes). A message is delivered in the
     /// destination's next tick, and is recorded and replayed like any other input.
-    Message { from: String, body: Vec<u8> },
+    Message {
+        from: String,
+        #[serde(with = "crate::bytes")]
+        body: Vec<u8>,
+    },
     /// What time the driver says it is: `unix` is whole seconds since the Unix epoch, UTC.
     ///
     /// A driver with a clock (a server) sends it on every partition's first tick and then once a
@@ -240,7 +244,7 @@ impl std::str::FromStr for Record {
 
 impl Serialize for Record {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        if s.is_human_readable() { s.serialize_str(&self.to_string()) } else { self.0.serialize(s) }
+        if s.is_human_readable() { s.serialize_str(&self.to_string()) } else { crate::bytes::serialize(&self.0, s) }
     }
 }
 
@@ -249,7 +253,7 @@ impl<'de> Deserialize<'de> for Record {
         if d.is_human_readable() {
             String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
         } else {
-            let bytes = Vec::<u8>::deserialize(d)?;
+            let bytes = crate::bytes::deserialize(d)?;
             if bytes.len() > Record::MAX_LEN {
                 return Err(serde::de::Error::custom(format!("a record is at most {} bytes", Record::MAX_LEN)));
             }

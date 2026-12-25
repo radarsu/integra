@@ -8,19 +8,21 @@
 //!   [`IMPOSTOR_FRAMES`] × [`IMPOSTOR_FRAMES`] directions on a hemi-octahedral grid above the
 //!   horizon, orthographically, each frame [`IMPOSTOR_FRAME_TEXELS`] square, on the GPU. Its
 //!   fragments write what the atlas keeps instead of light (`baking()`, static_mesh.wgsl): one
-//!   texture of albedo and coverage, one of the normal (octahedral), the depth across the prop's
-//!   bounding sphere and the baked occlusion. [`IMPOSTOR_LEVELS`] levels each, coverage-weighted
-//!   (impostor_mips.wgsl), one render pass a level (`mipmaps.rs`), so WebGL2 bakes them too. What
-//!   it takes on the GPU is [`IMPOSTOR_BYTES`] per impostor; the bake's own views are made with the
-//!   first impostor, and nothing before it. Its pipelines are the world's, compiled with its passes
-//!   (`pipelines.rs`), so a bake waits for those
-//!   ([`Renderer::world_ready`](crate::Renderer::world_ready)).
+//!   texture of albedo and coverage, one of the normal (octahedral, as the frame sees it, so that
+//!   the code's fold is never in what it shows), the depth across the prop's bounding sphere and
+//!   the baked occlusion with whether it is a leaf's, both empty where no prop is and so weighed by
+//!   coverage.
+//!   [`IMPOSTOR_LEVELS`] levels each (impostor_mips.wgsl), one render pass a level
+//!   (`mipmaps.rs`), so WebGL2 bakes them too. What it takes on the GPU is [`IMPOSTOR_BYTES`] per
+//!   impostor; the bake's own views are made with the first impostor, and nothing before it. Its
+//!   pipelines are the world's, compiled with its passes (`pipelines.rs`), so a bake waits for
+//!   those ([`Renderer::world_ready`](crate::Renderer::world_ready)).
 //! - **The draw** (impostor.wgsl) is a static mesh like any other ([`Shading::Impostor`]): its
 //!   instances are the prop's own ([`MeshInstance`]: the same transforms), retained or transient,
 //!   culled per view (on the GPU at `High`, `cull.rs`), into the shadow cascades, the prepass and
 //!   the scene. Each card faces the view, blends the four frames nearest the direction it is seen
-//!   from, writes the depth its frames give, and is lit as any surface is (sun, sky, its shadow,
-//!   the atmosphere).
+//!   from, read at the level whose texels are a pixel wide, writes the depth its frames give, and
+//!   is lit as any surface is (sun, sky, its shadow, the atmosphere), its leaves as leaves are.
 //! - **The hand-over.** An instance's [`MeshInstance::dissolved`] share dissolves its meshes
 //!   through an ordered dither, and an impostor instance through the complement of the same
 //!   dither: a caller fading a prop out of its meshes by `s` and into its impostor by `1 - s`

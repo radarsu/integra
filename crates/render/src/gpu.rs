@@ -902,11 +902,15 @@ pub(crate) mod software {
     }
 }
 
-/// A test's device as an adapter with little to give would open it: what a storage binding may
-/// hold, cut for the devices this thread opens while [`tight::Storage`] is held.
+/// A test's device as an adapter with little to give would open it: at `High` no more than every
+/// WebGPU device has, so that what asks for more fails here and not on the GPUs that have no more,
+/// and what a storage binding may hold cut for the devices this thread opens while
+/// [`tight::Storage`] is held.
 #[cfg(test)]
 pub(crate) mod tight {
     use std::cell::Cell;
+
+    use crate::tier::Tier;
 
     thread_local! {
         static STORAGE: Cell<u64> = const { Cell::new(u64::MAX) };
@@ -928,7 +932,8 @@ pub(crate) mod tight {
         }
     }
 
-    pub(crate) fn limits(limits: wgpu::Limits) -> wgpu::Limits {
+    pub(crate) fn limits(limits: wgpu::Limits, tier: Tier) -> wgpu::Limits {
+        let limits = if tier >= Tier::High { wgpu::Limits::default() } else { limits };
         let max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(STORAGE.get());
         wgpu::Limits { max_storage_buffer_binding_size, ..limits }
     }
@@ -940,7 +945,7 @@ pub(crate) async fn open_device(
     // The adapter's real limits: bigger shadow maps and targets where the GPU allows them.
     let limits = adapter.limits();
     #[cfg(test)]
-    let limits = tight::limits(limits);
+    let limits = tight::limits(limits, Tier::of(adapter));
     #[cfg(not(target_arch = "wasm32"))]
     let cache_feature = wgpu::Features::PIPELINE_CACHE;
     #[cfg(target_arch = "wasm32")]

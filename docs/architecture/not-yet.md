@@ -13,16 +13,20 @@ What the engine leaves out on purpose for now, and what each would take.
   acknowledged (up to `INPUT_REDUNDANCY` and `MAX_CLIENT_DATAGRAM` bytes). Still to
   do: no QUIC for native clients beyond `integra netcheck --webtransport`, and a redirect to
   another node uses the WebSocket unless that node serves the page's origin.
-- **Bandwidth:** deltas reference unchanged sections and component rows in a baseline the client
-  holds: the last state sent over a WebSocket, or the newest one it acknowledged over WebTransport
-  (`Baseline::Acknowledged`), kept until a newer one still among the last `BASELINES` is
-  acknowledged, so late acknowledgements cost bigger deltas, never whole states. LZ4 follows when
-  it shrinks the payload. XOR-with-baseline and byte-plane transposition of changed rows were
-  measured and lost on the game's states: the dominant literal is Shinobi Society's
-  lag-compensation ring, and few rows change per state. Acknowledged baselines cost about twice the
-  bytes of in-order ones on a lossy link. Shinobi Society's bandwidth bench and
+- **Bandwidth:** a state goes as how its fields differ from a baseline the client holds (the last
+  state sent over a WebSocket, or the newest one it acknowledged over WebTransport,
+  `Baseline::Acknowledged`, kept until a newer one still among the last `BASELINES` is
+  acknowledged, so late acknowledgements cost bigger deltas, never whole states), entropy coded with
+  contexts that learn (*One tick on the server*). Two thirds of what is left is the low bits of
+  floats, which nothing lossless takes away. Measured on the game's states and left out: the
+  first bits below a number's leading one coded too (1 to 2%), two speeds of learning, a prediction
+  of each word from the two states before (12% in the village, 7% in a fight, for a second baseline
+  at both ends), a dictionary trained for zstd (half again as large as the fields coded), XOR with
+  the baseline and byte planes under LZ4 (larger than plain LZ4). Acknowledged baselines cost about
+  twice the bytes of in-order ones on a lossy link. Shinobi Society's bandwidth bench and
   `integra netcheck --webtransport` measure both. AOI changes and lossy quantization still need
-  explicit visibility and prediction policies.
+  explicit visibility and prediction policies: a client replays its own shinobi from the state's
+  exact bits.
 - **Smarter hiding:** views hide what is out of sight and redact players out of sight to their
   components registered `View::Always`, and what is only to be shown is a signal that spawns
   nothing ([*The one contract*](../../ARCHITECTURE.md#the-one-contract)), but entity ids and `next_sequence` still show that *something*
@@ -43,16 +47,14 @@ What the engine leaves out on purpose for now, and what each would take.
   players are in it (today they are signed out, or the move waits for a calm moment), and
   interest management inside one (a world is stepped and viewed whole, so a partition's size is
   bounded by what one thread steps in a tick).
-- **Sparse queries:** component payloads append without shifting. A bounded direct row index
-  handles local IDs; distant IDs use sparse pages. Unsorted columns produce a cached canonical
-  read view, adopted by mutable iteration, so snapshots and queries retain ascending entity
-  order. Query plans cache row intersections, compress regular intersections into strided runs,
-  and invalidate on membership or layout changes, independently of value stamps. Dense overlaps
-  still zip slices. These caches trade memory and first-query work for repeated traversal speed;
-  a canonical view duplicates an unsorted column until its next write. Bevy's archetype tables
+- **Sparse queries:** a component that comes late is appended and put in order of id when the step
+  ends, not at once ([*One tick on the server*](server-tick.md)). Where the rows of a join meet is
+  found from the columns' bitmaps, a word of 64 ids at a time; the Rust keeps what it found until
+  the rows of either column are others (0.8 ns a pair against 1.0 finding them each time), Blood finds
+  them each time. Dense overlaps still zip slices. Bevy's archetype tables
   can stream sparse read joins without gathers; native read reductions are near parity rather
   than a universal performance lead. `ecs.read_join_*`, `ecs.mutate_join_sparse_10k`,
-  `ecs.lookup_irregular_*` and `ecs.attach_status_*` cover the previously missing cases.
+  `ecs.lookup_irregular_*` and `ecs.attach_status_*` cover the cases.
 - **Parallelism:** systems run serially within a world. A parallel scheduler must stay
   observationally identical to the serial order. Hosted partitions step side by side, and their
   clients' views are built over cores, every partition's at once and the work inside one split

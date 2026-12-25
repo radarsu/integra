@@ -53,6 +53,40 @@ priv struct Above {
     allowed: u64 = 0
 }
 
+/// Whether what is painted within the two is painted alike: to the bit, and nothing starts over.
+priv fn Above.same(a: Above, b: Above) -> bool {
+    let at = same_bits(a.origin.x, b.origin.x) && same_bits(a.origin.y, b.origin.y)
+        && same_bits(a.landed.x, b.landed.x) && same_bits(a.landed.y, b.landed.y)
+    at && same_bits(a.opacity, b.opacity) && same_bits(a.shown, b.shown) && !a.restart && !b.restart
+}
+@inline priv fn same_bits(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() }
+
+/// What the piece, or the node of the spines, being painted comes to.
+@derive(Default)
+priv struct Painting {
+    quads: Vec<Quad> = []
+    warnings: Vec<str> = []
+    /// The shelves of the atlas it draws from, by their first row.
+    shelves: Vec<u32> = []
+    /// It would come out the same next frame, and move nothing on.
+    rests: bool = false
+    /// A node in it was shown last frame if this is the last one it was painted shown in: last frame, or the frame a
+    /// piece was painted in that stood as it was until now.
+    before: u64 = 0
+    /// Where the next node it reports was among the last frame's.
+    reported: u64 = 0
+}
+
+/// Starts on the next piece or node.
+priv fn Painting.begin(mut p: Painting, before: u64, reported: u64, rests: bool) {
+    p.quads.clear()
+    p.warnings.clear()
+    p.shelves.clear()
+    p.rests = rests
+    p.before = before
+    p.reported = reported
+}
+
 /// Less opaque than this is not shown.
 priv const SEEN: f32 = 0.002
 
@@ -83,21 +117,102 @@ priv struct Pose {
     flash: f32
 }
 
+/// How near what it eases to a share (an opacity, a bar's fill) is there: a fraction of what a screen's 8 bits tell
+/// apart, or of a pixel. Easing on would take it closer without end, and what never comes to rest is painted every
+/// frame.
+priv const THERE: f32 = 1e-4
+
+/// `state` on its way to `target`, `tau` seconds being the time constant.
 priv fn moved_to(state: f32, target: f32, tau: f32, dt: f32) -> f32 {
-    if tau <= 0.0 { target } else { state + (target - state) * ig.math.approach(dt, tau) }
+    if tau <= 0.0 || state == target { return target }
+    let on = state + (target - state) * ig.math.approach(dt, tau)
+    if (target - on).abs() < THERE { target } else { on }
+}
+
+/// Paints the frame: the pieces that changed, or have not come to rest, and what is over them.
+priv fn paint(mut k: Kept, s: Scene) {
+    let last = std.mem.take(mut k.pieces.spined)
+    paint_spine(mut k, s, 0, .{})
+    k.pieces.told = k.pieces.told || k.pieces.spined != last
+}
+
+priv fn paint_spine(mut k: Kept, s: Scene, i: u64, above: Above) {
+    let spine = std.mem.replace(mut k.pieces.spines[i], Spine { node: 0 })
+    k.now.begin(k.frames - 1, spine.report, true)
+    let report = k.row_of_nodes.len
+    let under = paint_node(mut k, s, spine.node, above)
+    let last = if spine.shown + 1 == k.frames { spine.quads } else { Run {} }
+    spine.quads = put_quads(mut k.row, mut k.paint.quads, last, k.now.quads)
+    spine.report = report
+    spine.shown = k.frames
+    k.pieces.spined.append_move(std.mem.take(mut k.now.warnings))
+    if under is .Some(within) {
+        for part in spine.parts {
+            match part { .Spine(at) => paint_spine(mut k, s, at, within), .Piece(at) => paint_piece(mut k, s, at, within) }
+        }
+    }
+    k.pieces.spines[i] = spine
+}
+
+/// Paints piece `i`, or leaves it as it stands.
+priv fn paint_piece(mut k: Kept, s: Scene, i: u64, above: Above) {
+    let was = k.pieces.all[i].shown + 1 == k.frames
+    k.pieces.all[i].shown = k.frames
+    if was && stands(k.pieces.all[i], k.pictured, above) {
+        let (quads, reports) = (k.pieces.all[i].quads, k.pieces.all[i].reports)
+        k.pieces.all[i].quads = keep_quads(mut k.row, mut k.paint.quads, quads)
+        k.pieces.all[i].reports = keep_reports(mut k.row_of_nodes, mut k.report.nodes, reports)
+        for y in k.pieces.all[i].shelves { k.atlas.touch(y) }
+        return
+    }
+    let piece = std.mem.take(mut k.pieces.all[i])
+    k.now.begin(if was { piece.painted } else { k.frames - 1 }, piece.reports.from, !piece.shared)
+    let reported = k.row_of_nodes.len
+    let at = piece.nodes.from
+    while at < piece.nodes.to {
+        paint_tree(mut k, s, at, above)
+        at = s.doc.nodes[at].end
+    }
+    piece.quads = put_quads(mut k.row, mut k.paint.quads, if was { piece.quads } else { Run {} }, k.now.quads)
+    piece.reports = .{ from: reported, to: k.row_of_nodes.len }
+    piece.above = above
+    piece.painted = k.frames
+    piece.pictured = k.pictured
+    piece.rests = k.now.rests
+    piece.stale = false
+    std.mem.swap(mut piece.shelves, mut k.now.shelves)
+    k.pieces.told = k.pieces.told || piece.warnings != k.now.warnings
+    std.mem.swap(mut piece.warnings, mut k.now.warnings)
+    k.pieces.all[i] = piece
+}
+
+/// Whether it would be painted again as the last frame shows it.
+@inline(always)
+priv fn stands(p: Piece, pictured: u64, above: Above) -> bool {
+    p.rests && !p.stale && p.pictured == pictured && p.above.same(above)
 }
 
 /// Paints node `at` and what is under it.
-priv fn paint(mut k: Kept, s: Scene, at: u64, above: Above) {
+priv fn paint_tree(mut k: Kept, s: Scene, at: u64, above: Above) {
+    let under = paint_node(mut k, s, at, above) ?? return
+    let child = at + 1
+    while child < s.doc.nodes[at].end {
+        paint_tree(mut k, s, child, under)
+        child = s.doc.nodes[child].end
+    }
+}
+
+/// Paints node `at`: what is under it is painted within what is returned (none: nothing is).
+priv fn paint_node(mut k: Kept, s: Scene, at: u64, above: Above) -> Option<Above> {
     let node = s.doc.nodes[at]
     let spec = node.spec
     // Out of the layout (`present` false), unless it is leaving and not gone yet.
-    let present = if spec.present is .Some(c) { holds_in(c, s, mut k.report.warnings) } else { true }
-    if spec.style.display == .None || !(present || k.states[node.state].staying) { return }
-    let laid = if k.laid is .Some(l) { l.tree.placed(at) } else { return }
+    let present = if spec.present is .Some(c) { holds_in(c, s, mut k.now.warnings) } else { true }
+    if spec.style.display == .None || !(present || k.states[node.state].staying) { return .None }
+    let laid = if k.laid is .Some(l) { l.tree.placed(at) } else { return .None }
     let state = k.states[node.state]
-    let read = read_of(spec, s, mut k.report.warnings)
-    state.placed = placement(spec, state, above.shown * read.target > 0.0, s, mut k.report.warnings)
+    let read = read_of(spec, s, mut k.now.warnings)
+    state.placed = placement(spec, state, above.shown * read.target > 0.0, s, mut k.now.warnings)
     let rect = put(spec, laid, above.origin, state.placed, s)
     let landed = put(spec, laid, above.landed, state.placed, s)
     // A label goes where it was placed this frame, from its parent's top left (or nowhere).
@@ -113,7 +228,7 @@ priv fn paint(mut k: Kept, s: Scene, at: u64, above: Above) {
     let flash_starts = state.step(read, spec, s.dt)
     // An optional label with no room is drawn nowhere, as though hidden.
     let shown = if left_out { 0.0 } else { above.shown * read.target }
-    let entrance = state.enter(spec.enter, shown, restart, k.frames, s.dt)
+    let entrance = state.enter(spec.enter, shown, state.shown_in == k.now.before && !restart, s.dt)
     if shown > SEEN { state.shown_in = k.frames }
     k.states[node.state] = state
     // A leaving: how far gone (it gathers speed as it goes).
@@ -122,6 +237,10 @@ priv fn paint(mut k: Kept, s: Scene, at: u64, above: Above) {
         0.55 + 0.45 * (0.5 + 0.5 * ig.math.cos(std.f32.TAU * spec.pulse_rate * k.clock))
     } else { 1.0 }
     let opacity = if left_out { 0.0 } else { above.opacity * state.opacity * pulse * entrance.faded * (1.0 - gone) }
+    // Hidden and faded out: nothing it does shows, and an entrance starts over when it does.
+    let hidden = above.opacity * state.opacity == 0.0
+    k.now.rests = k.now.rests && present && state.rests(read, spec) && (!read.pulsing || hidden)
+        && (entrance.over || (hidden && shown <= SEEN))
     if spec.sound is .Some(sound) && shown > SEEN && (if sound.on == .Enter { entrance.shows } else { flash_starts }) {
         k.paint.sounds.push(Sound { event: sound.event.clone(), volume: sound.volume, node: node.key.clone() })
     }
@@ -137,7 +256,7 @@ priv fn paint(mut k: Kept, s: Scene, at: u64, above: Above) {
         rect.y += leave.to[1] * gone * gone * s.scale
     }
     let allowed = above.allowed | node.may_cover
-    let before = k.paint.quads.len()
+    let before = k.now.quads.len()
     if opacity > SEEN {
         let filled = entrance.moved.min(1.0)
         draw(mut k, s, at, .{
@@ -145,24 +264,22 @@ priv fn paint(mut k: Kept, s: Scene, at: u64, above: Above) {
             climbs_to: state.target * filled, glint: state.glint, flash: state.flash,
         })
     }
-    if k.paint.quads.len() > before && shown > SEEN {
+    if k.now.quads.len() > before && shown > SEEN {
         // What it covers: its rectangle as grown; a text growing in, its glyphs as grown (they grow about its
         // rectangle's centre, and seldom fill it).
-        let drawn = if spec.kind == .Text && grow != 1.0 { bounds(k.paint.quads[before..]) } else { rect.grown(grow) }
-        check_place(node.key, drawn, allowed, k.zones, s, mut k.report.warnings)
+        let drawn = if spec.kind == .Text && grow != 1.0 { bounds(k.now.quads[before..]) } else { rect.grown(grow) }
+        check_place(node.key, drawn, allowed, k.zones, s, mut k.now.warnings)
     }
-    if spec.id is .Some(id) { report_node(mut k, id, landed, opacity) }
+    if spec.id is .Some(id) {
+        report_node(mut k.row_of_nodes, mut k.report.nodes, k.now.reported, id, landed, opacity)
+        k.now.reported += 1
+    }
     // What is under a text is not laid out.
-    if node.text is .Some(_) { return }
-    let under = Above {
+    if node.text is .Some(_) { return .None }
+    .Some(.{
         origin: ig.math.vec2(rect.x, rect.y), landed: ig.math.vec2(landed.x, landed.y), opacity, shown, restart,
         allowed,
-    }
-    let child = at + 1
-    while child < node.end {
-        paint(mut k, s, child, under)
-        child = s.doc.nodes[child].end
-    }
+    })
 }
 
 /// The opacity a node of `spec` is to have this frame, by its `opacity` and `visible`.
@@ -263,17 +380,24 @@ priv fn NodeState.step(mut state: NodeState, read: Read, spec: NodeSpec, dt: f32
     starts
 }
 
-/// How far in an entrance is (`moved`, past 1 while `back` overshoots), how faded in, and whether this is the
-/// first frame it shows its node (its sound's).
-@derive(Copy)
-priv struct Entrance { moved: f32 = 1.0, faded: f32 = 1.0, shows: bool = false }
+/// Whether another step towards the same would leave it as it is.
+priv fn NodeState.rests(state: NodeState, read: Read, spec: NodeSpec) -> bool {
+    let there = state.opacity == read.target && state.value == read.value && state.flash == 0.0
+    let trails = spec.trail is .Some(_) && state.trail != state.value
+    let climbs = if spec.rise is .Some(rise) { state.glint != 0.0 || state.rose < rise.glint.fade } else { false }
+    there && !trails && !climbs
+}
 
-priv fn NodeState.enter(
-    mut state: NodeState, enter: Option<Enter>, shown: f32, restart: bool, frame: u64, dt: f32,
-) -> Entrance {
+/// How far in an entrance is (`moved`, past 1 while `back` overshoots), how faded in, whether it is over, and
+/// whether this is the first frame it shows its node (its sound's).
+@derive(Copy)
+priv struct Entrance { moved: f32 = 1.0, faded: f32 = 1.0, over: bool = true, shows: bool = false }
+
+/// Runs the node's entrance on, `was` it on screen last frame or not.
+priv fn NodeState.enter(mut state: NodeState, enter: Option<Enter>, shown: f32, was: bool, dt: f32) -> Entrance {
     let .Some(e) = enter else { return .{} }
     // It comes into view: shown where it was not, or started over (`reset`).
-    if shown > SEEN && (state.shown_in + 1 != frame || restart) {
+    if shown > SEEN && !was {
         state.entered = 0.0
         state.entrance_shown = false
     } else { state.entered += dt }
@@ -283,21 +407,8 @@ priv fn NodeState.enter(
     state.entrance_shown = state.entrance_shown || shows
     .{
         moved: e.curve.at(t), faded: if !started { 0.0 } else if e.fade { 1.0 - (1.0 - t) * (1.0 - t) } else { 1.0 },
-        shows,
+        over: started && t == 1.0, shows,
     }
-}
-
-/// Reports the node `id`, written over last frame's report of it where that is in the same place.
-priv fn report_node(mut k: Kept, id: str, rect: Rect, opacity: f32) {
-    let i = k.reported
-    k.reported += 1
-    if i < k.report.nodes.len() && k.report.nodes[i].id == id {
-        k.report.nodes[i].rect = rect
-        k.report.nodes[i].opacity = opacity
-        return
-    }
-    k.report.nodes.truncate(i)
-    k.report.nodes.push(NodeReport { id: id.clone(), rect, opacity })
 }
 
 priv fn check_place(key: str, r: Rect, allowed: u64, zones: [Rect], s: Scene, mut warnings: Vec<str>) {

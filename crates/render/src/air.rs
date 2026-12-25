@@ -531,13 +531,22 @@ impl AirTables {
     }
 
     /// Compute what `plan` asks for, before the scene reads it.
-    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, plan: &AirPlan, frame: &FrameAir) {
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &AirPlan,
+        frame: &FrameAir,
+        profiler: &crate::timing::Profiler,
+    ) {
         if !(plan.tables || plan.sky || plan.aerial || plan.volume) {
             return;
         }
         let pipes = self.pipelines();
-        let mut pass =
-            encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("air"), timestamp_writes: None });
+        let stamp = profiler.pass("air");
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("air"),
+            timestamp_writes: stamp.as_ref().map(crate::timing::Stamp::compute),
+        });
         pass.set_bind_group(0, &frame.scene_group, &[]);
         let mut run = |pipeline: &wgpu::ComputePipeline, group: &wgpu::BindGroup, size: [u32; 2]| {
             pass.set_pipeline(pipeline);

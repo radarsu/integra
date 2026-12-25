@@ -39,17 +39,16 @@ impl Pose {
     /// frame, it allocates nothing).
     pub fn bone_transforms_into(&self, skeleton: &Skeleton, world: &mut Vec<Rigid>) {
         world.clear();
+        // Most bones hang from the one before them: it is kept at hand, not read back.
+        let mut last = Rigid::IDENTITY;
         for (i, bone) in skeleton.bones.iter().enumerate() {
             let rotation = self.rotations.get(i).copied().unwrap_or(Quat::IDENTITY);
-            let transform = match bone.parent {
-                Some(p) => {
-                    let parent = world[p];
-                    let local = Rigid::new(rotation, bone.at - skeleton.bones[p].at);
-                    parent.then(&local)
-                }
+            last = match bone.parent {
+                Some(p) => (if p + 1 == i { last } else { world[p] })
+                    .then(&Rigid::new(rotation, bone.at - skeleton.bones[p].at)),
                 None => Rigid::new(rotation, bone.at + self.root_offset),
             };
-            world.push(transform);
+            world.push(last);
         }
     }
 

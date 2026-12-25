@@ -207,6 +207,8 @@ impl Column<'_> {
     fn run_top(&self, mut j: i32) -> f32 {
         let s = self.base.config.voxel;
         let high = self.highest();
+        // Under the map it is solid all the way.
+        j = j.max(self.base.extent.min[1] - 1);
         loop {
             let f = fill(self.voxel(j));
             if f < FULL || j >= high || fill(self.voxel(j + 1)) == 0 {
@@ -220,8 +222,8 @@ impl Column<'_> {
     /// beyond the range: what lies further is not asked about).
     pub fn runs(&self, y0: f32, y1: f32, out: &mut Vec<(f32, f32)>) {
         let s = self.base.config.voxel;
-        let (j0, j1) = (floor(y0 / s) - 1, floor(y1 / s) + 1);
         let e = &self.base.extent;
+        let (j0, j1) = (floor(y0 / s).saturating_sub(1), floor(y1 / s).saturating_add(1).min(e.max[1] - 1));
         // `Column::voxel`, with the brick looked up once per brick rather than once per voxel,
         // and untouched ground's fill from its height alone: over its top and every brick,
         // nothing is solid, and nothing further up is read.
@@ -229,13 +231,7 @@ impl Column<'_> {
         let mut height = self.ground.get().map(|g| g.height);
         let mut brick: (i32, Option<&[u8]>) = (i32::MIN, None);
         let at = index(self.lx, 0, self.lz);
-        gather(j0, j1, s, out, |j| {
-            if j < e.min[1] {
-                return Some(FULL);
-            }
-            if j >= e.max[1] {
-                return None;
-            }
+        gather(j0, j1, e.min[1], s, out, |j| {
             let (by, ly) = split(j);
             if brick.0 != by {
                 brick = (by, self.brick(by));
@@ -281,12 +277,13 @@ fn bricks_end(edited: &[(i32, Arc<[u8]>)], stamped: &[(i32, Arc<[u8]>)]) -> i32 
 
 /// The solid runs of voxels `j0..=j1` (voxel size `s`) whose fills `fill_at` gives, bottom up,
 /// into `out` ([`Column::runs`]). `None` is an empty voxel with none solid above it: nothing
-/// further up is read.
+/// further up is read. Under voxel `low` it is solid all the way.
 #[inline]
-fn gather(j0: i32, j1: i32, s: f32, out: &mut Vec<(f32, f32)>, mut fill_at: impl FnMut(i32) -> Option<u8>) {
+fn gather(j0: i32, j1: i32, low: i32, s: f32, out: &mut Vec<(f32, f32)>, mut fill_at: impl FnMut(i32) -> Option<u8>) {
     let unit = s / FULL as f32;
-    let mut open: Option<(f32, f32)> = None;
-    for j in j0..=j1 {
+    let below = (j0 < low && j0 <= j1).then(|| (j0 as f32 * s, j1.min(low - 1) as f32 * s + FULL as f32 * unit));
+    let mut open: Option<(f32, f32)> = below;
+    for j in j0.max(low)..=j1 {
         let Some(f) = fill_at(j) else { break };
         let bottom = j as f32 * s;
         if f == 0 {

@@ -6,6 +6,7 @@ use wasm_bindgen::prelude::*;
 const DRAWS: u32 = 1000;
 const MESHES: u32 = 16;
 const STEP: u32 = 256;
+const ALIKE: u32 = 16;
 
 #[wasm_bindgen]
 pub struct Bench {
@@ -19,6 +20,7 @@ pub struct Bench {
     frame_buffer: wgpu::Buffer,
     each_buffer: wgpu::Buffer,
     places: wgpu::Buffer,
+    still: wgpu::Buffer,
     meshes: Vec<(wgpu::Buffer, wgpu::Buffer)>,
     numbers: Vec<f32>,
     ticks: u32,
@@ -124,6 +126,11 @@ pub async fn open(canvas: web_sys::HtmlCanvasElement, wgsl: String) -> Bench {
     let frame_buffer = buffer(&device, &queue, wgpu::BufferUsages::UNIFORM, &[0; 64]);
     let each_buffer = buffer(&device, &queue, wgpu::BufferUsages::UNIFORM, &vec![0; (DRAWS * STEP) as usize]);
     let places = buffer(&device, &queue, wgpu::BufferUsages::VERTEX, &vec![0; DRAWS as usize * 16]);
+    let at_rest: Vec<[f32; 4]> = (0..DRAWS * ALIKE)
+        .map(|i| i / ALIKE)
+        .map(|i| [(i % 40) as f32 * 0.05 - 0.95, (i / 40) as f32 * 0.075 - 0.95, 1.0, 1.0])
+        .collect();
+    let still = buffer(&device, &queue, wgpu::BufferUsages::VERTEX, bytes(&at_rest));
     let size = wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
@@ -165,18 +172,20 @@ pub async fn open(canvas: web_sys::HtmlCanvasElement, wgsl: String) -> Bench {
         .collect();
     let numbers = vec![0.0; (DRAWS * STEP / 4) as usize];
     Bench {
-        device, queue, surface, pipelines, instanced, frame, each, frame_buffer, each_buffer, places, meshes, numbers,
+        device, queue, surface, pipelines, instanced, frame, each, frame_buffer, each_buffer, places, still, meshes, numbers,
         ticks: 0,
     }
 }
 
 #[wasm_bindgen]
 impl Bench {
-    /// Draws a frame of a scene: 0 a uniform for each draw, 1 an instance for each draw.
+    /// Draws a frame of a scene: 0 a uniform for each draw, 1 an instance for each draw, 2 an instance from
+    /// another place in the buffer than the frame before.
     pub fn frame(&mut self, scene: u32) {
         self.ticks += 1;
         let step = if scene == 0 { STEP / 4 } else { 4 };
-        for i in 0..DRAWS {
+        let written = if scene == 2 { 0 } else { DRAWS };
+        for i in 0..written {
             let at = (i * step) as usize;
             let turn = (self.ticks + i) as f32 * 0.01;
             self.numbers[at] = (i % 40) as f32 * 0.05 - 0.95 + turn.fract() * 0.02;
@@ -186,7 +195,7 @@ impl Bench {
         }
         self.queue.write_buffer(&self.frame_buffer, 0, bytes(&[self.ticks as f32, 1.0, 1.0, 1.0]));
         let into = if scene == 0 { &self.each_buffer } else { &self.places };
-        self.queue.write_buffer(into, 0, bytes(&self.numbers[..(DRAWS * step) as usize]));
+        self.queue.write_buffer(into, 0, bytes(&self.numbers[..(written * step) as usize]));
         let wgpu::CurrentSurfaceTexture::Success(shown) = self.surface.get_current_texture() else { return };
         let view = shown.texture.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -206,8 +215,8 @@ impl Bench {
         let pipelines = if scene == 0 { &self.pipelines } else { &self.instanced };
         pass.set_bind_group(0, &self.frame, &[]);
         pass.set_bind_group(1, &self.each, &[0]);
-        if scene == 1 {
-            pass.set_vertex_buffer(1, self.places.slice(..));
+        if scene > 0 {
+            pass.set_vertex_buffer(1, if scene == 1 { &self.places } else { &self.still }.slice(..));
         }
         for i in 0..DRAWS {
             if i % 10 == 0 {
@@ -220,7 +229,8 @@ impl Bench {
                 pass.set_bind_group(1, &self.each, &[i * STEP]);
                 pass.draw_indexed(0..3, 0, 0..1);
             } else {
-                pass.draw_indexed(0..3, 0, i..i + 1);
+                let first = if scene == 1 { i } else { i * ALIKE + self.ticks % ALIKE };
+                pass.draw_indexed(0..3, 0, first..first + 1);
             }
         }
         drop(pass);

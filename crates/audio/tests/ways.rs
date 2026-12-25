@@ -267,22 +267,22 @@ fn a_blasted_wall_lets_the_sound_straight_through_at_once() {
     println!("through the hole the ring found {seconds:.2} s after the wall went");
 }
 
-/// A frame's mix of a voice: its gain (both ears' power), each ear's cutoff, its pan (-1 left, 1 right)
+/// A frame's mix of a voice: its gain (both ears' power), its cutoff, its pan (-1 left, 1 right)
 /// and the bearing it seems to come from (degrees, clockwise from ahead).
 #[derive(Clone, Copy, Debug)]
 struct Sample {
     gain: f32,
-    cutoff: [f32; 2],
+    cutoff: f32,
     pan: f32,
     bearing: f32,
 }
 
-/// The largest change from one frame to the next: in gain (dB), either ear's cutoff (octaves),
+/// The largest change from one frame to the next: in gain (dB), cutoff (octaves),
 /// pan, and bearing (degrees).
 fn steepest(samples: &[Sample]) -> [f32; 4] {
     samples.windows(2).fold([0.0f32; 4], |[g, c, p, b], w| {
         let db = 20.0 * (w[1].gain.max(1e-6) / w[0].gain.max(1e-6)).log10();
-        let oct = (0..2).map(|e| (w[1].cutoff[e] / w[0].cutoff[e]).log2().abs()).fold(0.0, f32::max);
+        let oct = (w[1].cutoff / w[0].cutoff).log2().abs();
         let mut turn = (w[1].bearing - w[0].bearing).abs();
         if turn > 180.0 {
             turn = 360.0 - turn;
@@ -344,11 +344,11 @@ fn last_params(words: &[u32]) -> Option<Params> {
         at += match words[at] {
             command::PLAY => {
                 last = Params::read(&words[at + 7..]);
-                15
+                7 + command::PARAMS
             }
             command::SET => {
                 last = Params::read(&words[at + 2..]);
-                10
+                2 + command::PARAMS
             }
             command::STOP | command::WORLD | command::UNLOAD => 3,
             command::BUS | command::REVERB => 4,
@@ -524,7 +524,7 @@ fn command_plays(words: &[u32]) -> bool {
             return true;
         }
         at += match words[at] {
-            command::SET => 10,
+            command::SET => 2 + command::PARAMS,
             command::STOP | command::WORLD | command::UNLOAD => 3,
             command::BUS | command::REVERB => 4,
             command::MASTER | command::HUSH => 2,

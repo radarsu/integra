@@ -22,23 +22,18 @@ impl JoinCache {
             return plan.clone();
         }
         let mut pairs = Vec::with_capacity(a.len().min(b.len()));
-        let (mut i, mut j) = (0, 0);
-        while i < a.ids.len() && j < b.ids.len() {
-            match a.ids[i].cmp(&b.ids[j]) {
-                std::cmp::Ordering::Less => i += 1,
-                std::cmp::Ordering::Greater => j += 1,
-                std::cmp::Ordering::Equal => {
-                    if !a.is_gone(i) && (!b.is_gone(j) || crate::fault!("kernel.join_plan_keeps_removed_rows")) {
-                        pairs.push([
-                            u32::try_from(i).expect("component row fits u32"),
-                            u32::try_from(j).expect("component row fits u32"),
-                        ]);
-                    }
-                    i += 1;
-                    j += 1;
+        let row = |row: usize| u32::try_from(row).expect("component row fits u32");
+        a.ranks().both(b.ranks(), |x, y| {
+            let mut bits = x.held & y.held;
+            while bits != 0 {
+                let bit = bits & bits.wrapping_neg();
+                let (i, j) = (x.row(bit), y.row(bit));
+                if !a.is_gone(i) && (!b.is_gone(j) || crate::fault!("kernel.join_plan_keeps_removed_rows")) {
+                    pairs.push([row(i), row(j)]);
                 }
+                bits ^= bit;
             }
-        }
+        });
         let mut stripes: Vec<Stripe> = Vec::new();
         for &[a, b] in &pairs {
             if let Some(last) = stripes.last_mut() {

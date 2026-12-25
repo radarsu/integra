@@ -1310,7 +1310,7 @@ pub struct Landmark {
     pub clear: f32,
     /// For hilltops and lookouts: how much being seen counts in choosing where, as metres of
     /// height per share of the town's viewpoints (round the plaza, along the roads in) that see
-    /// its top over the land ([`crate::compose::seen_from`]); 0: the highest ground wins.
+    /// its top over the land ([`crate::compose::Salience`]); 0: the highest ground wins.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seen: f32,
 }

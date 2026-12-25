@@ -29,10 +29,9 @@ a named cause (`crates/server/src/telemetry.rs`):
   was held from the start of its tick to its encoding, the part of that it waited for the writer,
   the encoding and the socket write; wire and decoded bytes, full states, states coalesced (the
   writer keeping the newest of those due at once, or a newer one replacing a state in the slot
-  before the writer took it), and the literal bytes the deltas carried per component type
-  (`StateEncoder::encode_cut` and `Weights`: which mechanism the bytes are for; compression
-  works on the whole payload, so a component's share of the wire is estimated as its share of
-  the literal bytes). `GET /api/status` has each under its session's `network`; a recorded
+  before the writer took it), and the bytes the states' payloads took per component type
+  (`StateEncoder::encode_cut` and `Weights`: which mechanism the bytes are for, to a fraction of a
+  byte; a component's share of the wire is estimated as its share of those). `GET /api/status` has each under its session's `network`; a recorded
   session gets a line of every window (`telemetry::TELEMETRY_EVERY`) in `network.jsonl`, written
   by the save writer, never on the tick.
 - **What the client is told**: every state says how it travelled (`StateMsg::travel`: how long the

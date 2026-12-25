@@ -758,7 +758,7 @@ impl Renderer {
 
         // The atmosphere's tables and the volumetric light, from the shadow maps just drawn.
         if let (Some(tables), Some(frame)) = (&self.air, &t.air) {
-            tables.encode(encoder, &plan.air, frame);
+            tables.encode(encoder, &plan.air, frame, &self.profiler);
         }
 
         // 2. Ambient occlusion: half-resolution normals and depth (also depth of field's), SAO,

@@ -156,9 +156,12 @@ fn head(r: &mut Rng, tick: u32) -> Head {
 }
 
 fn weigh(h: &mut Fnv64, w: &Weights) {
-    for n in [w.full as usize, w.snapshot, w.payload, w.wire, w.other, w.unread, w.literal()] { h.write_u64(n as u64); }
-    for c in &w.columns { h.write_u64(c.snapshot as u64); h.write_u64(c.literal as u64); }
-    for (&id, &n) in &w.entities { h.write_u64(id); h.write_u64(n as u64); }
+    for n in [w.full as usize, w.snapshot, w.payload, w.wire, w.unread] { h.write_u64(n as u64); }
+    // Each is a whole number of 1/256 of a bit.
+    let parts = |bytes: f64| (bytes * 2048.0) as u64;
+    h.write_u64(parts(w.other));
+    for c in &w.columns { h.write_u64(c.snapshot as u64); h.write_u64(parts(c.payload)); }
+    for (&id, &n) in &w.entities { h.write_u64(id); h.write_u64(parts(n)); }
 }
 
 /// States over links of every kind, acknowledged or not.
@@ -168,11 +171,10 @@ fn histories() {
     let (mut states, mut deltas, mut sent_bytes) = (0u32, 0u32, 0u64);
     for round in 0..40u32 {
         let acknowledged = round % 2 == 1;
-        let compression = if round % 4 < 2 { StateCompression::Lz4 } else { StateCompression::None };
         let marking = round % 3;
         let link = [(0, 0), (10, 3), (30, 6), (60, 2)][(round / 2 % 4) as usize];
         let mut toy = Toy::new(&mut r, [0, 12, 200, 900, 6000][(round % 5) as usize]);
-        let mut encoder = if acknowledged { StateEncoder::acknowledged(compression) } else { StateEncoder::new(compression) };
+        let mut encoder = StateEncoder::new(if acknowledged { Baseline::Acknowledged } else { Baseline::Sent });
         let mut account = Weights { by_entity: round % 8 >= 4, ..Weights::default() };
         let mut decoder = StateDecoder::default();
         let mut down: Lossy<Vec<u8>> = Lossy::new(round as u64, link);
@@ -223,13 +225,13 @@ fn histories() {
     println!("states       {states} {deltas} {sent_bytes}");
 }
 
-/// Snapshots damaged before they are encoded, and bytes that are none: compared as bytes, and back.
+/// Snapshots damaged before they are encoded, and bytes that are none, and back.
 fn odd() {
     let mut r = Rng::seeded(12);
     let (mut wire, mut weights) = (Fnv64::new(), Fnv64::new());
     for round in 0..60u32 {
         let mut toy = Toy::new(&mut r, 30);
-        let mut encoder = StateEncoder::new(if round % 2 == 0 { StateCompression::Lz4 } else { StateCompression::None });
+        let mut encoder = StateEncoder::default();
         let mut account = Weights { by_entity: true, ..Weights::default() };
         let mut decoder = StateDecoder::default();
         for tick in 0..60u32 {
@@ -266,8 +268,7 @@ fn victims() {
     let (mut taken, mut failed) = (0, 0);
     for round in 0..120u32 {
         let mut toy = Toy::new(&mut r, [0, 5, 40, 120][(round % 4) as usize]);
-        let compression = if round % 3 == 0 { StateCompression::None } else { StateCompression::Lz4 };
-        let mut encoder = StateEncoder::new(compression);
+        let mut encoder = StateEncoder::default();
         let mut inbound = Inbound::default();
         for tick in 0..60u32 {
             toy.step(&mut r);
@@ -279,7 +280,7 @@ fn victims() {
                     0 => bytes.truncate(r.below(bytes.len() as u32) as usize),
                     1 => bytes.extend((0..1 + r.below(8)).map(|_| r.below(256) as u8)),
                     _ => for _ in 0..1 + r.below(3) {
-                        // Mostly in the head and the instructions.
+                        // Mostly in the head and the first of the payload.
                         let near = if r.below(2) == 0 { bytes.len() as u32 } else { (bytes.len() as u32).min(80) };
                         let at = r.below(near) as usize;
                         bytes[at] = r.below(256) as u8;

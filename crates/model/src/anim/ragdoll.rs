@@ -664,6 +664,9 @@ impl Ragdoll {
                 (None, None) => first_child(b).map_or(V3::ZERO, |c| rest[c] - rest[b]),
             };
             let radius = s.radius * scale;
+            if radius.is_nan() || radius <= 0.0 {
+                return Err(format!("{name}: its `radius` must be above 0"));
+            }
             let length = end.length();
             let mass = s.mass.map_or_else(
                 || {

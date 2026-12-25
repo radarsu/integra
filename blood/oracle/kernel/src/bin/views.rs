@@ -3,8 +3,8 @@
 //! wire, the inspections and the memos.
 use bytemuck::{Pod, Zeroable};
 use integra_kernel::{
-    Component, ComponentInfo, EntityId, Filter, Memo, Owners, Ownership, Random, Redaction, Rewrites, Schedule, Schema, Sections,
-    Signal, Signals, SnapshotFilter, TickInput, View, ViewCache, World,
+    Component, EntityId, Filter, Memo, Owners, Ownership, Random, Redaction, Rewrites, Schedule, Schema, Sections, Shown,
+    Signal, Signals, TickInput, View, ViewCache, World,
 };
 use integra_math::{hash::Fnv64, random::Rng};
 use serde::{Deserialize, Serialize};
@@ -112,20 +112,9 @@ fn tick(w: &mut World, rng: &mut Rng) {
 /// What a viewer is shown: its side's sight with its own over it.
 struct Sight { hidden: Vec<EntityId>, redaction: Redaction, owners: Owners, rewrites: Rewrites }
 
-impl SnapshotFilter for Sight {
-    fn entity(&self, id: EntityId) -> bool { self.hidden.binary_search(&id).is_err() }
-    fn component<'a>(&'a self, info: &ComponentInfo, id: EntityId, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        if !self.redaction.keeps(info, id) || !self.owners.keeps(info, id) { return None }
-        self.rewrites.component(info, id, bytes)
-    }
-    fn unchanged_column(&self, info: &ComponentInfo) -> bool {
-        self.redaction.unchanged_column(info) && self.owners.unchanged_column(info) && self.rewrites.unchanged_column(info)
-    }
-    fn hidden(&self) -> Option<&[EntityId]> { Some(&self.hidden) }
-    fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-        self.redaction.component_key(info, key);
-        self.owners.component_key(info, key);
-        self.rewrites.component_key(info, key);
+impl Sight {
+    fn shown(&self) -> Shown<'_> {
+        Shown { hidden: &self.hidden, redaction: &self.redaction, owners: Some(&self.owners), rewrites: &self.rewrites }
     }
 }
 
@@ -194,12 +183,12 @@ fn main() {
     let (mut sent, mut heard) = (0usize, 0usize);
     for t in 0..300u64 {
         tick(&mut w, &mut rng);
-        for (s, cache) in sides.iter_mut().enumerate() { w.view_sections(&side_sight(&w, s as u64), cache); }
+        for (s, cache) in sides.iter_mut().enumerate() { w.view_sections(&side_sight(&w, s as u64).shown(), cache); }
         for v in 0..8u64 {
             let sight = viewer_sight(&w, v);
             let shared = sides.get(side_of(v) as usize);
-            let snapshot = w.shared_snapshot(&sight, shared, &mut caches[v as usize]);
-            assert_eq!(snapshot, w.filtered_snapshot(&sight));
+            let snapshot = w.shared_snapshot(&sight.shown(), shared, &mut caches[v as usize]);
+            assert_eq!(snapshot, w.shown(&sight.shown()).snapshot());
             sent += snapshot.as_bytes().len();
             views.write(snapshot.as_bytes());
             for mark in caches[v as usize].take_marks(snapshot.as_bytes()).unwrap() { marks.write_u64(mark.end as u64); }

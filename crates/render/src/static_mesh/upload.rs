@@ -403,7 +403,7 @@ impl StaticMeshes {
             out.push((mesh, *shading, maps));
             spheres.push(self.bounds[id.0]);
         }
-        let sphere = enclosing(&spheres);
+        let sphere = enclosing(spheres.into_iter());
         (out, sphere)
     }
 
@@ -490,9 +490,9 @@ impl StaticMeshes {
         data: &[MeshInstance],
     ) -> MeshInstancesId {
         let meshes: Vec<MeshId> = lods.levels.iter().flat_map(|l| l.meshes.iter().copied()).collect();
-        let spheres: Vec<Sphere> = meshes.iter().filter_map(|m| self.bounds.get(m.0).copied()).collect();
+        let spheres = meshes.iter().filter_map(|m| self.bounds.get(m.0).copied());
         let first = meshes.first().copied().unwrap_or(MeshId(usize::MAX));
-        let set = Retained::new(device, queue, first, enclosing(&spheres), None, data, self.culling.is_some(), Some(lods));
+        let set = Retained::new(device, queue, first, enclosing(spheres), None, data, self.culling.is_some(), Some(lods));
         self.retained.push(Some(set));
         MeshInstancesId(self.retained.len() - 1)
     }
@@ -505,8 +505,8 @@ impl StaticMeshes {
         }
         lod.relevel(lods);
         let meshes: Vec<MeshId> = lods.levels.iter().flat_map(|l| l.meshes.iter().copied()).collect();
-        let spheres: Vec<Sphere> = meshes.iter().filter_map(|m| self.bounds.get(m.0).copied()).collect();
-        let bounds = enclosing(&spheres);
+        let spheres = meshes.iter().filter_map(|m| self.bounds.get(m.0).copied());
+        let bounds = enclosing(spheres);
         if bounds != r.set.local_bounds {
             // Culled with its new meshes' sphere: its instances' bounds anew.
             let data = r.set.in_callers_order();

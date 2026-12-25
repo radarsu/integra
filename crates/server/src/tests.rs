@@ -883,7 +883,7 @@ async fn what_each_rule_costs_is_in_the_status_and_in_every_window_of_the_record
     let rows = level["parts"].as_array().expect("rows");
     assert!(rows.iter().all(|r| r.as_array().is_some_and(|r| r.len() == columns.len())), "{level}");
     assert!(rows.iter().any(|r| r[0] == "rules" && r[1] == "rule"), "{level}");
-    assert!(recorded_lines(&runs, "network.jsonl").is_some(), "beside the network's");
+    until("a window of the network's is recorded beside it", || async { recorded_lines(&runs, "network.jsonl") }).await;
     kim.close().await;
     server.stop();
     let _ = std::fs::remove_dir_all(&dir);

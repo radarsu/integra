@@ -108,11 +108,7 @@ fn rig_on(link: SimLink, acked: Option<Arc<AtomicU64>>) -> Rig {
     let out = Writer {
         sink: sink.clone(),
         pacer: Pacer::new(link),
-        encoder: if unordered {
-            StateEncoder::acknowledged(StateCompression::Lz4)
-        } else {
-            StateEncoder::new(StateCompression::Lz4)
-        },
+        encoder: StateEncoder::new(if unordered { Baseline::Acknowledged } else { Baseline::Sent }),
         acked,
         unordered,
         fence: 0,
@@ -141,6 +137,18 @@ fn state(ack: u32) -> StateMsg {
         snapshot: vec![ack as u8; 300],
         signals: Vec::new(),
     }
+}
+
+/// The snapshot of an empty world of a hundred entities at tick `tick`, which a delta is shorter than.
+pub(crate) fn still_world(tick: u8) -> Vec<u8> {
+    let mut snapshot = b"INTG\x01\0\0\0".to_vec();
+    snapshot.extend([0; 10]);
+    snapshot.extend(u64::from(tick).to_le_bytes());
+    snapshot.extend(100u64.to_le_bytes());
+    snapshot.extend(100u32.to_le_bytes());
+    snapshot.extend((0..100u64).flat_map(u64::to_le_bytes));
+    snapshot.extend(0u32.to_le_bytes());
+    snapshot
 }
 
 /// Publish state `ack` as the simulation does: its signals (one byte, `ack`) first.
@@ -365,13 +373,11 @@ fn written(frames: &[Frame]) -> Vec<(u64, Option<u64>, bool)> {
 async fn over_webtransport_states_follow_a_message_until_one_is_acknowledged_and_reference_what_was() {
     let acked = Arc::new(AtomicU64::new(0));
     let rig = rig_on(SimLink::default(), Some(acked.clone()));
-    // States alike but for a byte, so each delta is smaller than its state.
+    // States alike but for their tick, so each delta is smaller than its state.
     let publish = |rig: &Rig, ack: u32| {
         rig.content.send_signals(vec![ack as u8]).unwrap();
         rig.health.publish();
-        let mut snapshot = vec![7u8; 300];
-        snapshot[0] = ack as u8;
-        rig.states.send_message(StateMsg { snapshot, ..state(ack) }, std::time::Instant::now());
+        rig.states.send_message(StateMsg { snapshot: still_world(ack as u8), ..state(ack) }, std::time::Instant::now());
     };
     publish(&rig, 1);
     tokio::time::sleep(Duration::from_millis(5)).await;
