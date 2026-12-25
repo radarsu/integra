@@ -477,6 +477,7 @@ Presentation:
 
 - [rendering-tiers.md](docs/architecture/rendering-tiers.md): the renderer's tiers decided from the GPU, and what each draws
 - [tags.md](docs/architecture/tags.md): what a frame shows as data: which tagged model or guide each pixel shows, and the world and the UI apart, for headless replays and captures
+- [marks.md](docs/architecture/marks.md): marks on the ground that say where harm lands and how soon: strokes lit by the scene, merged per attack and held under a budget (`crates/render`)
 - [atmosphere.md](docs/architecture/atmosphere.md): outdoor light derived from the sun, the moon and a physical atmosphere
 - [sound.md](docs/architecture/sound.md): the audio director, the mixer and the browser's audio thread
 - [feel.md](docs/architecture/feel.md): camera trauma, kicks and reactions that make an impact felt (`integra-feel`)

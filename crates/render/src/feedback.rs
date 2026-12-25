@@ -363,10 +363,11 @@ fn rolling_the_camera_turns_the_picture() {
     assert!(renderer.take_errors().is_empty());
 }
 
-/// A stark guide ([`Tint::stark`]) reads light-on-dark on ground of any lightness: across its rim
-/// there is a line much brighter than its dark edges, on pale sand (where a plain guide of a warm
-/// hue all but vanishes) and on dark ground alike. `INTEGRA_FEEDBACK_IMAGES` names a directory to
-/// write the pictures into, stark beside plain on each ground.
+/// A stark guide ([`Tint::stark`]) reads on ground of any lightness: where its fire has passed there is
+/// a line much brighter than its charred edges, on pale sand (where a plain guide of a warm hue all but
+/// vanishes) and on dark ground alike, and where it is still to come it smoulders, off the ground
+/// either way; in a studio, at noon and by moonlight. `INTEGRA_FEEDBACK_IMAGES` names a directory to
+/// write the pictures into, stark beside plain on each ground at each hour.
 #[test]
 fn a_stark_guide_reads_light_on_dark_on_pale_ground_and_on_dark() {
     const WIDE: u32 = 384;
@@ -383,58 +384,132 @@ fn a_stark_guide_reads_light_on_dark_on_pale_ground_and_on_dark() {
     renderer.capture_errors();
     let flat = |_: f32, _: f32| Some(0.0);
     let hot = [0.48, 0.005, 0.042];
+    let at = |sun: f32| {
+        let bearing = |elevation: f32| crate::Bearing { elevation, azimuth: 130.0 };
+        Lighting::outdoors(&crate::Outdoors::fair(crate::Daytime {
+            sun: bearing(sun),
+            moon: bearing(45.0),
+            moon_light: 0.6,
+        }))
+    };
+    let hours = [("studio", Lighting::studio()), ("noon", at(60.0)), ("night", at(-40.0))];
+    let grounds = [("sand", [0.87, 0.69, 0.37]), ("terracotta", [0.39, 0.07, 0.02]), ("moss", [0.08, 0.14, 0.02])];
     let mut pictures = Vec::new();
     let mut problems = Vec::new();
-    for (ground, colour) in [("sand", [0.87, 0.69, 0.37]), ("terracotta", [0.39, 0.07, 0.02]), ("moss", [0.08, 0.14, 0.02])] {
+    for ((hour, lighting), (ground, colour)) in hours.iter().flat_map(|hour| grounds.map(|ground| (hour, ground))) {
         let boxes = [Instance::new([0.0, -0.5, 0.0], [30.0, 0.5, 30.0], colour).with_pattern(Pattern::Plain, 1.0)];
         for stark in [true, false] {
             let tint = Tint::new(hot, 1.5, 1.0);
             let tint = if stark { tint.stark() } else { tint };
             let mut mesh = GuideMesh::new(EYE);
-            mesh.disc([-1.6, 0.0, 0.0], 1.4, &flat, Ring::new(0.17, 0.6).progress(0.6), &tint);
-            mesh.sector([0.4, 0.0, 1.2], [0.6, 0.0, -1.0], 2.6, 35.0, &flat, 0.45, 0.07, &tint);
+            mesh.disc([-1.6, 0.0, 0.0], 1.4, &flat, Ring::new(0.17, 0.0).progress(0.6), &tint);
+            mesh.sector([0.4, 0.0, 1.2], [0.6, 0.0, -1.0], 2.6, 35.0, &flat, Edge::new(0.18).progress(0.5), &tint);
             // A thin dashed ring with no fill, as a faint warning is drawn: it keeps its hue.
             mesh.disc([1.5, 0.0, -1.2], 0.8, &flat, Ring::new(0.03, 0.0).dashed(12.0), &tint.faded(0.6));
-            let camera =
-                Camera { eye: EYE, target: [0.0, 0.0, 0.0], fov_y: 0.8, near: 0.1, far: 80.0, up: Camera::UP };
+            let camera = Camera { eye: EYE, target: [0.0, 0.0, 0.0], fov_y: 0.8, near: 0.1, far: 80.0, up: Camera::UP };
             let image = renderer
-                .render_image(&Frame { camera, guides: mesh.guides(), ..frame(&boxes, &[]) })
+                .render_image(&Frame { camera, guides: mesh.guides(), lighting: *lighting, ..frame(&boxes, &[]) })
                 .expect("draws");
             if stark {
-                // Across the far side of the disc's rim, from the ground outside it to well
-                // inside it: the ground first, then its rim.
+                // Across the disc's rim, from the ground outside it to well inside it: the ground first,
+                // then its rim. On its near side its fire has passed; its far side is still to come.
                 let pixel = |point: [f32; 3]| {
                     let (uv, _) = camera.project(point, 1.0).expect("in view");
                     [uv[0] * WIDE as f32, uv[1] * WIDE as f32]
                 };
-                let (from, to) = (pixel([-1.6, 0.0, -1.9]), pixel([-1.6, 0.0, -0.8]));
-                let lumas: Vec<f32> = (0..=200)
-                    .map(|k| {
-                        let t = k as f32 / 200.0;
-                        let (x, y) = (from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t);
-                        let i = ((y as u32).min(WIDE - 1) * WIDE + (x as u32).min(WIDE - 1)) as usize * 4;
-                        luma([image[i] as f32, image[i + 1] as f32, image[i + 2] as f32])
-                    })
-                    .collect();
-                let (darkest, brightest) =
-                    lumas.iter().fold((f32::MAX, f32::MIN), |(lo, hi), l| (lo.min(*l), hi.max(*l)));
-                if brightest - darkest < 110.0 {
-                    problems.push(format!(
-                        "on {ground}, its rim's line does not stand off its dark edges: {darkest} to {brightest}"
+                for (part, side, line) in [("burning", 1.0, 110.0), ("smouldering", -1.0, 45.0)] {
+                    let (from, to) = (pixel([-1.6, 0.0, 1.9 * side]), pixel([-1.6, 0.0, 0.8 * side]));
+                    let lumas: Vec<f32> = (0..=200)
+                        .map(|k| {
+                            let t = k as f32 / 200.0;
+                            let (x, y) = (from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t);
+                            let i = ((y as u32).min(WIDE - 1) * WIDE + (x as u32).min(WIDE - 1)) as usize * 4;
+                            luma([image[i] as f32, image[i + 1] as f32, image[i + 2] as f32])
+                        })
+                        .collect();
+                    let (darkest, brightest) =
+                        lumas.iter().fold((f32::MAX, f32::MIN), |(lo, hi), l| (lo.min(*l), hi.max(*l)));
+                    if brightest - darkest < line {
+                        problems.push(format!(
+                        "on {ground} ({hour}), {part}, its line does not stand off its edges: {darkest} to {brightest}"
                     ));
-                }
-                if brightest < lumas[0] + 25.0 && darkest > lumas[0] - 60.0 {
-                    problems.push(format!(
-                        "on {ground} ({}), it does not stand off the ground: {darkest} to {brightest}",
-                        lumas[0]
-                    ));
+                    }
+                    if brightest < lumas[0] + 25.0 && darkest > lumas[0] * 0.5 {
+                        problems.push(format!(
+                            "on {ground} ({hour}, {}), {part}, it does not stand off the ground: {darkest} to {brightest}",
+                            lumas[0]
+                        ));
+                    }
                 }
             }
-            pictures.push((format!("guide-{ground}-{}", if stark { "stark" } else { "plain" }), image));
+            pictures.push((format!("guide-{hour}-{ground}-{}", if stark { "stark" } else { "plain" }), image));
         }
     }
     let named: Vec<(&str, &[u8])> = pictures.iter().map(|(name, image)| (name.as_str(), image.as_slice())).collect();
     crate::regression::write_images("INTEGRA_FEEDBACK_IMAGES", &named, WIDE, WIDE);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// What lies on the ground lies under what stands on it: a ring running through a low stone the ground
+/// itself is told to rise over (as a game's floor says of a plinth) is drawn on the ground either side
+/// of it, and neither climbs it nor shows over its face.
+#[test]
+fn a_ring_on_the_ground_passes_behind_what_stands_on_it() {
+    const WIDE: u32 = 256;
+    const EYE: [f32; 3] = [0.0, 2.6, 4.2];
+    const STONE: [f32; 3] = [0.3, 0.1, 0.3];
+    let Ok(mut renderer) = pollster::block_on(Renderer::headless(WIDE, WIDE, crate::Settings::default())) else {
+        eprintln!("skipped: no adapter");
+        return;
+    };
+    renderer.capture_errors();
+    let ground = Instance::new([0.0, -0.5, 0.0], [30.0, 0.5, 30.0], [0.5, 0.42, 0.3]).with_pattern(Pattern::Plain, 1.0);
+    // Where the ring is nearest the eye, and where it is to one side.
+    let (stone, open) = ([0.0, STONE[1], 1.5], [1.5, 0.0, 0.0]);
+    let boxes = [ground, Instance::new(stone, STONE, [0.4, 0.4, 0.42]).with_pattern(Pattern::Plain, 1.0)];
+    let floor = |x: f32, z: f32| {
+        let on = (x - stone[0]).abs() < STONE[0] && (z - stone[2]).abs() < STONE[2];
+        Some(if on { 2.0 * STONE[1] } else { 0.0 })
+    };
+    let camera = Camera { eye: EYE, target: [0.0, 0.0, 0.3], fov_y: 0.9, near: 0.1, far: 80.0, up: Camera::UP };
+    let mut draw = |ringed: bool| {
+        let mut mesh = GuideMesh::new(EYE);
+        if ringed {
+            let tint = Tint::new([0.48, 0.005, 0.042], 1.5, 1.0).stark();
+            mesh.mark(crate::Mark::harm(1, 0.5), |mesh| mesh.disc([0.0; 3], 1.55, &floor, Ring::new(0.1, 0.0), &tint));
+            // As wide as one far off is drawn, reaching up its face if it could.
+            let spec = crate::MarkSpec { thinnest: 0.045, thickest: 0.045, share: 1.0, ..crate::MarkSpec::default() };
+            let forward = [camera.target[0] - EYE[0], camera.target[1] - EYE[1], camera.target[2] - EYE[2]];
+            mesh.settle(&spec, &crate::MarkView { eye: EYE, forward, fov_y: camera.fov_y, aspect: 1.0 });
+        }
+        // Twice: the prepass's depth the second frame is drawn against is known by then whatever runs first.
+        let mut image = Vec::new();
+        for _ in 0..2 {
+            image =
+                renderer.render_image(&Frame { camera, guides: mesh.guides(), ..frame(&boxes, &[]) }).expect("draws");
+        }
+        image
+    };
+    let (bare, ringed) = (draw(false), draw(true));
+    crate::regression::write_images("INTEGRA_FEEDBACK_IMAGES", &[("ring-behind-stone", &ringed)], WIDE, WIDE);
+    let changed = |point: [f32; 3]| {
+        let (uv, _) = camera.project(point, 1.0).expect("in view");
+        let (x, y) = ((uv[0] * WIDE as f32) as i32, (uv[1] * WIDE as f32) as i32);
+        let at = |image: &[u8], x: i32, y: i32| {
+            let i = ((y as u32 * WIDE + x as u32) * 4) as usize;
+            [image[i] as f32, image[i + 1] as f32, image[i + 2] as f32]
+        };
+        (-3..=3)
+            .flat_map(|dy| (-3..=3).map(move |dx| (x + dx, y + dy)))
+            .map(|(x, y)| change(at(&bare, x, y), at(&ringed, x, y)))
+            .fold(0.0f32, f32::max)
+    };
+    assert!(changed(open) > 40.0, "beside it, the ring shows: {}", changed(open));
+    let top = [stone[0], 2.0 * STONE[1], stone[2]];
+    let face = [stone[0], STONE[1], stone[2] + STONE[2]];
+    for (what, at) in [("top", top), ("face", face)] {
+        assert!(changed(at) < 6.0, "nothing on its {what}: {}", changed(at));
+    }
     assert!(renderer.take_errors().is_empty());
 }

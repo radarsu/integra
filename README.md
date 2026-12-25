@@ -312,7 +312,7 @@ under [docs/architecture/](docs/architecture/):
 | [Mechanisms](docs/architecture/mechanisms.md) | [Client records](docs/architecture/client-records.md) | [Solids](docs/architecture/solids.md), [rigid bodies](docs/architecture/rigid-bodies.md) | [Sound](docs/architecture/sound.md) |
 | [Identities](docs/architecture/identities.md) | [Loading](docs/architecture/loading.md) | [Navigation](docs/architecture/navigation.md) | [Feel](docs/architecture/feel.md) |
 | [Messages and time](docs/architecture/messages-and-time.md) | | [Props](docs/architecture/props.md) | [Tags](docs/architecture/tags.md) |
-| [A fleet of servers](docs/architecture/fleet.md) | | [Detail meshes](docs/architecture/detail-meshes.md) | |
+| [A fleet of servers](docs/architecture/fleet.md) | | [Detail meshes](docs/architecture/detail-meshes.md) | [Marks](docs/architecture/marks.md) |
 | [Trust](docs/architecture/trust.md) | | [Reactions](docs/architecture/reactions.md) | |
 | [Operator tools](docs/architecture/operator-tools.md) | | [Models](docs/architecture/models.md) | |
 | [Durable partitions](docs/architecture/durable-partitions.md) | | [UI](docs/architecture/ui.md) | |

@@ -30,10 +30,17 @@ struct GuideOut {
 };
 
 const TAU: f32 = 6.28318531;
-// How tall the ground cover a draped guide is drawn over is, metres: whatever stands lower than
-// this on the ground under it (grass blades; the soles of whoever stands on it) is drawn under it.
+// The looks lying on the ground (`Look`).
+const STROKE: u32 = 7u;
+const DASHES: u32 = 10u;
+const WASH: u32 = 11u;
+// How tall the ground cover is that what lies on the ground is drawn over, metres: whatever stands
+// lower than this on the ground under it (grass blades) is drawn under it. While the prepass's
+// depth is known the solid things among it are told apart from the grass and stand in front
+// (`standing`); while it is not, `COVER_BLIND`, about a foot's height.
 const COVER: f32 = 0.25;
-// The furthest a draped guide is pulled towards the camera to clear the ground cover, metres
+const COVER_BLIND: f32 = 0.12;
+// The furthest a guide on the ground is pulled towards the camera to clear the ground cover, metres
 // (seen almost edge-on, clearing all of it would pull it over whatever stands near it).
 const COVER_REACH: f32 = 1.5;
 
@@ -49,7 +56,7 @@ fn place(in: GuideIn) -> GuideOut {
     var pull = 0.012 + d * 0.0015;
     if (in.draped > 0.5) {
         let rise = max(to_eye.y / d, 1e-3);
-        pull = max(pull, min(COVER / rise, COVER_REACH));
+        pull = max(pull, min(select(COVER_BLIND, COVER, scene.params.x > 0.5) / rise, COVER_REACH));
     }
     let pulled = in.position + to_eye / d * min(pull, d * 0.5);
     out.clip = view.view_proj * vec4<f32>(pulled, 1.0);
@@ -62,9 +69,34 @@ fn place(in: GuideIn) -> GuideOut {
     return out;
 }
 
+// A guide as `fs_guide` draws it: placed, and, lying on the ground, the light that falls on the
+// ground there (radiance off a white one), gathered once a vertex.
+struct GuideSeen {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) look: f32,
+    @location(2) coord: vec2<f32>,
+    @location(3) params: vec4<f32>,
+    @location(4) color: vec4<f32>,
+    @location(5) stark: f32,
+    @location(6) light: vec3<f32>,
+};
+
+// Whether a look lies on the ground.
+fn grounded(look: u32) -> bool {
+    return look == STROKE || look == DASHES || look == WASH;
+}
+
 @vertex
-fn vs_guide(in: GuideIn) -> GuideOut {
-    return place(in);
+fn vs_guide(in: GuideIn) -> GuideSeen {
+    let g = place(in);
+    var light = vec3<f32>(0.0);
+    if (grounded(u32(round(in.look)))) {
+        let depth = max((view.view_proj * vec4<f32>(g.world, 1.0)).w, 1e-3);
+        light = sh_irradiance(vec3<f32>(0.0, 1.0, 0.0)) + point_gathered(g.world).light * 0.7
+            + scene.sun_color.rgb * air_shadow(g.world, depth) * max(scene.sun_dir.y, 0.0) / PI;
+    }
+    return GuideSeen(g.clip, g.world, g.look, g.coord, g.params, g.color, g.stark, light);
 }
 
 // Behind the scene only guides seen through (`Tint::through`) are drawn: every other one's
@@ -165,7 +197,7 @@ fn sd_chevron(c: vec2<f32>, tip: f32, k: f32, w: f32, t: f32) -> f32 {
 }
 
 // The distance to a glyph's shape across its square (negative inside): an arrow pointing up it,
-// a cross, a mark (dot and ring), a blade's cut, two chevrons rising, or a hook.
+// a cross, a mark (dot and ring), a blade's cut, two chevrons rising, or a bead.
 fn glyph_distance(c: vec2<f32>, p: vec4<f32>) -> f32 {
     let kind = u32(round(p.x));
     var d = 1.0;
@@ -185,15 +217,7 @@ fn glyph_distance(c: vec2<f32>, p: vec4<f32>) -> f32 {
         return d;
     }
     if (kind == 5u) {
-        // The shank down from an eye at the top, the bend round under it, and the point turned up:
-        // strokes as heavy as the arrow's stem and the cross's bars, so it holds at a distance.
-        let shank = sd_capsule(c, vec2<f32>(0.22, 0.62), vec2<f32>(0.22, -0.18), 0.15);
-        let o = c - vec2<f32>(-0.12, -0.18);
-        let bend = select(length(c - vec2<f32>(0.22, -0.18)) - 0.15, abs(length(o) - 0.34) - 0.15, o.y < 0.0);
-        let point = sd_capsule(c, vec2<f32>(-0.46, -0.18), vec2<f32>(-0.46, 0.14), 0.15);
-        let eye = abs(length(c - vec2<f32>(0.22, 0.76)) - 0.14) - 0.07;
-        d = min(min(shank, bend), min(point, eye));
-        return d;
+        return length(c) - 0.42;
     }
     if (kind == 0u) {
         let k = 0.75;
@@ -212,7 +236,8 @@ fn glyph_distance(c: vec2<f32>, p: vec4<f32>) -> f32 {
 }
 
 // What a fragment's look anti-aliases against (see `Field`): a lane, how far across it and its
-// chevrons' phase; a disc, how far out and round; a panel, its edge; a glyph, its shape.
+// chevrons' phase; a disc, how far out and round; a panel, its edge; a glyph, its shape; a stroke,
+// how far across it and along; a wash, how far out.
 fn measure(in: GuideOut, t: f32) -> vec2<f32> {
     let c = in.coord;
     let p = in.params;
@@ -227,8 +252,10 @@ fn measure(in: GuideOut, t: f32) -> vec2<f32> {
         return vec2<f32>(glyph_distance(c, p), 0.0);
     } else if (look == 6u) {
         return c;
-    } else if (look == 7u) {
-        return vec2<f32>(c.x, abs(c.y));
+    } else if (look == STROKE || look == DASHES) {
+        return c.yx;
+    } else if (look == WASH) {
+        return vec2<f32>(length(c), 0.0);
     } else if (look == 8u) {
         return ward_lines(c, p);
     } else if (look == 9u) {
@@ -243,60 +270,14 @@ fn field(in: GuideOut, t: f32) -> Field {
     return Field(at, max(fwidth(at), vec2<f32>(1e-5)));
 }
 
-// A stark shape (`Tint::stark`), across its rim: a line in its hue down the middle (`STARK_LINE` of
-// the rim's width), white-hot at its core (`STARK_CORE` of the width, `STARK_HOT` white) and
-// drawn `STARK_SHOULDER` as bright either side of that (so the hue stays a hue rather than
-// tone-mapping to a pale wash), between dark edges `STARK_EDGE` opaque; and `STARK_FILL`, how
-// opaque its dark fill is (as a disc's fill of 1).
-const STARK_LINE: f32 = 0.5;
-const STARK_CORE: f32 = 0.18;
-const STARK_EDGE: f32 = 0.92;
-const STARK_HOT: f32 = 0.85;
-const STARK_SHOULDER: f32 = 0.55;
-const STARK_FILL: f32 = 0.46;
-// A stark rim is drawn at least `STARK_LEAST` pixels wide however thin it was asked (a thin ring's
-// dark edges and line would otherwise fall under a pixel each), and has its white-hot core only
-// from `STARK_CORE_FROM.x` pixels wide on, all of it from `.y`: on a rim a few pixels wide the core
-// would be all that shows, a white line with no hue.
-const STARK_LEAST: f32 = 7.0;
-const STARK_CORE_FROM: vec2<f32> = vec2<f32>(7.0, 14.0);
-
-// A rim's width as a share of the radius, `asked` and `px` of the radius to a pixel: stark, no
-// thinner than `STARK_LEAST` pixels.
-fn stark_width(asked: f32, px: f32, stark: f32) -> f32 {
-    return max(asked, stark * STARK_LEAST * px);
-}
-
-// A stark rim at `r` of the radius, the rim running from `inner` to 1 and `w` a pixel there: x how
-// much of the fragment is its line, y how much its white-hot core, z how bright its line is drawn
-// there (`stark_light`).
-fn stark_rim(r: f32, inner: f32, w: f32) -> vec3<f32> {
-    let half = (1.0 - inner) * 0.5;
-    let off = abs(r - (inner + half));
-    // How wide the rim is in pixels (`w` is 1.2 of them).
-    let wide = smoothstep(STARK_CORE_FROM.x, STARK_CORE_FROM.y, 2.0 * half * 1.2 / w);
-    let core = (1.0 - smoothstep(half * STARK_CORE, half * STARK_CORE + w, off)) * wide;
-    // A thin rim's line has no core to be bright for it: all of it is drawn at full brightness.
-    return vec3<f32>(1.0 - smoothstep(half * STARK_LINE, half * STARK_LINE + w, off), core, max(core, 1.0 - wide));
-}
-
-// How bright a stark shape's lit parts are drawn where `core` of the fragment is its rim's core,
-// as a share of what its look draws them at; 1 for a shape that is not stark.
-fn stark_light(core: f32, stark: f32) -> f32 {
-    return mix(1.0, mix(STARK_SHOULDER, 1.0, core), stark);
-}
-
 // A lane: a dark glassy body between bright edges, a hot core, chevrons flowing towards its end;
-// fading in from where it starts, lit up over its last metre. Stark (`stark`, 0..1), its bright
-// edges are white-hot lines inside dark outer edges, over a darker body.
-fn lane(c: vec2<f32>, p: vec4<f32>, f: Field, stark: f32) -> Glow {
+// fading in from where it starts, lit up over its last metre.
+fn lane(c: vec2<f32>, p: vec4<f32>, f: Field) -> Glow {
     let across = abs(c.y);
     let w = f.px.x * 1.5;
     let body = 1.0 - smoothstep(1.0 - w, 1.0, across);
     let core = exp(-across * across * 30.0);
-    // Stark: the outermost of each edge stays dark.
-    let outer = smoothstep(0.86, 0.93 + w, across) * body * stark;
-    let rim = smoothstep(0.72, mix(0.9, 0.8, stark), across) * body * (1.0 - outer);
+    let rim = smoothstep(0.72, 0.9, across) * body;
     var chevron = 0.0;
     if (p.z > 0.0) {
         let phase = fract(f.at.y);
@@ -308,20 +289,16 @@ fn lane(c: vec2<f32>, p: vec4<f32>, f: Field, stark: f32) -> Glow {
     let near_end = smoothstep(p.x - 1.2, p.x, c.x);
     let shape = start * end;
     let lit = max(max(core * 0.8, rim), chevron);
-    let cover = max(mix(0.38, 0.55, stark) * body + 0.62 * lit, outer * STARK_EDGE) * shape;
-    return Glow(1.3 * (1.0 + 0.4 * near_end), lit, cover, core * 0.45 + chevron * 0.2 + rim * 0.6 * stark);
+    return Glow(1.3 * (1.0 + 0.4 * near_end), lit, (0.38 * body + 0.62 * lit) * shape, core * 0.45 + chevron * 0.2);
 }
 
-// A disc: a crisp bright rim (drawn part way round for a progress, in dashes if asked), a dark
-// fill brightening towards the rim, and a wave of light rolling outwards. Stark (`stark`, 0..1), the
-// rim is a line in its hue, white-hot at its core, between two dark edges (`stark_rim`), dark all
-// the way round whatever its progress (so the whole shape reads at once, and the line fills it
-// in), over a darker fill.
-fn disc(p: vec4<f32>, t: f32, f: Field, stark: f32) -> Glow {
+// A disc on a plane: a crisp bright rim (drawn part way round for a progress, in dashes if asked), a
+// dark fill brightening towards the rim, and a wave of light rolling outwards.
+fn disc(p: vec4<f32>, t: f32, f: Field) -> Glow {
     let r = f.at.x;
     let w = f.px.x * 1.2;
     let inside = 1.0 - smoothstep(1.0 - w, 1.0, r);
-    let inner = 1.0 - stark_width(max(p.x, 0.005), f.px.x, stark);
+    let inner = 1.0 - max(p.x, 0.005);
     let rim = smoothstep(inner - w, inner, r) * inside;
     let a = f.at.y;
     var arc = 1.0;
@@ -334,17 +311,104 @@ fn disc(p: vec4<f32>, t: f32, f: Field, stark: f32) -> Glow {
         let dw = f.px.y * p.w * 1.5;
         dash = smoothstep(0.0, dw, d) * (1.0 - smoothstep(0.6, 0.6 + dw, d));
     }
-    let across = stark_rim(r, inner, w);
-    let ring = rim * arc * dash * mix(1.0, across.x, stark);
-    let dark = rim * dash * STARK_EDGE * stark;
+    let ring = rim * arc * dash;
     let edge_glow = p.y * smoothstep(0.55, 1.0, r) * inside * 0.45;
     let wave_at = fract(t * 0.5);
     let wave = p.y * exp(-(r - wave_at) * (r - wave_at) * 120.0) * (1.0 - wave_at) * inside * 0.6;
-    // Stark: nothing glows over the rim's dark edges.
-    let lit = max(ring, (edge_glow + wave) * (1.0 - rim * stark));
-    let fill = p.y * inside * mix(0.32, STARK_FILL, stark);
-    let hot = ring * mix(0.3, STARK_HOT * across.y, stark);
-    return Glow(1.35 * stark_light(across.z * rim, stark), clamp(lit * 1.2, 0.0, 1.0), max(max(ring, dark), max(fill, lit * 0.8)), hot);
+    let lit = max(ring, edge_glow + wave);
+    let fill = p.y * inside * 0.32;
+    return Glow(1.35, clamp(lit * 1.2, 0.0, 1.0), max(ring, max(fill, lit * 0.8)), ring * 0.3);
+}
+
+// How much of a dash and the gap after it is dash (`marks.rs`'s `DASH_DRAWN`).
+const DASH: f32 = 0.62;
+// How far across its stroke an ember reaches where the fire has passed, and where it is still to
+// come (smouldering). Neither is ever thinner than about a pixel.
+const EMBER: vec2<f32> = vec2<f32>(0.62, 0.36);
+// How bright the smoulder is beside the fire.
+const SMOULDER: f32 = 0.8;
+// How far either side of the fire's front it flares, metres.
+const FLARE: f32 = 0.35;
+// A stroke whose clock's part is still to come, when it does not burn: how much of it shows.
+const WAITING: f32 = 0.3;
+
+// One size of a brush's bristles, `fine` streaks across half a stroke and `long` of them a metre along
+// it, left out where a pixel (`px` across) is too coarse to show them.
+fn streaks(along: f32, y: f32, fine: f32, long: f32, seed: f32, px: f32) -> f32 {
+    return noise(vec2<f32>(along * long + seed, y * fine + seed * 2.3)) * (1.0 - smoothstep(0.55, 1.1, px * fine));
+}
+
+// A stroke of a brush on the ground: `at` = (how far across, -1..1, how far along); `params` = (half
+// its width in metres, how far the fire has passed here, how heavy it is here, dashes a second).
+// Its edges wander as a brush's do and its paint lies in the bristles' streaks, drier towards its
+// sides. Not stark, it is pigment. Stark, it is scorched into the ground: char, and an ember running
+// through it in threads, a thin broken smoulder until its fire has passed, then burning, white where it
+// is hottest, with the fire's two fronts flaring as they run.
+fn stroke(in: GuideOut, t: f32, f: Field, dashed: bool) -> Glow {
+    let half = max(in.params.x, 1e-3);
+    let px = f.px.x;
+    let w = px * 1.2;
+    let y = f.at.x;
+    let across = abs(y);
+    // A pixel's size on the ground, the longer way.
+    let foot = max(px * half, select(f.px.y, 0.0, dashed));
+    let coarse = 0.5 + 0.5 * noise(in.world.xz * 2.7);
+    let grain = mix(0.5, 0.5 + 0.5 * noise(in.world.xz * 10.3), 1.0 - smoothstep(0.2, 0.5, foot * 10.3));
+    let along = f.at.y;
+    let n = 0.8 * streaks(along, y, 2.2, 0.5, 7.3, px) + streaks(along, y, 5.0, 0.9, 3.1, px)
+        + 0.8 * streaks(along, y, 11.0, 1.6, 1.7, px);
+    let paint = clamp(0.5 + 0.75 * n, 0.0, 1.0);
+
+    var reach = 1.0 - 0.2 * coarse - 0.12 * grain - 0.3 * (1.0 - paint) * smoothstep(0.3, 0.9, across);
+    if (dashed) {
+        // Each dash a dab: blunt, a little narrower where the brush comes down and lifts.
+        let d = fract(along - t * in.params.w);
+        let from_end = min(d, DASH - d);
+        let dw = f.px.y * 1.5;
+        reach = reach * sqrt(clamp(from_end / 0.1, 0.0, 1.0)) * smoothstep(-dw, dw, from_end);
+        reach = select(reach, 0.0, from_end <= 0.0);
+    }
+    let body = (1.0 - smoothstep(reach - w, reach, across)) * step(1e-3, reach);
+
+    let burn = in.params.y;
+    let clocked = burn < 500.0;
+    let passed = smoothstep(-0.1, 0.1, burn);
+    let front = select(0.0, exp(-burn * burn / (FLARE * FLARE)), clocked);
+
+    // Pigment: the ground shows between the streaks, most towards the sides.
+    let bare = smoothstep(0.3, 1.0, across / max(reach, 1e-3)) * (1.0 - smoothstep(0.25, 0.6, paint));
+    let thick = (1.0 - 0.9 * bare) * (0.45 + 0.55 * smoothstep(0.15, 0.6, paint));
+    let laid = Glow(1.0 + 0.35 * paint + 0.3 * front, 1.0, body * mix(WAITING, 1.0, passed) * thick, 0.1 + 0.3 * front);
+
+    // Scorched. How hot it is across it: hottest along its middle, in threads.
+    let wide = max(mix(EMBER.y, EMBER.x, passed) * (1.0 + 0.3 * front), w * 0.6);
+    let off = abs(y - (coarse - 0.5) * 0.3) / wide;
+    let core = 1.0 - smoothstep(0.0, 1.0 + w / wide, off);
+    let heat = core * mix(0.75, 1.15, passed) + (paint - 0.5) * mix(0.9, 0.75, passed) - 0.12;
+    let flicker = 0.5 + 0.5 * noise(vec2<f32>((in.world.x - in.world.z) * 1.9, t * 2.6));
+    let broken = mix(smoothstep(0.2, 0.5, grain) * (0.6 + 0.4 * flicker), 1.0, passed);
+    let ember = smoothstep(0.14, 0.3, heat) * broken;
+    // White where it is hottest, if it is wide enough on the picture for its hue to show either side.
+    let shows = passed * (1.0 - smoothstep(0.3, 0.7, w));
+    // In licks running along it, not one unbroken core.
+    let licks = 0.5 * noise(vec2<f32>(along * 1.7 - t * 0.9, y * 1.4)) + 0.35 * noise(vec2<f32>(along * 4.3 - t * 2.1, y * 2.6 + 9.0));
+    let heart = smoothstep(0.75, 1.35, heat + 0.1 * n + licks) * shows;
+    let middle = smoothstep(0.7, 1.0, core) * shows;
+    let glow = mix(SMOULDER * (0.8 + 0.4 * flicker), 0.65 + 0.25 * flicker + 0.5 * clamp(heat, 0.0, 1.0)
+        + 0.25 * middle + 0.55 * heart, passed) + 0.8 * front;
+    let hot = max(max(heart * 0.9, middle * 0.35), max(front * 0.6 * ember, 0.05));
+    let scorch = Glow(glow, ember, body * mix(0.9, 1.0, ember), clamp(hot, 0.0, 1.0));
+
+    let s = in.stark;
+    return Glow(mix(laid.light, scorch.light, s), mix(laid.bright, scorch.bright, s), mix(laid.cover, scorch.cover, s),
+        mix(laid.hot, scorch.hot, s));
+}
+
+// The inside of a disc on the ground, washed over thinly, a little stronger towards its rim.
+fn wash(p: vec4<f32>, f: Field) -> Glow {
+    let r = f.at.x;
+    let inside = 1.0 - smoothstep(1.0 - f.px.x * 1.2, 1.0, r);
+    return Glow(0.8, 1.0, p.x * inside * (0.12 + 0.16 * r * r), 0.0);
 }
 
 // A shell: almost nothing face on, a soft glow where it turns away.
@@ -371,7 +435,7 @@ fn glyph(c: vec2<f32>, f: Field) -> Glow {
     let w = f.px.x * 1.2;
     let shape = 1.0 - smoothstep(-w, w, d);
     let halo = exp(-max(d, 0.0) * 12.0) * (1.0 - smoothstep(0.85, 1.0, max(abs(c.x), abs(c.y))));
-    return Glow(1.4, shape, max(shape, halo * 0.4), shape * 0.35);
+    return Glow(1.4, shape, max(shape, halo * 0.4), shape * 0.15);
 }
 
 // A blade's cut: a crescent of light from the blade out to where the blow reaches, its leading
@@ -390,32 +454,6 @@ fn slash(p: vec4<f32>, f: Field) -> Glow {
     let lit = clamp(max(rim, lead * body) + body * 0.35 * fill, 0.0, 1.0);
     let cover = (0.22 * body * fill + 0.78 * max(rim, lead * body)) * life;
     return Glow(1.6 + lead, lit, clamp(cover, 0.0, 1.0), max(rim * 0.5, lead));
-}
-
-// A sector on the ground: a crisp rim at its radius, fainter edges along its sides, a fill
-// brightening towards the rim. Stark (`stark`, 0..1), as a disc is: its rim a line in its hue,
-// white-hot at its core, between two dark edges, its sides bright lines inside dark ones, over a
-// darker fill.
-fn sector(p: vec4<f32>, f: Field, stark: f32) -> Glow {
-    let r = f.at.x;
-    let side = f.at.y;
-    let w = f.px.x * 1.2;
-    let ws = f.px.y * 1.2;
-    let inside = (1.0 - smoothstep(1.0 - w, 1.0, r)) * (1.0 - smoothstep(1.0 - ws, 1.0, side));
-    let inner = 1.0 - stark_width(max(p.y, 0.005), f.px.x, stark);
-    let band = smoothstep(inner - w, inner, r) * inside;
-    let across = stark_rim(r, inner, w);
-    let rim = band * mix(1.0, across.x, stark);
-    let along = inside * smoothstep(0.05, 0.4, r);
-    // Stark: each side's line stands in from the edge, inside a dark one.
-    let side_at = mix(0.97, 0.9, stark);
-    let edge = smoothstep(side_at - ws, side_at + 0.015, side) * (1.0 - stark * smoothstep(0.95, 0.965 + ws, side))
-        * along * mix(0.6, 1.0, stark);
-    let dark = max(band, smoothstep(0.84 - ws, 0.86, side) * along) * STARK_EDGE * stark;
-    let fill = p.x * inside * (0.25 + 0.75 * r * r);
-    let lit = max(rim, edge);
-    let hot = rim * mix(0.3, STARK_HOT * across.y, stark);
-    return Glow(1.35 * stark_light(across.z * band, stark), clamp(lit * 1.2, 0.0, 1.0), max(max(lit * 0.9, dark), fill * mix(0.35, 0.5, stark)), hot);
 }
 
 // A ward: threads of light rising from its seals to its crown, a pulse climbing each, a faint
@@ -517,9 +555,9 @@ fn evaluate(in: GuideOut) -> Glow {
     let f = field(in, t);
     let look = u32(round(in.look));
     if (look == 1u) {
-        return lane(in.coord, in.params, f, in.stark);
+        return lane(in.coord, in.params, f);
     } else if (look == 2u) {
-        return disc(in.params, t, f, in.stark);
+        return disc(in.params, t, f);
     } else if (look == 3u) {
         return shell(in.coord, in.params);
     } else if (look == 4u) {
@@ -528,12 +566,16 @@ fn evaluate(in: GuideOut) -> Glow {
         return glyph(in.coord, f);
     } else if (look == 6u) {
         return slash(in.params, f);
-    } else if (look == 7u) {
-        return sector(in.params, f, in.stark);
+    } else if (look == STROKE) {
+        return stroke(in, t, f, false);
     } else if (look == 8u) {
         return ward(in.coord, in.params, t, f);
     } else if (look == 9u) {
         return orb(in, t, f);
+    } else if (look == DASHES) {
+        return stroke(in, t, f, true);
+    } else if (look == WASH) {
+        return wash(in.params, f);
     }
     return Glow(0.0, 0.0, 0.0, 0.0);
 }
@@ -546,16 +588,84 @@ fn hue(color: vec3<f32>, g: Glow) -> vec3<f32> {
     return mix(color * 0.05, lit, clamp(g.bright, 0.0, 1.0));
 }
 
+// The exposure a guide's colour is chosen at (`Grade`'s own).
+const CHOSEN_AT: f32 = 0.7846;
+
+// How much brighter a guide of `look` glows in the scene than it was asked to, for it to be seen as
+// it was asked to whatever exposure the scene's light is drawn at (a dim night's would wash its hue
+// out to white). Not one that is a light in the scene itself (a blade's cut, a ward, an orb).
+fn seen(look: u32) -> f32 {
+    if (look == 6u || look == 8u || look == 9u) {
+        return 1.0;
+    }
+    return CHOSEN_AT / max(scene.display.x, 1e-3);
+}
+
 fn composite(light: vec3<f32>, a: f32, world: vec3<f32>) -> vec4<f32> {
     let alpha = clamp(a, 0.0, 1.0);
-    let seen = apply_fog(light, world);
-    return vec4<f32>(encode_hdr(max(seen, vec3<f32>(0.0))).rgb * alpha, alpha);
+    let fogged = apply_fog(light, world);
+    return vec4<f32>(encode_hdr(max(fogged, vec3<f32>(0.0))).rgb * alpha, alpha);
+}
+
+// What the ground is worth where a stroke lies: charred, and painted (as a share of its hue).
+const CHAR: vec3<f32> = vec3<f32>(0.022, 0.018, 0.016);
+const PIGMENT: f32 = 0.35;
+
+// The colour of what lies on the ground: the light falling on it given back by char or pigment, and
+// what glows in it over that.
+fn painted(in: GuideSeen, g: Glow) -> vec3<f32> {
+    let color = in.color.rgb;
+    let most = max(color.r, max(color.g, color.b));
+    let matte = mix(color / max(most, 1e-3) * PIGMENT, CHAR, in.stark) * in.light;
+    let bright = clamp(g.bright, 0.0, 1.0);
+    let glow = mix(color, vec3<f32>(most), clamp(g.hot, 0.0, 1.0)) * g.light * bright;
+    return matte * (1.0 - bright * in.stark) + glow * seen(STROKE);
+}
+
+// What stands lower than this over a stroke is the ground's own roughness, metres; from `.y` on it is
+// something standing there.
+const SOLE: vec2<f32> = vec2<f32>(0.035, 0.07);
+// How much the ground may rise under half a stroke's width, as a share of it, and at most, metres: the
+// stroke is level across, and the ground need not be.
+const LEAN: vec2<f32> = vec2<f32>(0.35, 0.1);
+
+// How much of what lies on the ground at `world` shows past what stands there: it is drawn over the
+// ground cover, but not over a foot, a plinth or a stone, which the prepass (it knows no grass) saw
+// before the ground there. `half` is half its width; `right` and `down` are how far `world` goes from
+// this pixel to the next (taken while control flow is uniform: see `Field`).
+fn standing(pixel: vec2<f32>, world: vec3<f32>, half: f32, right: vec3<f32>, down: vec3<f32>) -> f32 {
+    if (scene.params.x < 0.5) {
+        return 1.0;
+    }
+    // What was seen at this pixel and at two beside it (two pixels off: the prepass may be kept at
+    // half the size).
+    let here = solid_at(pixel, world);
+    let across = solid_at(pixel + vec2<f32>(2.0, 0.0), world + right * 2.0) - here;
+    let along = solid_at(pixel + vec2<f32>(0.0, 2.0), world + down * 2.0) - here;
+    // Only what is about level may be the ground rising; a side is something's.
+    let up = abs(normalize(cross(across, along) + vec3<f32>(0.0, 1e-9, 0.0)).y);
+    let lean = min(half * LEAN.x, LEAN.y) * smoothstep(0.55, 0.8, up);
+    return 1.0 - smoothstep(SOLE.x, SOLE.y, here.y - world.y - lean);
+}
+
+// Where the ray through `pixel` and `world` meets the first solid the prepass saw.
+fn solid_at(pixel: vec2<f32>, world: vec3<f32>) -> vec3<f32> {
+    let depth = max((view.view_proj * vec4<f32>(world, 1.0)).w, 1e-3);
+    return view.eye.xyz + (world - view.eye.xyz) * (prepass_depth(pixel) / depth);
 }
 
 @fragment
-fn fs_guide(in: GuideOut) -> @location(0) vec4<f32> {
-    let g = evaluate(in);
-    return composite(hue(in.color.rgb, g), g.cover * in.color.a, in.world);
+fn fs_guide(in: GuideSeen) -> @location(0) vec4<f32> {
+    let g = evaluate(GuideOut(in.clip, in.world, in.look, in.coord, in.params, in.color, in.stark));
+    let right = dpdx(in.world);
+    let down = dpdy(in.world);
+    let look = u32(round(in.look));
+    if (grounded(look)) {
+        let half = select(in.params.x, 0.0, look == WASH);
+        let shows = standing(in.clip.xy, in.world, half, right, down);
+        return composite(painted(in, g), g.cover * in.color.a * shows, in.world);
+    }
+    return composite(hue(in.color.rgb, g) * seen(look), g.cover * in.color.a, in.world);
 }
 
 // Behind the scene: a third as strong, hatched across the screen, so it reads as "behind".
@@ -563,5 +673,5 @@ fn fs_guide(in: GuideOut) -> @location(0) vec4<f32> {
 fn fs_guide_hidden(in: GuideOut) -> @location(0) vec4<f32> {
     let g = evaluate(in);
     let hatch = step(0.5, fract((in.clip.x + in.clip.y) / 7.0));
-    return composite(hue(in.color.rgb, g) * 0.8, g.cover * in.color.a * 0.32 * hatch, in.world);
+    return composite(hue(in.color.rgb, g) * seen(u32(round(in.look))) * 0.8, g.cover * in.color.a * 0.32 * hatch, in.world);
 }

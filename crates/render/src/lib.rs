@@ -49,7 +49,9 @@
 //! Over the scene go **guides** ([`Frame::guides`], built with a [`GuideMesh`]): translucent,
 //! glowing shapes that show what an action would do before it is done (an aiming lane, the area
 //! an effect reaches, a placement footprint), depth-tested; those that ask to be followed past
-//! what hides them (an aiming lane) are drawn faint and hatched there (`guides`).
+//! what hides them (an aiming lane) are drawn faint and hatched there. What lies on the ground is
+//! a stroke of a brush on it, lit by the scene and behind whatever stands there; and the marks of
+//! one picture share it ([`GuideMesh::settle`]): the most urgent shows, the rest give way (`guides`).
 //!
 //! It also draws **UI** (`integra-ui` paints: rounded boxes, bars, rings, text and icons) over
 //! the finished frame, in its own pass ([`Frame::ui`]).
@@ -150,8 +152,8 @@
 //! ([`MeshInstance::giving_way`]): within the frame's [`Clearing`] (a capsule from the eye to a
 //! point the caller names) it dissolves most of the way through the ordered dither, in the
 //! camera's view only, so a trunk between a third-person camera and its figure does not hide it.
-//! And a guide may be drawn stark ([`Tint::stark`]: its rim a line of its hue, white-hot at its
-//! core, between dark edges), which reads on ground of any colour and lightness. The caller says
+//! And a guide may be drawn stark ([`Tint::stark`]: burnt into the ground, an ember line between
+//! charred edges), which reads on ground of any colour and lightness. The caller says
 //! which figures, which instances and which guides; the renderer knows none of their meanings.
 //!
 //! **Doing no more than the settings ask.** A renderer is built for its [`Settings`]
@@ -391,7 +393,9 @@ pub use crate::vfx_sim::{VfxSimEvent, VfxSimFrame, VfxSimLayer, VfxSimLook, VfxS
 pub use crate::vfx_emit::{CHUNK as VFX_CHUNK, MAX_EMITTED as MAX_VFX_EMITTED, ROW as VFX_ROW, VfxEmitter, VfxRow, curled as vfx_curled, emit_hash};
 pub use crate::vfx_body::{BodySurface, PosedBody};
 pub use crate::vfx_mesh::{VfxDebris, VfxPieces};
-pub use crate::guides::{Drape, Flow, Glyph, Ground, GuideMesh, GuideVertex, Guides, Look, Ring, Tint};
+pub use crate::guides::{
+    Drape, Edge, Flow, Glyph, Ground, GuideMesh, GuideVertex, Guides, Look, Mark, MarkSpec, MarkView, Meaning, Ring, Tint,
+};
 pub use crate::impostor::{IMPOSTOR_BYTES, IMPOSTOR_FRAME_TEXELS, IMPOSTOR_FRAMES, IMPOSTOR_LEVELS, ImpostorStats};
 pub use crate::indirect::{
     Probe, ProbeSet, ProbeStats, ProbesId, RAYS as PROBE_RAYS, SKY as PROBE_SKY, SPACING as PROBE_SPACING,
