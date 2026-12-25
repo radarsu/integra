@@ -347,6 +347,7 @@ impl<'a> Ground<'a> {
                 let mut rng = Random::seeded(derive(layer_seed, (row * cols + col) as u64));
                 let (jx, jz, roll, scale, turn) =
                     (rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32());
+                let (jx, jz, turn) = if layer.rows { (0.5, 0.5, 0.0) } else { (jx, jz, turn) };
                 let x = x0 + (col as f32 + jx) * cell;
                 let z = z0 + (row as f32 + jz) * cell;
                 if x > x1 || z > z1 {
@@ -510,6 +511,10 @@ impl<'a> Ground<'a> {
             let (dx, dz) = (q.x - x, q.z - z);
             let d2 = dx * dx + dz * dz;
             if q.layer as usize == layer_index {
+                // Its rows keep it apart.
+                if layer.rows {
+                    return false;
+                }
                 let apart = if sized { layer.spacing * 0.5 * (scale + q.scale) } else { layer.spacing };
                 d2 < apart * apart
             } else if host == Some(item) {
@@ -598,6 +603,7 @@ impl<'a> Ground<'a> {
         ask(niche.shore, &|| land.hydrology.shore.data[index]);
         ask(niche.path, &|| self.trail.map_or(FAR, |(d, _)| d.data[index]));
         ask(niche.floor, &|| land.course.as_ref().map_or(FAR, |c| c.beyond.data[index]));
+        ask(niche.view, &|| land.course.as_ref().and_then(|c| c.view.as_ref()).map_or(FAR, |v| v.data[index]));
         ask(niche.height, &|| habitat.height_share(land.ground.heights.data[index]));
         ask(niche.above, &|| habitat.above(x, z));
         ask(niche.drained, &|| habitat.drained(x, z));

@@ -55,7 +55,8 @@ fn fall_full() -> f32 {
 /// `shore` (signed distance to the waterline, metres), `drained` (m² drained by the stream bed
 /// nearest within a few metres: washes, gullies, rivers), `path` (metres to the path's line, very far
 /// without one: what keeps back from a road or lines it), `floor` (metres out from the edge of the
-/// course's floor, negative on it: what crowds its walls and leaves its middle open), `light` (0..1,
+/// course's floor, negative on it: what crowds its walls and leaves its middle open), `view` (metres out of the ground
+/// of the nearest view, negative on it: [`crate::view`]), `light` (0..1,
 /// the share of the sky the crowns of the earlier layers' trees leave: 1 in the open, a little under
 /// a wood, half at its edges and under its gaps).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -80,11 +81,13 @@ pub struct Niche {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor: Option<Band>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<Band>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<Band>,
 }
 
 impl Niche {
-    pub(crate) fn bands(&self) -> [(&'static str, Option<Band>); 9] {
+    pub(crate) fn bands(&self) -> [(&'static str, Option<Band>); 10] {
         [
             ("moisture", self.moisture),
             ("slope", self.slope),
@@ -94,6 +97,7 @@ impl Niche {
             ("drained", self.drained),
             ("path", self.path),
             ("floor", self.floor),
+            ("view", self.view),
             ("light", self.light),
         ]
     }

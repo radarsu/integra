@@ -19,11 +19,12 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+use integra_math::ease::smoothstep;
 use serde::{Deserialize, Serialize};
 
 use crate::course::River;
 use crate::grid::{Grid, Heightfield};
-use crate::num::{max, min, order_key};
+use crate::num::{lerp, max, min, order_key};
 use crate::recipe::{PathSpec, Water};
 
 /// One body of standing water.
@@ -106,6 +107,27 @@ pub fn hydrology(
     };
 
     Hydrology { lake, lakes, flow, shore }
+}
+
+/// How much of a sample terraces must cut (0..1) for its bed to be puddled whole ([`puddle`]).
+const PUDDLED: f32 = 0.4;
+
+/// Fill the beds of the lakes standing on terraced ground (`cut`, how much of each sample the terraces
+/// cut, 0..1) up to `bed` metres under their level: a paddy's bed is level, its water a hand or two deep.
+pub fn puddle(ground: &mut Heightfield, hydrology: &mut Hydrology, cut: &Grid<f32>, bed: f32) {
+    let Hydrology { lake, lakes, .. } = hydrology;
+    let mut depth = vec![0.0f32; lakes.len()];
+    for (k, (&l, h)) in lake.data.iter().zip(&mut ground.heights.data).enumerate() {
+        if l == 0 {
+            continue;
+        }
+        let level = lakes[l as usize - 1].level;
+        *h = max(*h, lerp(*h, level - bed, smoothstep(0.0, PUDDLED, cut.data[k])));
+        depth[l as usize - 1] = max(depth[l as usize - 1], level - *h);
+    }
+    for (l, depth) in lakes.iter_mut().zip(depth) {
+        l.depth = depth;
+    }
 }
 
 /// The sea at `level`: every dry sample below it reached from the map's edge through samples below

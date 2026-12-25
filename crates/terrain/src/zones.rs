@@ -89,6 +89,7 @@ pub fn classify(recipe: &Recipe, lay: &Lay, seed: u64) -> Grid<u8> {
     let jitter = recipe.zones.jitter.as_ref();
     let path = course.and_then(|c| c.path_distance.as_ref());
     let beyond = course.map(|c| &c.beyond);
+    let views = course.and_then(|c| c.view.as_ref());
     let a = Fractal::fbm(derive(seed, salt("zone jitter a")) as u32, 3);
     let b = Fractal::fbm(derive(seed, salt("zone jitter b")) as u32, 3);
     // Painted zones are a later stage's to write; the fallback is the last one the classifier
@@ -116,9 +117,11 @@ pub fn classify(recipe: &Recipe, lay: &Lay, seed: u64) -> Grid<u8> {
             }
             let trail = path.map_or(f32::MAX, |p| max(p.data[index] + off_path, 0.0));
             let floor = beyond.map_or(f32::MAX, |b| b.data[index]) + waver;
+            let view = views.map_or(f32::MAX, |v| v.data[index]) + waver;
             let terraced = terraced.map_or(0.0, |t| t.data[index]);
             let water = water.lake.data[index] != 0;
-            let sample = Sample { height, slope: steep, moisture: wet, shore, path: trail, floor, terraced, water };
+            let sample =
+                Sample { height, slope: steep, moisture: wet, shore, path: trail, floor, view, terraced, water };
             let zone = rules.iter().position(|r| !r.painted && sample.matches(r)).unwrap_or(fallback);
             zones.data[index] = zone as u8;
         }
@@ -133,6 +136,7 @@ struct Sample {
     shore: f32,
     path: f32,
     floor: f32,
+    view: f32,
     terraced: f32,
     water: bool,
 }
@@ -146,6 +150,7 @@ impl Sample {
             && zone.shore.is_none_or(|r| within(self.shore, r))
             && zone.path.is_none_or(|r| within(self.path, r))
             && zone.floor.is_none_or(|r| within(self.floor, r))
+            && zone.view.is_none_or(|r| within(self.view, r))
             && zone.terraced.is_none_or(|r| within(self.terraced, r))
     }
 }

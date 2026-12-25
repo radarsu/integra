@@ -28,8 +28,9 @@ use serde::{Deserialize, Serialize};
 use crate::grid::{Frame, Grid, Heightfield};
 use crate::noise::Fractal;
 use crate::num::{clamp, clamp01, derive, lerp, max, min, salt};
-use crate::pace::Pace;
+use crate::pace::{Climb, Pace};
 use crate::recipe::{CourseSpec, NoiseAmount, Shape};
+use crate::view::View;
 
 /// A line through the map with one point per grid row, in row order (z ascending, so from the
 /// -Z end to the +Z end), and the arc length to each point from the first.
@@ -219,6 +220,10 @@ pub struct Course {
     pub steps: Grid<f32>,
     /// What it is like at every row of the map, and the stretches that make it so.
     pub pace: Pace,
+    /// Its stretches that are looked along, and every sample's distance out of the nearest one's ground,
+    /// negative on it, where there are any ([`crate::view`]).
+    pub views: Vec<View>,
+    pub view: Option<Grid<f32>>,
     /// The path's line and every sample's distance to it, once the path is laid.
     pub path: Option<Line>,
     pub path_distance: Option<Grid<f32>>,
@@ -377,9 +382,11 @@ impl Course {
         let profile_points: Vec<[f32; 2]> = spec.profile.iter().map(|p| [p[0], rng.range(p[1], p[2])]).collect();
         let mut profile = Grid::new(nx, nz, 0.0f32);
         let length = line.length();
+        let climb = Climb::new(spec, &pace, &line, frame);
         for k in 0..profile.len() {
             let a = along.data[k];
-            let mut h = if profile_points.is_empty() { 0.0 } else { eased(&profile_points, a) };
+            let climbed = climb.as_ref().map_or(a, |c| c.at(a));
+            let mut h = if profile_points.is_empty() { 0.0 } else { eased(&profile_points, climbed) };
             if let Some([rise, reach]) = spec.ends {
                 let to_end = min(a, 1.0 - a) * length;
                 h += rise * (1.0 - smoothstep(0.0, reach, to_end));
@@ -393,7 +400,7 @@ impl Course {
             let placed: Vec<(f32, f32)> = (0..count)
                 .map(|k| {
                     let at = lerp(0.12, 0.88, (k as f32 + 0.25 + 0.5 * rng.next_f32()) / count as f32);
-                    (at, rng.range(st.height[0], st.height[1]))
+                    (climb.as_ref().map_or(at, |c| c.along(at)), rng.range(st.height[0], st.height[1]))
                 })
                 .collect();
             for k in 0..steps.len() {
@@ -408,7 +415,14 @@ impl Course {
             }
         }
 
+        let views = match (&ways.path, spec.stretches.is_empty()) {
+            (Some(path), false) => View::along(spec, &pace, &path.line, frame),
+            _ => Vec::new(),
+        };
+        let view = (!views.is_empty()).then(|| crate::view::field(&views, frame));
         let course = Course {
+            views,
+            view,
             line,
             width,
             pockets,

@@ -324,3 +324,51 @@ impl ByAlong {
         self.values[(clamp01(along) * (PLACES - 1) as f32 + 0.5) as usize]
     }
 }
+
+/// How far on its way up (or down) a course is at every share of the way along it: a view that is `level`
+/// leaves most of its share of the course's heights to the stretches either side.
+pub struct Climb {
+    by: Vec<f32>,
+}
+
+/// How far outside a view the course climbs as it does everywhere again, metres.
+const LEVELS_OUT: f32 = 14.0;
+
+impl Climb {
+    /// The climb of `spec` along `line`, whose stretches lie as `pace` has them; none where it is even.
+    pub fn new(spec: &CourseSpec, pace: &Pace, line: &crate::course::Line, frame: Frame) -> Option<Climb> {
+        let edge = frame.bounds()[3];
+        let level =
+            |laid: &Laid| spec.stretches[laid.kind? as usize].view.as_ref().map(|v| v.level).filter(|&l| l < 1.0);
+        let views: Vec<(&Laid, f32)> = pace.laid.iter().filter_map(|l| Some((l, level(l)?))).collect();
+        if views.is_empty() {
+            return None;
+        }
+        let mut by = Vec::with_capacity(PLACES);
+        let mut climbed = 0.0f32;
+        for k in 0..PLACES {
+            by.push(climbed);
+            let m = edge - line.at((k as f32 + 0.5) / (PLACES - 1) as f32).0[1];
+            let rate =
+                |&(l, level): &(&Laid, f32)| lerp(level, 1.0, smoothstep(0.0, LEVELS_OUT, max(l.from - m, m - l.to)));
+            climbed += views.iter().map(rate).fold(1.0, min);
+        }
+        let all = by[PLACES - 1];
+        by.iter_mut().for_each(|b| *b /= all);
+        Some(Climb { by })
+    }
+
+    /// The share of its climb the course has made `along` it.
+    pub fn at(&self, along: f32) -> f32 {
+        let at = clamp01(along) * (PLACES - 1) as f32;
+        let k = (at as usize).min(PLACES - 2);
+        lerp(self.by[k], self.by[k + 1], at - k as f32)
+    }
+
+    /// Where along it the course has made `climbed` of its climb.
+    pub fn along(&self, climbed: f32) -> f32 {
+        let k = self.by.partition_point(|&b| b <= climbed).clamp(1, PLACES - 1);
+        let (a, b) = (self.by[k - 1], self.by[k]);
+        (k as f32 - 1.0 + clamp01((climbed - a) / max(b - a, 1e-9))) / (PLACES - 1) as f32
+    }
+}

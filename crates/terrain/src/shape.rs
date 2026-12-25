@@ -18,6 +18,10 @@ use crate::pace::ByAlong;
 use crate::recipe::{Edges, Layer, Lobes, Mask, Op, Recipe, Terraces};
 use crate::water::drainage;
 
+/// Over how much of a course's walls' width the map's border rises from the edge of a floor that runs
+/// near it.
+const FOOT: f32 = 0.5;
+
 /// The shaped ground of a recipe before weathering: layers, then edges, then the course's
 /// profile.
 pub fn shape(recipe: &Recipe, frame: Frame, seed: u64, course: Option<&Course>) -> Heightfield {
@@ -51,8 +55,9 @@ pub fn shape(recipe: &Recipe, frame: Frame, seed: u64, course: Option<&Course>) 
 }
 
 /// Closeness to the border or, with a course, to the walls beyond its floor (whichever is
-/// nearer), into `row.edge`: 1 at the border or a floor's width of `edges.width` out from the
-/// floor's edge, 0 in (and 0 everywhere without a border).
+/// nearer), into `row.edge`: 1 at the border or `edges.width` out from the floor's edge, 0 in (and 0
+/// everywhere without a border). A floor that runs near the border stays a floor: the border rises
+/// from its edge, over [`FOOT`] of the walls' width.
 fn closeness_many(border: Option<&Border>, course: Option<&Course>, row: &mut Row, j: usize) {
     let Some(b) = border else {
         row.edge.fill(0.0);
@@ -63,8 +68,9 @@ fn closeness_many(border: Option<&Border>, course: Option<&Course>, row: &mut Ro
         let n = row.x.len();
         let across = j * n..(j + 1) * n;
         for (k, (&beyond, &along)) in c.beyond.data[across.clone()].iter().zip(&c.along.data[across]).enumerate() {
-            let width = row.width[k] * b.walls.as_ref().map_or(1.0, |w| w.at(along));
-            row.edge[k] = max(row.edge[k], smoothstep(0.0, max(width, 1e-3), beyond));
+            let width = max(row.width[k] * b.walls.as_ref().map_or(1.0, |w| w.at(along)), 1e-3);
+            let border = row.edge[k] * smoothstep(0.0, FOOT * width, beyond);
+            row.edge[k] = max(border, smoothstep(0.0, width, beyond));
         }
     }
 }
@@ -201,6 +207,8 @@ struct Row {
     width: Vec<f32>,
     /// The signed distance to the course's line (0 without a course).
     line: Vec<f32>,
+    /// How far out of the nearest view's ground (`Course::view`; far without one).
+    view: Vec<f32>,
     /// The current layer's mask per sample.
     mask: Vec<f32>,
     /// The samples the current layer's mask lets through, and its value at each, in that order.
@@ -223,6 +231,7 @@ impl Row {
             edge: row(),
             width: row(),
             line: row(),
+            view: vec![crate::view::FAR; n],
             mask: row(),
             live: Vec::with_capacity(n),
             value: row(),
@@ -237,6 +246,9 @@ impl Row {
         match course {
             Some(c) => self.line.copy_from_slice(&c.across.data[j * frame.nx..(j + 1) * frame.nx]),
             None => self.line.fill(0.0),
+        }
+        if let Some(view) = course.and_then(|c| c.view.as_ref()) {
+            self.view.copy_from_slice(&view.data[j * frame.nx..(j + 1) * frame.nx]);
         }
     }
 }
@@ -331,7 +343,7 @@ impl<'a> LayerField<'a> {
     /// The mask at every sample of the row, into `row.mask` (1 where there is no mask): the
     /// region noise thresholded by `from`..`to`, pushed up by closeness to the border or walls
     /// (the layer gathers towards the edge but still follows the noise there: passes between
-    /// mountains, spurs reaching in), to the map's centre and to the course's line, then weighed by
+    /// mountains, spurs reaching in), to the map's centre, to the course's line and to its views, then weighed by
     /// the band of the ground's height it asks for.
     fn mask_many(&self, row: &mut Row) {
         let Some(spec) = self.mask_spec else {
@@ -355,14 +367,17 @@ impl<'a> LayerField<'a> {
                     let pushed = row.mask[k]
                         + spec.edge * row.edge[k]
                         + centre(spec, row.x[k], row.z[k])
-                        + near_line(spec, row.line[k]);
+                        + near_line(spec, row.line[k])
+                        + near_view(spec, row.view[k]);
                     row.mask[k] = smoothstep(spec.from, spec.to, pushed);
                 }
             }
             _ => {
                 for k in 0..row.x.len() {
-                    row.mask[k] =
-                        spec.edge * row.edge[k] + centre(spec, row.x[k], row.z[k]) + near_line(spec, row.line[k]);
+                    row.mask[k] = spec.edge * row.edge[k]
+                        + centre(spec, row.x[k], row.z[k])
+                        + near_line(spec, row.line[k])
+                        + near_view(spec, row.view[k]);
                 }
             }
         }
@@ -410,6 +425,13 @@ fn near_line(spec: &Mask, line: f32) -> f32 {
         let d = if line < 0.0 { -line } else { line };
         weight * (1.0 - smoothstep(0.0, max(reach, 1e-3), d))
     })
+}
+
+/// A mask's push towards the ground of a view, `out` the distance out of it: its weight on it, none at its
+/// reach.
+#[inline]
+fn near_view(spec: &Mask, out: f32) -> f32 {
+    spec.view.map_or(0.0, |[weight, reach]| weight * (1.0 - smoothstep(0.0, max(reach, 1e-3), out)))
 }
 
 /// Closeness to the map's edge, 1 at the edge to 0 at `width` in. With a wobble, both the width

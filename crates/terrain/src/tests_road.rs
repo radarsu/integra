@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::course::Course;
 use crate::num::sin_cos_turns;
 
 /// A gorge a road and a river run through: narrows, a broad reach with an island, a ford.
@@ -342,5 +343,154 @@ fn a_road_is_the_same_every_time() {
     let plain = serde_json::to_string(&Recipe::from_value(super::tests::valley_json()).unwrap()).unwrap();
     for field in ["stretches", "mouths", "kin", "rests", "taper", "light", "terraced"] {
         assert!(!plain.contains(field), "`{field}` is written only where it is used: {plain}");
+    }
+}
+
+/// The road with its island a view, `level` of its share of the climb left in it, its glade the view's
+/// ground and no tree on it.
+fn road_with_a_view(level: f32) -> Recipe {
+    let mut v = road_json();
+    v["shape"]["course"]["stretches"][1]["view"] = json!({ "beside": 12, "level": level });
+    v["shape"]["course"]["steps"] = Value::Null;
+    v["shape"]["layers"][0]["amplitude"] = json!(0);
+    v["zones"]["rules"][3] = json!({ "name": "glade", "view": [-1000, 0], "colors": ["#60a040"] });
+    v["zones"]["jitter"] = Value::Null;
+    v["scatter"][0]["density"] = json!({ "forest": 0.06 });
+    Recipe::from_value(v).unwrap()
+}
+
+#[test]
+fn a_view_is_open_ground_along_every_line_between_two_points_of_its_path() {
+    let mut seen = 0;
+    for seed in 0..5 {
+        let recipe = road_with_a_view(1.0);
+        let land = Land::shape(&recipe, seed);
+        let props = land.scatter(&[]);
+        let course = land.course.as_ref().unwrap();
+        let (path, out) = (course.path.as_ref().unwrap(), course.view.as_ref().unwrap());
+        let edge = land.frame().bounds()[3];
+        for view in &course.views {
+            let laid = &course.pace.laid[view.stretch as usize];
+            let on: Vec<[f32; 2]> = path
+                .points
+                .iter()
+                .filter(|p| (laid.from..=laid.to).contains(&(edge - p[1])))
+                .step_by(9)
+                .copied()
+                .collect();
+            assert!(on.len() > 5, "{} points", on.len());
+            for a in &on {
+                for b in &on {
+                    for t in [0.2, 0.4, 0.6, 0.8] {
+                        let (x, z) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+                        let (i, j) = land.frame().nearest(x, z);
+                        // The view was laid by the path as the course has it; the ground moved it since by
+                        // no more than half a cell or so.
+                        assert!(out.get(i, j) < -10.0, "seed {seed}: {x} {z} is {} m out", out.get(i, j));
+                        let tree = |p: &&Prop| p.layer == 0 && (p.x - x).powi(2) + (p.z - z).powi(2) < 100.0;
+                        assert!(
+                            props.items.iter().find(tree).is_none(),
+                            "seed {seed}: a tree stands in the view at {x} {z}"
+                        );
+                        seen += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(seen > 1000, "{seen}");
+}
+
+#[test]
+fn a_view_that_is_level_leaves_its_climb_to_the_rest_of_the_road() {
+    for seed in 0..5 {
+        let (even, level) = (Land::shape(&road_with_a_view(1.0), seed), Land::shape(&road_with_a_view(0.0), seed));
+        let [_, north, _, south] = even.frame().bounds();
+        // The course's own heights along its line: what it falls inside the views, and in all.
+        let fall = |land: &Land| {
+            let course = land.course.as_ref().unwrap();
+            let at = |k: usize| {
+                let [x, z] = course.line.points[k];
+                let (i, j) = land.frame().nearest(x, z);
+                course.profile.get(i, j)
+            };
+            let last = course.line.points.len() - 1;
+            let row = |m: f32| (((south - m - north) / land.frame().cell) as usize).min(last);
+            let views = course.views.iter().map(|v| &course.pace.laid[v.stretch as usize]);
+            let inside: f32 = views.map(|l| (at(row(l.from)) - at(row(l.to))).abs()).sum();
+            (inside, (at(last) - at(0)).abs())
+        };
+        let ((a, whole), (b, still)) = (fall(&even), fall(&level));
+        assert!((whole - still).abs() < 0.2, "seed {seed}: {whole} m, then {still} m in all");
+        assert!(a > 1.0 && b < 0.25 * a, "seed {seed}: {a} m in its views, then {b} m");
+    }
+}
+
+#[test]
+fn what_is_set_out_in_rows_stands_in_them_turned_alike() {
+    let mut v = road_json();
+    v["scatter"] = json!([{ "name": "rice", "density": { "forest": 1 }, "spacing": 1.5, "radius": 0.7, "height": 0.6, "rows": true }]);
+    let land = Land::shape(&Recipe::from_value(v).unwrap(), 3);
+    let props = land.scatter(&[]);
+    assert!(props.items.len() > 2000, "{}", props.items.len());
+    let [x0, z0, ..] = land.frame().bounds();
+    let within = |a: f32| (a / 1.5 - 0.5 - (a / 1.5 - 0.5).round()).abs() < 1e-3;
+    for p in &props.items {
+        assert!(within(p.x - x0) && within(p.z - z0) && p.yaw == 0.0, "{p:?}");
+    }
+}
+
+#[test]
+fn a_paddys_bed_is_puddled_level_under_its_water_and_the_rivers_is_left_alone() {
+    let flooded = |bed: Option<f32>| {
+        let mut v = super::tests::course_json();
+        v["shape"]["terraces"][0]["mask"] = Value::Null;
+        v["shape"]["terraces"][0]["bed"] = json!(bed);
+        v["water"] = json!({ "min_area": 10, "min_depth": 0.1, "max_fraction": 0.2 });
+        Land::shape(&Recipe::from_value(v).unwrap(), 5)
+    };
+    let (plain, puddled) = (flooded(None), flooded(Some(0.15)));
+    assert!(plain.hydrology.lake == puddled.hydrology.lake, "the water lies where it did");
+    let river = &puddled.course.as_ref().unwrap().river.as_ref().unwrap().pools;
+    let (mut filled, mut left) = (0, 0);
+    for (k, &l) in puddled.hydrology.lake.data.iter().enumerate() {
+        let (before, after) = (plain.ground.heights.data[k], puddled.ground.heights.data[k]);
+        if l == 0 || river.data[k] != 0 {
+            assert!(before == after, "sample {k}");
+            left += (l != 0) as usize;
+            continue;
+        }
+        let deep = |h: f32| puddled.hydrology.lakes[l as usize - 1].level - h;
+        assert!(deep(after) <= 0.1501 && after >= before, "sample {k}: {} m deep", deep(after));
+        filled += (deep(before) > 0.3) as usize;
+    }
+    assert!(filled > 20 && left > 100, "{filled} filled up, {left} of the river");
+    for (l, lake) in puddled.hydrology.lakes.iter().enumerate() {
+        let wet = puddled.hydrology.lake.data.iter().zip(&puddled.ground.heights.data);
+        let deepest = wet.filter(|(at, _)| **at as usize == l + 1).map(|(_, h)| lake.level - h).fold(0.0, f32::max);
+        assert!((lake.depth - deepest).abs() < 1e-3, "{} m, its deepest {deepest}", lake.depth);
+    }
+}
+
+#[test]
+fn a_floor_that_runs_near_the_border_is_not_in_its_foot() {
+    let mut walled = road();
+    // Two thirds as much room beside the floor as the border is wide.
+    walled.shape.edges =
+        Some(serde_json::from_value(json!({ "width": 60, "height": 30, "sides": [1, 1, 0, 0] })).unwrap());
+    walled.shape.course.as_mut().unwrap().margin = 20.0;
+    let mut open = walled.clone();
+    open.shape.edges = None;
+    let frame = Frame::centred(walled.size, walled.cell);
+    for seed in 0..4 {
+        let (course, _) = Course::new(walled.shape.course.as_ref().unwrap(), &walled.shape, frame, seed);
+        let [walled, open] = [&walled, &open].map(|recipe| crate::shape::shape(recipe, frame, seed, Some(&course)));
+        let mut foot = 0;
+        for (k, &beyond) in course.beyond.data.iter().enumerate() {
+            let raised = walled.heights.data[k] - open.heights.data[k];
+            assert!(beyond > 0.0 || raised == 0.0, "seed {seed}: the floor is raised {raised} m");
+            foot += usize::from(raised > 10.0);
+        }
+        assert!(foot > 1000, "walls stand beyond it");
     }
 }

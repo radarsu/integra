@@ -34,6 +34,27 @@ pub struct Stretch {
     /// What the river does here (`shape.river`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub river: Option<StretchRiver>,
+    /// It is looked along from end to end: what grows may stand back from every line of sight along its
+    /// path (needs `shape.path`; [`crate::view`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<StretchView>,
+}
+
+/// The view a stretch is ([`crate::view`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StretchView {
+    #[serde(default, skip_serializing)]
+    pub note: Option<String>,
+    /// How far its ground goes out beside the lines of sight along the path, metres.
+    pub beside: f32,
+    /// How far short of the stretch's two ends it begins, metres (negative: over into its neighbours).
+    #[serde(default, skip_serializing_if = "zero")]
+    pub short: f32,
+    /// How much of its share of the course's heights (`profile`, `steps`) it takes, 0..1: at 0 it is level
+    /// from end to end, seen along both up the course and down it, and what lies between climbs for it.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub level: f32,
 }
 
 /// The river through a stretch.
@@ -84,6 +105,10 @@ fn is_one(x: &f32) -> bool {
     *x == 1.0
 }
 
+fn zero(x: &f32) -> bool {
+    *x == 0.0
+}
+
 fn is_false(x: &bool) -> bool {
     !*x
 }
@@ -128,6 +153,14 @@ pub(super) fn check(course: &CourseSpec, river: bool, path: bool) -> Result<(), 
             if r.crosses && !path {
                 return Err(format!("{} is where the path fords it: it needs `shape.path`", what("river.crosses")));
             }
+        }
+        if let Some(v) = &s.view {
+            if !path {
+                return Err(format!("{} is what is seen along the path: it needs `shape.path`", what("view")));
+            }
+            range(what("view.beside"), [v.beside; 2], 0.0, 200.0)?;
+            range(what("view.short"), [v.short; 2], -100.0, 100.0)?;
+            range(what("view.level"), [v.level; 2], 0.0, 1.0)?;
         }
         if course.stretches[..i].iter().any(|o| o.name == s.name) {
             return Err(format!("two of shape.course.stretches are named `{}`", s.name));

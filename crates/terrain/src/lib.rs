@@ -70,7 +70,8 @@
 //!   `outline` (`radii`, `weight`, `reach`: a shape drawn by hand round that point, its distance
 //!   on evenly spaced bearings from -Z clockwise joined by a closed spline, `weight` inside it to
 //!   none `reach` metres past its line: walls and shores exactly where a level needs them,
-//!   [`recipe::Outline`]), `invert` to flip it; masks naming the same `region` share their noise; its own `warp` (`scale`, `amount`
+//!   [`recipe::Outline`]), by `line` and `view` (`[weight, reach]`: closeness to the course and to the
+//!   ground of its views, negative to keep off them), `invert` to flip it; masks naming the same `region` share their noise; its own `warp` (`scale`, `amount`
 //!   metres) bends where the region noise is read, so its patches bay and run together rather
 //!   than round off into blobs; `height` (a band of the ground's height as the layer finds it)
 //!   weighs it last, keeping a layer to low ground or high.
@@ -83,7 +84,8 @@
 //!   room between the map's sides, less the floor's half width and `margin` metres), with a floor
 //!   `width` wide (a range, varying along it over `width_scale` metres) and `pockets` (side bays:
 //!   `count`, `length`, `width`). With `shape.edges`, the walls rise beyond the floor's edge as at
-//!   the border (and masks' `edge` weight gathers there), so the valley bends with the line.
+//!   the border (and masks' `edge` weight gathers there), so the valley bends with the line, and
+//!   where it runs near the border that rises from the floor's edge too: a floor is never in its foot.
 //!   `profile` (`[along, low, high]` points, each height drawn per map, eased between) raises the
 //!   ground along it before weathering; `steps` (`count`, signed `height`, a riser `sharp`
 //!   metres long, its edge meandering across by `skew`) after it, so they stay sharp; `ends`
@@ -93,7 +95,10 @@
 //!   long (a range), there at all with its `chance`, with a floor `open` (0..1 of `width`, a range), its line swinging `sway` of its room, the walls
 //!   beside it rising over `walls` times their own width, and its `river`: `width` times its own,
 //!   `away` times as far from the path, parted round an `island` (a half width, a range, metres),
-//!   or `crosses` the path at a ford. `mouths` (`length`, a share of the way; `width`; `swing`
+//!   or `crosses` the path at a ford. A stretch with a `view` is looked along from end to end
+//!   ([`view`]): the ground every line of sight along its path crosses and `beside` metres more is the
+//!   view's, `short` metres short of its ends, and it takes only `level` (0..1) of its share of the
+//!   heights along the course, what lies between climbing for it. `mouths` (`length`, a share of the way; `width`; `swing`
 //!   metres; `walls`) is how it leaves the map at either end: going out of sight round a last bend.
 //! - **`shape.late`**: layers as `shape.layers`, applied after weathering (so a sharp mask makes
 //!   sheer walls: mesas, pillars, crags). Masks may weigh closeness to the course's line by
@@ -106,7 +111,8 @@
 //!   Where farmers would cut them, read off the ground before: with `tread` (`[least, full]`
 //!   metres) only where a step's tread would stay at least that wide (fully from `full`), and with
 //!   `above` (a band, metres above the floor within 60 m: [`habitat`]) only that far up the
-//!   slopes, so they lie in blocks over the valley floor and fade out at the blocks' edges.
+//!   slopes, so they lie in blocks over the valley floor and fade out at the blocks' edges. `bed`
+//!   (metres) is the deepest water stands on them: what lies under it is filled up level, as a paddy is.
 //! - **`shape.path`** (needs a course), after the basins: a trail on the course's line moved
 //!   `offset` metres to +X and wandering by `meander` (`scale`, `amount`); its height the ground's
 //!   along it averaged over `smooth` metres and kept within `grade` (rise/run), so it climbs steps
@@ -160,10 +166,11 @@
 //!   (bool), `height`, `slope` (rise/run), `moisture`, `shore` (signed distance to the waterline:
 //!   positive on land, negative in water), `path` (distance to the path's line), `floor` (metres
 //!   out from the edge of the course's floor, negative on it: the open middle of its broad reaches
-//!   is `[-1000, -15]`), `terraced` (how much of the ground the terraces cut, 0..1), each
+//!   is `[-1000, -15]`), `view` (metres out of the ground of the nearest view, negative on it: what is open from
+//!   one end of such a stretch to the other), `terraced` (how much of the ground the terraces cut, 0..1), each
 //!   `[low, high]`. A sample no rule matches takes the
 //!   last. `jitter` adds noise to the tested values (`height`, `slope`, `moisture`, `shore`, and
-//!   `path` and `floor` in metres) so borders meander, moisture past 1 too (so what wants the wettest
+//!   `path`, `floor` and `view` in metres) so borders meander, moisture past 1 too (so what wants the wettest
 //!   ground asks for `[0.5, 2]`); `colors` (one or two, mixed in patches of `patches` metres) are
 //!   for drawing, blended towards its `far` colours
 //!   where the ramp rises (drawing only). A zone marked `"painted": true` is
@@ -179,15 +186,15 @@
 //!   far out its full and far levels of detail are drawn), `shadows` (whether it casts any), `ramp` (density weights `[at 0, at 1]` of the
 //!   ramp), and how it grows (see [`scatter`]):
 //!   `fall` (talus and stream beds: `from`, `repose`, `runout`, `full`, `beds`, `stray`, `sort`),
-//!   `niche` (bands of `moisture`, `slope`, `height`, `above`, `shore`, `drained`, `path`, `floor`
-//!   and `light`: how much of the sky the crowns of the layers before it leave), `groves`
+//!   `niche` (bands of `moisture`, `slope`, `height`, `above`, `shore`, `drained`, `path`, `floor`,
+//!   `view` and `light`: how much of the sky the crowns of the layers before it leave), `groves`
 //!   (`spacing`, `chance`, `radius`, `open`, `group`, `taper`: old and large in a stand's middle,
 //!   young and close at its edge), `edge` (`trees`, `boost`, `tall`), `kin` (it stands by what
 //!   already grew `of` the layers named, `count` round each, `chance` having any, `away` metres from
 //!   its edge, or off its `end`: stones in families, a stump at its trunk's butt), `rests` (it lies
 //!   on the ground under all of its foot, or nowhere: `bury`, the most of its height that may lie
-//!   under; `long`, its half length, laid along the contour) and `settled` (metres off what a
-//!   settlement built).
+//!   under; `long`, its half length, laid along the contour), `rows` (set out by hand, one in every square of `spacing`,
+//!   all turned alike: a crop) and `settled` (metres off what a settlement built).
 //! - **`cover`** (drawing only, not part of the fingerprint): ground cover drawn as blades, see
 //!   [`cover`]: `density` blades per m² by zone where the ground is all turf, `grass` (the zone
 //!   material's grass weight where blades begin and reach full density), blade `height`, `width`
@@ -246,6 +253,7 @@ pub mod shape;
 pub mod site;
 pub mod streams;
 pub mod tops;
+pub mod view;
 pub mod water;
 pub mod zones;
 
@@ -416,7 +424,7 @@ impl Land {
         stage_done("thermal");
         erosion::gullies(&mut ground, &recipe.erosion, weather);
         stage_done("gullies");
-        let terraced = shape::late(&mut ground, recipe, derive(seed, salt("shape")), course.as_ref());
+        let mut terraced = shape::late(&mut ground, recipe, derive(seed, salt("shape")), course.as_ref());
         stage_done("late");
         if let Some(basins) = &recipe.shape.basins {
             shape::carve_basins(&mut ground, basins, derive(seed, salt("basins")));
@@ -442,7 +450,18 @@ impl Land {
         stage_done("streams");
         let river = course.as_ref().and_then(|c| c.river.as_ref());
         let trail = trail.as_ref().map(|(spec, laid)| (*spec, laid));
-        let hydrology = water::hydrology(&mut ground, &recipe.water, river, streams.as_ref(), pond.as_ref(), trail);
+        // What a river, a stream or the pond was carved through is no terrace's any more.
+        if let Some(cut) = &mut terraced {
+            let carved = [river.map(|r| &r.pools), streams.as_ref().map(|s| &s.pools), pond.as_ref().map(|p| &p.under)];
+            for pools in carved.into_iter().flatten() {
+                cut.data.iter_mut().zip(&pools.data).filter(|(_, p)| **p != 0).for_each(|(c, _)| *c = 0.0);
+            }
+        }
+        let mut hydrology = water::hydrology(&mut ground, &recipe.water, river, streams.as_ref(), pond.as_ref(), trail);
+        let bed = recipe.shape.terraces.iter().filter_map(|t| t.bed).reduce(num::min);
+        if let (Some(cut), Some(bed)) = (&terraced, bed) {
+            water::puddle(&mut ground, &mut hydrology, cut, bed);
+        }
         stage_done("water");
         let mut slope = Grid::new(frame.nx, frame.nz, 0.0f32);
         for j in 0..frame.nz {

@@ -69,7 +69,7 @@ fn a_site_toward_a_point_is_the_nearest_that_qualifies() {
 
 /// A valley along a bending course: walls, a stepped profile, a pocket, mesas, terraces, a path,
 /// a river and a ramp.
-fn course_json() -> Value {
+pub(crate) fn course_json() -> Value {
     json!({
         "name": "test course",
         "size": [120, 320],

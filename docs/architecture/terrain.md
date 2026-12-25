@@ -160,7 +160,8 @@ Land + Props + hero sun ─► Details ─► pieces of any square, on demand (s
 - **Shaped where people and water would shape it.** A course map's terraces are cut only where
   farmers would cut them (`shape.terraces`: `tread`, where a step's tread stays wide enough;
   `above`, a band of height over the floor), so they lie in blocks over the valley floor with the
-  woods above; a basin may be several hollows run together (`shape.basins.lobes`), so a marsh's
+  woods above, and where water stands on them their beds are puddled level a hand under it (`bed`),
+  as deep as rice stands in; a basin may be several hollows run together (`shape.basins.lobes`), so a marsh's
   pools are lobed and ragged; a river runs whichever way cuts the least into the land, and the
   valley's floor is let down with it wherever it would hump over its water, so no road beside it is
   cut off by its banks; a pond's shore bays and juts, its bed
@@ -174,6 +175,19 @@ Land + Props + hero sun ─► Details ─► pieces of any square, on demand (s
   narrows, and the view it opens on) and no two are alike. It leaves the map as a valley leaves a
   picture (`mouths`): round a last bend, behind the shoulder of its own wall, between borders left
   open (`edges.sides`). Nothing closes the end, so what lies beyond has to be drawn: a backdrop.
+  Where its floor runs near a border left standing, that rises from the floor's own edge: raised in
+  its foot, a floor was let down for its river again by more than it had risen, and the river stood
+  in a trench for the rest of its way.
+- **A course has views.** A stretch may be one that is looked along from end to end
+  (`integra_terrain::view`, a stretch's `view`). The ground every line of sight between two points of
+  its path crosses, the inside of its every bend with it, and some metres beside that, is the view's:
+  the hull of the path there, worked out before anything is shaped (`Course::views`, and every
+  sample's distance out of the nearest one in `Course::view`). The land is not cut for it; whatever
+  would stand in it asks: a zone, a scatter layer's niche, a layer's mask (tables and terraces that
+  keep off a view, or gather round it). So the wood closes over the road between two views and stands
+  back in them, however the road bends, and what a game sets at the end of one is seen from all of
+  it. A view may be `level`: a road that climbs through its view shows its walker a wall of ground
+  going up and nothing going down, so the views keep their height and what lies between climbs.
 - **Ways are laid, not cut.** A path and a river find their lines and widths before the land is
   shaped (`course::Ways`), the river clear of the path but at its fords, and the course's floor goes
   round with both, so neither ever runs into a wall it would have to slot through. The ground is

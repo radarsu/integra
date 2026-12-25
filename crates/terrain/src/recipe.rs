@@ -16,7 +16,7 @@ mod stretches;
 mod water;
 
 pub use self::growth::{Edge, Fall, Groves, Kin, Niche, Rests};
-pub use self::stretches::{Mouths, Stretch, StretchRiver};
+pub use self::stretches::{Mouths, Stretch, StretchRiver, StretchView};
 pub use self::water::{Moisture, Water};
 
 /// A whole biome: map size, how the ground is shaped and weathered, where water settles, what
@@ -107,7 +107,8 @@ pub struct Shape {
 /// The course: a line from the map's +Z edge (`along` 0) to its -Z edge (`along` 1) through
 /// `bends` points swaying to alternate sides, with a floor `width` wide around it (and side
 /// `pockets`). With `shape.edges`, the walls rise beyond the floor's edge as they do at the map's
-/// border, so the valley bends with the line. Its `profile` and `steps` raise the ground along it.
+/// border, so the valley bends with the line; near the border that rises from the floor's
+/// edge too, so a floor is never in its foot. Its `profile` and `steps` raise the ground along it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CourseSpec {
@@ -187,6 +188,10 @@ pub struct Pockets {
 /// above the floor, the lowest ground within [`crate::habitat::FLOOR_REACH`]) keeps them within
 /// the reach of the water, off the floor itself and below the spring line. Where they fade, the
 /// steps soften into the slope rather than ending at a cut.
+///
+/// `bed`: the water standing on them is no deeper than this, metres: whatever lies under it is filled
+/// up level, as a paddy's bed is puddled, so a crop stands in it (a river's pools, a stream's and the
+/// `pond` keep theirs).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Terraces {
@@ -209,6 +214,8 @@ pub struct Terraces {
     pub tread: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub above: Option<Band>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bed: Option<f32>,
 }
 
 /// A trail along the course (its line `offset` and `meander`ing from the course's): the ground along its line, averaged over `smooth` metres and kept
@@ -433,6 +440,11 @@ pub struct Mask {
     /// off it). Needs `shape.course`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<[f32; 2]>,
+    /// Weight of closeness to a view's ground, `[weight, reach]`: `weight` on it falling to 0 at `reach`
+    /// metres out of it (negative: what would stand before what is looked at is kept off it). Needs a
+    /// stretch of the course with a `view` ([`crate::view`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<[f32; 2]>,
     /// Use `1 - mask`.
     #[serde(default)]
     pub invert: bool,
@@ -882,6 +894,10 @@ pub struct Zone {
     /// where it narrows under 28.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor: Option<[f32; 2]>,
+    /// Distance out of the nearest view's ground, metres, negative on it (needs a stretch with a `view`,
+    /// [`crate::view`]): `[-1000, 0]` is what is open from end to end of such a stretch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<[f32; 2]>,
     /// How much of it a terrace is cut into (`shape.terraces`), 0..1: `[0.5, 1]` is terraced ground
     /// alone, its treads and risers, and `[0, 0.5]` all other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1019,6 +1035,11 @@ pub struct ScatterLayer {
     /// ground, as what is rooted there does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rests: Option<Rests>,
+    /// Set out by hand: one in the middle of every square of `spacing` metres, their rows running along
+    /// the map, all turned alike (a crop in its field), wherever a roll under `density` times the
+    /// square leaves it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rows: bool,
     /// Metres kept off anything a settlement built (the grid `Land::scatter_avoiding` is given),
     /// beyond its footprint: tended land is cleared of wild rocks and brush.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -1404,6 +1425,11 @@ impl Recipe {
         hash.finish()
     }
 
+    /// Whether a stretch of its course is looked along ([`Stretch::view`]).
+    fn has_view(&self) -> bool {
+        self.shape.course.as_ref().is_some_and(|c| c.stretches.iter().any(|s| s.view.is_some()))
+    }
+
     /// The index of a zone by name.
     pub fn zone(&self, name: &str) -> Option<usize> {
         self.zones.rules.iter().position(|z| z.name == name)
@@ -1452,7 +1478,10 @@ impl Recipe {
             if let Some(b) = mask.height
                 && !(b.iter().all(|v| v.is_finite()) && b[0] <= b[1] && b[1] <= b[2] && b[2] <= b[3])
             {
-                return Err(format!("`{n}`: {} must be [from, full, until, to] in order, is {b:?}", what("mask.height")));
+                return Err(format!(
+                    "`{n}`: {} must be [from, full, until, to] in order, is {b:?}",
+                    what("mask.height")
+                ));
             }
             if let Some(warp) = &mask.warp {
                 positive(&what("mask.warp.scale"), warp.scale)?;
@@ -1484,7 +1513,10 @@ impl Recipe {
                 finite(&what("mask.at"), x)?;
                 finite(&what("mask.at"), z)?;
                 if mask.centre.is_none() && mask.outline.is_none() {
-                    return Err(format!("`{n}`: {} needs a `centre` or an `outline` to measure from it", what("mask.at")));
+                    return Err(format!(
+                        "`{n}`: {} needs a `centre` or an `outline` to measure from it",
+                        what("mask.at")
+                    ));
                 }
             }
             if let Some([weight, reach]) = mask.line {
@@ -1494,8 +1526,27 @@ impl Recipe {
                     return Err(format!("`{n}`: {} needs `shape.course`", what("mask.line")));
                 }
             }
-            if mask.scale.is_none() && mask.edge == 0.0 && mask.centre.is_none() && mask.outline.is_none() && mask.line.is_none() {
-                return Err(format!("`{n}`: {} needs a `scale`, an `edge`, a `centre`, an `outline` or a `line` weight", what("mask")));
+            if let Some([weight, reach]) = mask.view {
+                finite(&what("mask.view"), weight)?;
+                positive(&what("mask.view reach"), reach)?;
+                if !self.has_view() {
+                    return Err(format!(
+                        "`{n}`: {} asks for a view, and no stretch of the course is one",
+                        what("mask.view")
+                    ));
+                }
+            }
+            if mask.scale.is_none()
+                && mask.edge == 0.0
+                && mask.centre.is_none()
+                && mask.outline.is_none()
+                && mask.line.is_none()
+                && mask.view.is_none()
+            {
+                return Err(format!(
+                    "`{n}`: {} needs a `scale`, an `edge`, a `centre`, an `outline`, a `line` or a `view` weight",
+                    what("mask")
+                ));
             }
             Ok(())
         };
@@ -1535,7 +1586,9 @@ impl Recipe {
             positive("shape.course.width_scale", c.width_scale)?;
             for (k, p) in c.profile.iter().enumerate() {
                 if !(0.0..=1.0).contains(&p[0]) || (k > 0 && p[0] < c.profile[k - 1][0]) {
-                    return Err(format!("`{n}`: shape.course.profile points are [along, low, high], along 0..1 in order"));
+                    return Err(format!(
+                        "`{n}`: shape.course.profile points are [along, low, high], along 0..1 in order"
+                    ));
                 }
                 ordered("shape.course.profile height", [p[1], p[2]])?;
             }
@@ -1592,6 +1645,9 @@ impl Recipe {
                 && !(b.iter().all(|v| v.is_finite()) && b[0] <= b[1] && b[1] <= b[2] && b[2] <= b[3])
             {
                 return Err(format!("`{n}`: {} must be [from, full, until, to] in order, is {b:?}", what("above")));
+            }
+            if let Some(bed) = t.bed {
+                positive(&what("bed"), bed)?;
             }
             if self.shape.terraces[..i].iter().any(|o| o.name == t.name) {
                 return Err(format!("`{n}`: two terraces are named `{}`", t.name));
@@ -1833,14 +1889,33 @@ impl Recipe {
                 return Err(format!("`{n}`: zone `{}` needs one or two far colors", zone.name));
             }
             if zone.path.is_some() && self.shape.path.is_none() {
-                return Err(format!("`{n}`: zone `{}` asks for a distance to a path the recipe has none of", zone.name));
+                return Err(format!(
+                    "`{n}`: zone `{}` asks for a distance to a path the recipe has none of",
+                    zone.name
+                ));
             }
             if zone.floor.is_some() && self.shape.course.is_none() {
-                return Err(format!("`{n}`: zone `{}` asks for a course's floor, and the recipe has no course", zone.name));
+                return Err(format!(
+                    "`{n}`: zone `{}` asks for a course's floor, and the recipe has no course",
+                    zone.name
+                ));
             }
-            for (what, range) in
-                [("height", zone.height), ("slope", zone.slope), ("moisture", zone.moisture), ("shore", zone.shore), ("path", zone.path), ("floor", zone.floor), ("terraced", zone.terraced)]
-            {
+            if zone.view.is_some() && !self.has_view() {
+                return Err(format!(
+                    "`{n}`: zone `{}` asks for a view, and no stretch of the course is one",
+                    zone.name
+                ));
+            }
+            for (what, range) in [
+                ("height", zone.height),
+                ("slope", zone.slope),
+                ("moisture", zone.moisture),
+                ("shore", zone.shore),
+                ("path", zone.path),
+                ("floor", zone.floor),
+                ("view", zone.view),
+                ("terraced", zone.terraced),
+            ] {
                 if let Some(r) = range {
                     ordered(&format!("zone `{}`.{what}", zone.name), r)?;
                 }
@@ -1872,6 +1947,12 @@ impl Recipe {
                 }
             }
             growth::check(layer).map_err(|e| format!("`{n}`: {e}"))?;
+            if layer.niche.as_ref().is_some_and(|niche| niche.view.is_some()) && !self.has_view() {
+                return Err(format!(
+                    "`{n}`: {} asks for a view, and no stretch of the course is one",
+                    what("niche.view")
+                ));
+            }
             for of in layer.kin.iter().flat_map(|k| &k.of) {
                 if !self.scatter[..i].iter().any(|l| l.name == *of) {
                     return Err(format!("`{n}`: {} names `{of}`, which is no earlier layer", what("kin.of")));
