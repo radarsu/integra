@@ -40,8 +40,8 @@
 //! the second is the same scatter but for the ground kept clear. Then each [`Thing`] is one of:
 //!
 //! - **a scatter prop**: `Props::plant(recipe, layer, [[x, y, z, scale, turn]])`, in any way it faces;
-//! - **a building or furnishing of a settlement**: `Spot { at: [x, z], facing: thing.quarter(), floor:
-//!   None, size: its body's width and depth }`. Such a thing is [`Body::square`] in the book: it and
+//! - **a building or furnishing of a settlement**: `Spot { at: [x, z], facing: thing.quarter(), size:
+//!   its body's width and depth }`, `loose` where it has no foundation. Such a thing is [`Body::square`] in the book: it and
 //!   its whole piece are laid out on the quarters of the compass, so nothing is turned out of its
 //!   place by the rounding;
 //! - **a kit of the game's own**, at [`Thing::at`], turned [`Thing::turn`] about +Y.

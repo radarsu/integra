@@ -11,8 +11,9 @@ places:
 
 ```text
 Scene (land, growth, road, reserved) + Book + seed ─► a tale, by weight, of those told on such a road
-  ─► beats: landmarks (what calls along the most of the road first) ─► waysides, one every so many seconds
-            ─► hidden places and nature's own, where the road is quietest
+  ─► beats: landmarks (what calls along the most of the road first, until they call along enough of it)
+            ─► waysides, one every so many seconds ─► hidden places and nature's own, where the road is quietest
+            ─► one more wherever a walker would still meet nothing new for too long
   ─► for each beat: every piece's sites scored on a 4 m grid ─► the best looked at closely (level, seen, hidden)
             ─► the tale's pieces race for it, by weight and by how good their site is
             ─► the winner's trail ─► its parts laid out, each on its own ground ─► or the next site, or the next piece
@@ -37,14 +38,25 @@ Composition { places, things, trails, clear, … }
 - **Paced in seconds.** `pace` is in the walker's seconds, not metres: waysides one every
   `every` seconds (drawn anew for each, moved up to a third of the way to the next where the land is
   better there, two thirds where nothing nearer will do), so many landmarks, hidden places and
-  vignettes. A landmark at the road's side is a wayside beat of its own, none is wanted hard by a camp
-  or a waystone, and what lies between beats is left quiet.
+  vignettes. Landmarks are added, from the least of `landmarks` to the most, until they call along
+  `calling` of the road, the way they call less. A landmark at the road's side is a wayside beat of its
+  own, none is wanted hard by a camp or a waystone, and a wayside keeps its distance from what is
+  passed before and after it. Then the road is walked in the mind, both ways: every place is noticed
+  somewhere between as soon as it can be and as late. Where that may leave nothing new for more than
+  `quiet` seconds either way, one more wayside is set, or a vignette where no wayside will do, and only
+  where it breaks that silence. What lies between beats is otherwise left quiet. A tale that still leaves
+  the road quieter than its pace, or called along less of it, counts as short of beats by as much, and
+  gives way to the next as one with places missing does.
+- **Framed.** Nothing is scattered in the gap between a landmark or a wayside and the road, nor within a
+  piece's `open`: the woods close round a place, never in front of it.
 - **Parts laid out by relation.** A piece's parts are laid in its own frame (+z the way it faces, +x
   to the right of whoever looks at it from there, one way or the other about at random): at a point,
-  round a ring, along a row, beside an earlier part, strewn, along both sides of its trail, or at the
-  trail's mouth by the road. Each thing is checked where it stands: off the road unless it `spans` it,
-  out of the water unless it `floats`, on ground that rises under it by no more than a quarter of its
-  height, over no edge, in nothing else and on no trail; one that fails looks a little about, and a
+  round a ring, along a row, beside an earlier part, strewn, along both sides of its trail, over it (a
+  stair of gates), or at the trail's mouth by the road. Each thing is checked where it stands: off the
+  road unless it `spans` it, out of the water unless its part `floats` (on it, or on its bed where the
+  thing `wades`, in water no deeper than that), on ground that rises under it by no more than a quarter
+  of its height, or than it says it `sinks`, over no edge, in nothing else and on no trail but one it
+  spans; one that fails looks a little about, and a
   part that must be there and cannot gives the site up. A tale's looks differ by what the parts say
   may vary (`count`, `chance`, `missing`, `turn`, `loose`, `scale`, several `things` by weight), and by
   the ground: no two sites have room for the same things.
@@ -78,7 +90,7 @@ let mut props = land.scatter_avoiding(&reserved, &kept);  // the same scatter, b
 | A thing is | Stood by | From a `Thing` |
 |---|---|---|
 | a scatter prop (a stone, a stump, a lantern) | `Props::plant(recipe, layer, [[x, y, z, scale, turn]])` | `[at[0], at[1], at[2], scale, turn]`: any way it faces |
-| a settlement's building or furnishing | a landmark's `Place::Spot`, or `Furnish::spots` | `Spot { at: [at[0], at[2]], facing: quarter(), floor: None, size: its body's width and depth }` |
+| a settlement's building or furnishing | a landmark's `Place::Spot`, or `Furnish::spots` | `Spot { at: [at[0], at[2]], facing: quarter(), size: its body's width and depth }`, `loose` where it is set down without a foundation (a cart, a gate over a trail) |
 | a kit of the game's own | the game | its foot at `at`, turned `turn` of a full turn about +Y (+Z at 0, +X at a quarter) |
 
 - **What a settlement builds is `square`** in the book. Buildings stand on the quarters of the
@@ -90,7 +102,8 @@ let mut props = land.scatter_avoiding(&reserved, &kept);  // the same scatter, b
   settlement smooths, grades and levels as it builds, so plan it on the land first and read the
   ground's height again for what stands beside it.
 - **`at` is the lowest ground under a thing**, so no side of it hangs in the air; on a slope its other
-  side is let into the ground, by a quarter of its height at most.
+  side is let into the ground, by a quarter of its height at most (`Body::sinks` where that is too much:
+  what people set down, they set down level).
 
 ## Seeing one
 

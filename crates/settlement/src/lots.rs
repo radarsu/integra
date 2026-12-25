@@ -81,6 +81,9 @@ enum Stand {
     /// fitted, graded or painted, its plinth from the lowest land under it up to a step above
     /// that face ([`FOUNDATION_RISE`]).
     Floor(f32),
+    /// Set down by hand on the ground as it lies by then, without a foundation: on the lowest of it
+    /// under the footprint.
+    Loose,
 }
 
 /// How an archetype would stand on a footprint, if it may: the foundation and the floor level.
@@ -157,6 +160,7 @@ fn settle(
         Stand::Fitted => fit(p, &a, ground).into_iter().collect(),
         Stand::Hand => vec![fit(p, &a, ground).unwrap_or_else(|| (Foundation::Pad, p.ground_under(ground).mean))],
         Stand::Floor(y) => vec![(Foundation::Pad, y)],
+        Stand::Loose => vec![(Foundation::Pad, p.ground_under(footprint).low)],
     };
     // The first way it may stand where the town places it: its way out clear of what stands
     // about it, and with a front yard, if its archetype keeps one, free and a way in across it
@@ -189,12 +193,13 @@ fn settle(
         }
         Some((foundation, floor, front.map(|(_, r, w)| (r, w))))
     })?;
-    let on_land = !matches!(stand, Stand::Floor(_));
+    let on_land = !matches!(stand, Stand::Floor(_) | Stand::Loose);
     let blend = p.recipe.grading.blend;
     let mut low = p.ground_under(footprint).low;
     let yard = p.zone(&p.recipe.paint.yard);
     // A solid foundation under it: a plinth whose top is its floor.
-    let plinth = matches!(foundation, Foundation::Pad | Foundation::Terrace) && !form.spans_road;
+    let plinth =
+        matches!(foundation, Foundation::Pad | Foundation::Terrace) && !form.spans_road && stand != Stand::Loose;
     let grounded = plinth && on_land;
     // Grade every vertex of the terrain triangles touching the footprint, including those
     // just outside it. A fixed apron alone misses corners on coarser heightfields.
@@ -1053,7 +1058,11 @@ pub fn landmarks(p: &mut Planner) {
                 for spot in &landmark.spots {
                     let (w, d) = spot_size(&a, spot);
                     let fp = rect(spot.at[0], spot.at[1], w, d, spot.facing);
-                    let stand = spot.floor.map_or(Stand::Hand, Stand::Floor);
+                    let stand = match spot.floor {
+                        Some(y) => Stand::Floor(y),
+                        None if spot.loose => Stand::Loose,
+                        None => Stand::Hand,
+                    };
                     settle(p, archetype, fp, w, d, spot.facing, u8::MAX, u32::MAX, 1.0, stand, MARGIN, &mut rng);
                 }
             }

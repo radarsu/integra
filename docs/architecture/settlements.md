@@ -44,7 +44,10 @@ Planned { land (graded, painted), town } ─► scatter_avoiding(town.built) ─
   (`seen`) (`integra_settlement::compose`, `enclosure`).
 - **Foundations from the ground.** A footprint on near-level ground is levelled into a pad, on a
   moderate slope cut into a terrace with retaining walls, on a steep one set on a deck of stilts,
-  over shallow water on piles. So towns climb mountainsides and stand over lakes.
+  over shallow water on piles. So towns climb mountainsides and stand over lakes. A landmark's building
+  placed by hand (`Place::Spot`) is fitted to the land the same way, stands on a `floor` of its own, or
+  is `loose`: set down on the ground as it lies by then, with no foundation, nothing graded and
+  nothing painted (a cart, a lamp on its foot).
 - **Planned here, built in a style.** Where every building stands, its footprint, foundation,
   floor level and how tall it may grow are planned by the engine; what it is built as is the
   town's `Style` (`integra_settlement::Style`), which the game gives to `Settlement::plan`. A

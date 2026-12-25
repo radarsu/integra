@@ -41,8 +41,15 @@ pub struct Pace {
     pub notice: f32,
     /// Seconds between one wayside beat and the next, drawn anew for each.
     pub every: [f32; 2],
-    /// How many landmarks, hidden places and natural vignettes a road has.
+    /// The longest a walker goes, either way, with nothing of the tale coming in sight for the first
+    /// time, seconds: what is quieter than that once every beat has its place is given one more.
+    pub quiet: f32,
+    /// The least landmarks a road has and the most: past the least, one more is looked for as long as
+    /// they do not call along `calling` of it.
     pub landmarks: [u32; 2],
+    /// The share of the road, walked either way, a landmark is to be in sight from.
+    pub calling: f32,
+    /// How many hidden places and natural vignettes a road has.
     pub hidden: [u32; 2],
     pub natural: [u32; 2],
 }
@@ -64,6 +71,14 @@ pub struct Body {
     /// over the road.
     #[serde(default, skip_serializing_if = "is_false")]
     pub spans: bool,
+    /// In a part that `floats` it stands on the bed under the water, not on the water (a gate out in a
+    /// lake): the depth it bears, metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wades: Option<f32>,
+    /// How far at most the ground may rise under it, metres, where a quarter of its height is more: on a
+    /// slope it stands on the lowest of it, let into the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sinks: Option<f32>,
     /// Metres round it kept clear of scatter; none: a quarter of its height, 0.4 to 3 m (a tall
     /// thing needs room for the crowns beside it, a stone has ferns against it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,7 +313,7 @@ pub struct Part {
     /// Metres kept between each of its things and everything else that stands.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub gap: f32,
-    /// It lies on the water; anything else is never placed in it.
+    /// It lies on the water, or stands in it ([`Body::wades`]); anything else is never placed in it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub floats: bool,
 }
@@ -321,6 +336,9 @@ pub enum Lay {
     Strewn { radius: f32 },
     /// Along both sides of the piece's trail, `every` so many metres, `out` from its middle.
     Trail { every: f32, out: f32 },
+    /// Over the piece's trail, `every` so many metres of it from the piece down: the gates its way
+    /// passes under, each of which must span it ([`Body::spans`]).
+    Over { every: f32 },
     /// Where the piece's trail leaves the road, `out` from its middle, one side after the other:
     /// what tells whoever passes that something is up there.
     Mouth { out: f32 },
@@ -403,6 +421,12 @@ impl Book {
             if let Some(room) = body.room {
                 least(&at("room"), room, 0.0)?;
             }
+            if let Some(sinks) = body.sinks {
+                least(&at("sinks"), sinks, 0.0)?;
+            }
+            if let Some(deep) = body.wades {
+                positive(&at("wades"), deep)?;
+            }
         }
         for (name, way) in &self.ways {
             positive(&format!("way `{name}`: width"), way.width)?;
@@ -430,6 +454,10 @@ impl Pace {
         positive("pace.notice", self.notice)?;
         ordered("pace.every", self.every)?;
         positive("pace.every", self.every[0])?;
+        positive("pace.quiet", self.quiet)?;
+        if !(0.0..=1.0).contains(&self.calling) {
+            return Err(format!("pace.calling is {}, not a share of the road, 0 to 1", self.calling));
+        }
         for (name, n) in [("landmarks", self.landmarks), ("hidden", self.hidden), ("natural", self.natural)] {
             counts(&format!("pace.{name}"), n)?;
         }
@@ -575,6 +603,7 @@ impl Part {
             Lay::Beside { distance, .. } => distance.to_vec(),
             Lay::Strewn { radius } => vec![*radius],
             Lay::Trail { every, out } => vec![*every, *out],
+            Lay::Over { every } => vec![*every],
             Lay::Mouth { out } => vec![*out],
         } {
             if !v.is_finite() {
@@ -608,12 +637,18 @@ impl Part {
                 positive(&at("lay.strewn.radius"), *radius)?;
                 reach = *radius;
             }
-            Lay::Trail { .. } | Lay::Mouth { .. } if piece.trail.is_none() => {
+            Lay::Trail { .. } | Lay::Over { .. } | Lay::Mouth { .. } if piece.trail.is_none() => {
                 return Err(format!("{} is by the piece's trail, and it has none (`trail`)", at("lay")));
             }
             Lay::Trail { every, out } => {
                 positive(&at("lay.trail.every"), *every)?;
                 positive(&at("lay.trail.out"), *out)?;
+            }
+            Lay::Over { every } => {
+                positive(&at("lay.over.every"), *every)?;
+                if let Some(thing) = self.things.keys().find(|t| !book.things[*t].spans) {
+                    return Err(format!("{} is over the trail, and `{thing}` does not span it (`spans`)", at("lay")));
+                }
             }
             Lay::Mouth { out } => positive(&at("lay.mouth.out"), *out)?,
         }
@@ -625,7 +660,9 @@ impl Part {
                 piece.radius
             ));
         }
-        if self.faces == Faces::Row && !matches!(self.lay, Lay::Row { .. } | Lay::Trail { .. } | Lay::Mouth { .. }) {
+        if self.faces == Faces::Row
+            && !matches!(self.lay, Lay::Row { .. } | Lay::Trail { .. } | Lay::Over { .. } | Lay::Mouth { .. })
+        {
             return Err(format!("{} is `row`, and it is laid along neither a row nor a trail", at("faces")));
         }
         Ok(())

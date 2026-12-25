@@ -254,6 +254,30 @@ fn a_hamlet_stands_where_it_is_placed() {
     assert!(town.buildings.iter().any(|b| b.what == What::Bridge(0)), "its bridge is built");
 }
 
+/// What is set down loose stands on the lowest of the ground under it, and leaves that ground as it was:
+/// a cart on a slope, where a house would have its floor cut.
+#[test]
+fn what_is_loose_leaves_the_ground_as_it_lies() {
+    let at = [26.0, 26.0];
+    let planned = |loose: bool| {
+        let mut json = hamlet_json();
+        json["landmarks"][1]["spots"] = json!([{ "at": at, "facing": 3, "loose": loose }]);
+        let recipe = Recipe::from_value(json).unwrap();
+        Settlement::plan(&Land::shape(&valley(), 4), &recipe, &Blocks, 4, None).unwrap()
+    };
+    let (loose, fitted) = (planned(true), planned(false));
+    let before = Land::shape(&valley(), 4);
+    let under = |land: &Land| -> Vec<f32> {
+        (0..49).map(|k| land.ground.height_at(at[0] - 3.0 + (k % 7) as f32, at[1] - 3.0 + (k / 7) as f32)).collect()
+    };
+    let (was, is) = (under(&before), under(&loose.land));
+    assert_eq!(was, is, "its ground is as it was");
+    assert_ne!(was, under(&fitted.land), "where a building's is fitted to it");
+    let low = was.iter().copied().fold(f32::MAX, f32::min);
+    let floor = of(&loose.town, "tower")[0].origin[1];
+    assert!((floor - low).abs() < 0.1, "it stands at {floor}, over ground no lower than {low}");
+}
+
 #[test]
 fn placing_by_hand_is_checked() {
     let fails = |patch: Value, why: &str| {
@@ -271,6 +295,10 @@ fn placing_by_hand_is_checked() {
     fails(
         json!({ "landmarks": [ { "name": "lookout", "spots": [ { "at": [26, 26], "size": [0, 3] } ] } ] }),
         "size must be positive",
+    );
+    fails(
+        json!({ "landmarks": [ { "name": "lookout", "spots": [ { "at": [26, 26], "loose": true, "floor": 9.0 } ] } ] }),
+        "is `loose` on the ground, and has a `floor`",
     );
     fails(json!({ "routes": [ { "name": "the way in", "through": [[0, 0]] } ] }), "at least two points");
     fails(json!({ "routes": [ { "name": "the way in", "road": "main" } ] }), "names road kind `main`");

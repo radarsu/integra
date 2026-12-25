@@ -26,6 +26,12 @@ const APART: f32 = 5.0;
 const COPIES: f32 = 110.0;
 /// How near the road, metres off it, a landmark is itself the wayside beat where it stands.
 const PASSED: f32 = 30.0;
+/// How far off a wayside comes in sight, metres along the road: what a silence is broken by one at.
+const HAILS: f32 = 26.0;
+/// Metres of the road between two beats that are no longer one.
+const HEELS: f32 = 34.0;
+/// The most silences that are given a beat of their own.
+const FILLED: u32 = 10;
 /// Sites looked at closely for one piece of one beat (a landmark is looked for along the whole
 /// road), how many spots are asked for level ground to find them, and on how many of them the
 /// piece is laid out before it is given up.
@@ -44,6 +50,9 @@ struct Laid {
     score: f32,
     why: Vec<Reason>,
     things: Vec<Stood>,
+    /// Metres walked when it first comes in sight, walked on and walked back, at the soonest and at the
+    /// latest ([`Views::comes`]); none: it never does.
+    comes: [[Option<f32>; 2]; 2],
     trail: Option<Lane>,
     /// What its ragged clearing is drawn from.
     seed: u64,
@@ -88,7 +97,8 @@ struct Telling<'s, 'a> {
     missed: BTreeMap<usize, Miss>,
     /// Where on the road a landmark is in sight (each place looked from, each way).
     called: Vec<bool>,
-    /// Beats no piece could be found for.
+    /// How much is missing of a road told whole: beats no piece could be found for, and what the road is
+    /// left quiet and uncalled for past its pace ([`Telling::short`]).
     silent: u32,
 }
 
@@ -147,9 +157,11 @@ impl<'a> Stage<'a> {
         let mean = (every[0] + every[1]) * 0.5;
         let many = |beat: Beat, range: [u32; 2]| count(&mut stream(self.beat_seed(beat), "how many"), range);
 
-        let landmarks = many(Beat::Landmark, pace.landmarks);
-        for nth in 0..landmarks {
-            if !told.beat(Beat::Landmark, nth, &|_| 1.0) && nth < pace.landmarks[0] {
+        for nth in 0..pace.landmarks[1] {
+            if nth >= pace.landmarks[0] && told.calling() >= pace.calling {
+                break;
+            }
+            if !told.beat(Beat::Landmark, nth, &|_| 1.0, &|_| true) && nth < pace.landmarks[0] {
                 // A road nothing calls along is hardly told at all.
                 told.silent += 3;
             }
@@ -163,7 +175,9 @@ impl<'a> Stage<'a> {
             .map(|l| l.on as f32 * self.ground.road.step)
             .collect();
         let mut before = 0.0f32;
-        for (nth, target) in self.waysides(length, every).into_iter().enumerate() {
+        let targets = self.waysides(length, every);
+        let paced = targets.len() as u32;
+        for (nth, target) in targets.into_iter().enumerate() {
             if called.iter().any(|c| apart(*c, target) < every[0] * 0.25) {
                 before = target;
                 continue;
@@ -174,17 +188,16 @@ impl<'a> Stage<'a> {
             let kept: Vec<[f32; 2]> = self.reserved().collect();
             let placed = [0.35, 0.7].iter().any(|slide| {
                 let slide = slide * mean;
+                let passed = told.passed();
                 let wants = |s: f32| {
                     if s < before + every[0] * 0.5 {
                         return 0.0;
                     }
                     let off = (s - target) / slide;
-                    let w = called
-                        .iter()
-                        .fold(max(1.0 - off * off, 0.0), |w, c| w * smoothstep(0.0, every[0] * 0.3, apart(*c, s)));
+                    let w = max(1.0 - off * off, 0.0) * spaced(&passed, s);
                     kept.iter().fold(w, |w, [k, r]| w * (0.2 + 0.8 * smoothstep(0.0, every[0] * 0.2, apart(*k, s) - r)))
                 };
-                told.beat(Beat::Wayside, nth as u32, &wants)
+                told.beat(Beat::Wayside, nth as u32, &wants, &|_| true)
             });
             if placed {
                 before = told.laid.last().expect("just placed").on as f32 * self.ground.road.step;
@@ -214,11 +227,27 @@ impl<'a> Stage<'a> {
                     }
                     w
                 };
-                if !told.beat(beat, nth, &wants) && nth < range[0] {
+                if !told.beat(beat, nth, &wants, &|_| true) && nth < range[0] {
                     told.silent += 1;
                 }
             }
         }
+
+        // What is still too quiet, one way or the other, is given one more, the longest silence first:
+        // what is passed, else what nature has there.
+        let mut kept: Vec<Silence> = Vec::new();
+        for nth in 0..FILLED {
+            let Some(silence) = told.silences().into_iter().find(|s| !kept.contains(s)) else { break };
+            let passed = told.passed();
+            let wants = |s: f32| silence.broken(if silence.back { length - s } else { s }) * spaced(&passed, s);
+            let breaks = |l: &Laid| silence.shorter(&l.comes);
+            if !told.beat(Beat::Wayside, paced + nth, &wants, &breaks)
+                && !told.beat(Beat::Natural, pace.natural[1] + nth, &wants, &breaks)
+            {
+                kept.push(silence);
+            }
+        }
+        told.silent += told.short();
         told
     }
 
@@ -288,6 +317,38 @@ impl<'a> Stage<'a> {
     }
 }
 
+/// A stretch of the road nothing of the tale first comes in sight on, walked one way.
+#[derive(Clone, Copy, PartialEq)]
+struct Silence {
+    back: bool,
+    /// Metres walked when it begins and when it ends.
+    from: f32,
+    to: f32,
+}
+
+impl Silence {
+    /// How well something beside the road breaks it, passed `walked` metres on: best where it comes in
+    /// sight half way through.
+    fn broken(&self, walked: f32) -> f32 {
+        let half = (self.to - self.from) * 0.5;
+        let off = (walked - HAILS - self.from - half) / half;
+        max(1.0 - off * off, 0.0)
+    }
+
+    /// Whether what `comes` then ([`Laid::comes`]) leaves none of it as long as nearly all of it was: what
+    /// is in sight long before it is passed breaks no silence there.
+    fn shorter(&self, comes: &[[Option<f32>; 2]; 2]) -> bool {
+        let [Some(soonest), Some(latest)] = [0, 1].map(|k| comes[k][self.back as usize]) else { return false };
+        soonest > self.from && max(latest - self.from, self.to - soonest) < 0.85 * (self.to - self.from)
+    }
+}
+
+/// How well a beat at metre `s` of the road keeps apart from those `passed`, 0..1: one on another's heels
+/// is the same beat.
+fn spaced(passed: &[f32], s: f32) -> f32 {
+    0.1 + 0.9 * smoothstep(0.0, HEELS, passed.iter().fold(HEELS, |far, &p| min(far, apart(p, s))))
+}
+
 /// How far apart two places along the road are, metres.
 fn apart(a: f32, b: f32) -> f32 {
     max(a - b, b - a)
@@ -316,8 +377,8 @@ struct Candidate {
 impl Telling<'_, '_> {
     /// Give the `nth` beat of its kind to a piece: the pieces of the tale race for it, each by its
     /// weight and by how good a site the land has for it there (`wants`: how much a metre along the
-    /// road is wanted, 0..1), and the first that can be laid out has it.
-    fn beat(&mut self, beat: Beat, nth: u32, wants: &dyn Fn(f32) -> f32) -> bool {
+    /// road is wanted, 0..1), and the first that can be laid out, and is good as it is laid, has it.
+    fn beat(&mut self, beat: Beat, nth: u32, wants: &dyn Fn(f32) -> f32, good: &dyn Fn(&Laid) -> bool) -> bool {
         let stage = self.stage;
         let seed = derive(stage.beat_seed(beat), nth as u64);
         let mut field: Vec<(u32, usize, Vec<Candidate>)> = Vec::new();
@@ -344,6 +405,7 @@ impl Telling<'_, '_> {
             let mut short = None;
             for site in list.iter().take(LAYS) {
                 match self.lay(k, site, seed) {
+                    Ok(laid) if !good(&laid) => short = nearer(short, Miss::Crowded),
                     Ok(laid) => {
                         self.laid.push(laid);
                         for (c, f) in self.called.iter_mut().zip(&site.from) {
@@ -357,6 +419,51 @@ impl Telling<'_, '_> {
             self.miss(k, short.expect("a site was tried"));
         }
         false
+    }
+
+    /// Where on the road, metres along it, everything that stands near it is passed.
+    fn passed(&self) -> Vec<f32> {
+        let step = self.stage.ground.road.step;
+        self.laid.iter().filter(|l| l.off < PASSED).map(|l| l.on as f32 * step).collect()
+    }
+
+    /// The share of the road landmarks call along, the way they call less.
+    fn calling(&self) -> f32 {
+        let way = |way: usize| self.called.iter().skip(way).step_by(2).filter(|&&c| c).count();
+        min(way(0) as f32, way(1) as f32) / self.stage.views.from.len() as f32
+    }
+
+    /// Where the road may be quiet for longer than its pace allows, either way, the longest first: from when
+    /// one thing comes, as soon as it may, to when the next that cannot have come by then does, as late as
+    /// it may.
+    fn silences(&self) -> Vec<Silence> {
+        let pace = &self.stage.book.pace;
+        let end = self.stage.ground.road.length();
+        let mut found = Vec::new();
+        for way in [0, 1] {
+            let mut comes: Vec<[f32; 2]> =
+                self.laid.iter().filter_map(|l| Some([l.comes[0][way]?, l.comes[1][way]?])).collect();
+            comes.push([end, end]);
+            // After any of them came as soon as it could, the next is one that cannot have come yet, as
+            // late as that may be.
+            for from in comes.iter().map(|c| c[0]).chain([0.0]).filter(|&from| from < end) {
+                let to = comes.iter().filter(|c| c[0] > from).fold(end, |to, c| min(to, c[1]));
+                if to - from > pace.quiet * pace.walker {
+                    found.push(Silence { back: way == 1, from, to });
+                }
+            }
+        }
+        found.sort_by_key(|s| !order_key(s.to - s.from));
+        found
+    }
+
+    /// How much the road is short of its pace: how much longer it is quiet at its quietest and how much less
+    /// is called along it, a fifth of what the pace asks for being a beat missing.
+    fn short(&self) -> u32 {
+        let pace = &self.stage.book.pace;
+        let quiet = self.silences().first().map_or(0.0, |s| (s.to - s.from) / (pace.quiet * pace.walker) - 1.0);
+        let calling = max(pace.calling - self.calling(), 0.0) / max(pace.calling, 1e-6);
+        ((quiet + calling) * 5.0).round() as u32
     }
 
     fn miss(&mut self, piece: usize, miss: Miss) {
@@ -385,6 +492,8 @@ impl Telling<'_, '_> {
         let mut short = if found.is_empty() { Some(Miss::Crowded) } else { None };
         let height = piece.tall(stage.book);
         let square = squared(stage.book, piece);
+        let through =
+            piece.site.road[0] < ground.road.half && piece.parts[0].things.keys().any(|t| stage.book.things[t].spans);
         let waysides = self.laid.iter().rev().filter(|l| stage.book.pieces[l.piece].beat == Beat::Wayside);
         let last = waysides.map(|l| l.right).next();
         let mut list: Vec<Candidate> = Vec::new();
@@ -410,7 +519,13 @@ impl Telling<'_, '_> {
             if square {
                 // Better where it need not be turned far to stand on a quarter of the compass.
                 let to = quarter(front);
-                score *= 1.0 - 1.3 * (1.0 - dot2(front, to));
+                let off = 1.0 - dot2(front, to);
+                // What the road runs through must stand across it: a sixth of a right angle off, no more.
+                if through && off > 0.034 {
+                    short = nearer(short, Miss::Near);
+                    continue;
+                }
+                score *= 1.0 - 1.3 * off;
                 front = to;
             }
             let (worth, why, from) = match (seen, piece.site.seen) {
@@ -502,6 +617,7 @@ impl Telling<'_, '_> {
                         why.push(Reason::Trail(lane.line.len() as f32));
                     }
                     return Ok(Laid {
+                        comes: self.stage.views.comes(ground, book, &things),
                         piece: k,
                         plot,
                         on,
@@ -562,9 +678,10 @@ impl Telling<'_, '_> {
     /// The telling, written down in the order of the road.
     fn written(self, untold: Vec<String>) -> Composition {
         let (book, ground) = (self.stage.book, &self.stage.ground);
+        let called = self.calling();
         let mut laid = self.laid;
         laid.sort_by_key(|l| (l.on, l.piece));
-        let mut out = Composition { tale: Some(self.tale.name.clone()), untold, ..Composition::default() };
+        let mut out = Composition { tale: Some(self.tale.name.clone()), untold, called, ..Composition::default() };
         for l in &laid {
             let piece = &book.pieces[l.piece];
             let place = out.places.len();
@@ -604,15 +721,16 @@ impl Telling<'_, '_> {
             let why = self.missed.get(&k).cloned().unwrap_or(Miss::Spare);
             out.missed.push(Missed { piece: name.clone(), beat: book.pieces[k].beat, why });
         }
-        let looked = self.stage.views.from.len() as f32;
-        let way = |way: usize| self.called.iter().skip(way).step_by(2).filter(|&&c| c).count() as f32 / looked;
-        out.called = min(way(0), way(1));
         out
     }
 }
 
+/// Half the width of the gap a landmark keeps in the trees towards the road, metres.
+const GAP: f32 = 2.0;
+
 /// The ground `l` keeps clear of scatter, as discs: what each thing stands on and a little round
-/// it, its trail, a wayside's view of the road, and, where it asks for one, a ragged clearing.
+/// it, its trail, a landmark's and a wayside's view of the road, and, where it asks for one, a
+/// ragged clearing.
 fn clear(ground: &Ground, piece: &Piece, l: &Laid, out: &mut Vec<[f32; 3]>) {
     let first = out.len();
     let mut keep = |[x, z]: [f32; 2], r: f32| {
@@ -654,7 +772,14 @@ fn clear(ground: &Ground, piece: &Piece, l: &Laid, out: &mut Vec<[f32; 3]>) {
     };
     if let Some(t) = &l.trail {
         every(&t.through, t.half + 0.3, &mut keep);
-    } else if piece.beat == Beat::Wayside {
-        every(&[l.plot.at, ground.road.points[l.on]], 1.2, &mut keep);
+    }
+    // A gap in the trees between it and the road: a wayside is met through it, a landmark framed.
+    let gap = match piece.beat {
+        Beat::Landmark => Some(GAP),
+        Beat::Wayside if l.trail.is_none() => Some(1.2),
+        _ => None,
+    };
+    if let Some(r) = gap {
+        every(&[l.plot.at, ground.road.points[l.on]], r, &mut keep);
     }
 }

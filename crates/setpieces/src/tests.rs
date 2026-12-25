@@ -234,6 +234,119 @@ fn a_trail_is_dry_gentle_and_leads_from_the_road_to_its_place() {
     assert!(seen > 10, "only {seen} trails were laid");
 }
 
+/// The test book with `part` of its forgotten shrine made of arches, a thing that spans what it stands
+/// over, laid as `lay` says.
+fn arched(lay: Value) -> Result<Book, String> {
+    changed(|b| {
+        b["things"]["arch"] = json!({ "size": [4, 3.6, 0.6], "spans": true });
+        b["pieces"][10]["parts"][1] =
+            json!({ "name": "arches", "things": { "arch": 1 }, "lay": lay, "count": [1, 9], "faces": "row" });
+    })
+}
+
+#[test]
+fn a_trails_gates_stand_over_it_across_its_way() {
+    let book = arched(json!({ "over": { "every": 4 } })).unwrap();
+    let mut gates = 0;
+    for (v, seed) in VALLEYS.iter().flat_map(|v| (0..12).map(move |s| (v, s))) {
+        let what = v.told(&book, seed);
+        for t in what.things.iter().filter(|t| t.name == "arch") {
+            gates += 1;
+            let way = &what.trails.iter().find(|w| w.place == t.place).expect("its piece's trail").through;
+            let (at, f) = ([t.at[0], t.at[2]], t.front());
+            let off = trail::distance(way, at);
+            assert!(off < 0.5, "an arch stands {off} m beside its trail");
+            let nearest = way.windows(2).min_by(|a, b| trail::distance(a, at).total_cmp(&trail::distance(b, at)));
+            let [a, b] = nearest.expect("a trail") else { unreachable!() };
+            let along = ((b[0] - a[0]) * f[0] + (b[1] - a[1]) * f[1]) / plane::distance(*a, *b);
+            assert!(along < -0.7, "an arch faces who comes up: {along}");
+        }
+    }
+    assert!(gates > 10, "only {gates} arches");
+}
+
+/// What wades stands on the bed of water no deeper than it may, whatever else floats beside it.
+#[test]
+fn what_wades_stands_on_the_bed() {
+    let book = changed(|b| {
+        b["things"]["arch"] = json!({ "size": [4, 3.6, 0.6], "wades": 1.5 });
+        b["pieces"][6]["parts"][1]["things"] = json!({ "arch": 1, "boat": 1 });
+    })
+    .unwrap();
+    let mut waded = 0;
+    for (v, seed) in VALLEYS.iter().flat_map(|v| (0..24).map(move |s| (v, s))) {
+        for t in v.told(&book, seed).things.iter().filter(|t| t.name == "arch") {
+            waded += 1;
+            for p in foot(&book, t, 0.6) {
+                let s = v.land.surface_at(p[0], p[1]);
+                let water = s.water.expect("it stands in water");
+                assert!(s.ground > t.at[1] - 0.15 && water - t.at[1] <= 1.65, "in {} m of it", water - t.at[1]);
+            }
+        }
+    }
+    assert!(waded > 0, "nothing waded");
+}
+
+/// A thing that says how far the ground may rise under it is set down nowhere steeper.
+#[test]
+fn what_is_set_down_level_is() {
+    let rises = |sinks: Value| {
+        let book = changed(|b| b["things"]["kiln"]["sinks"] = sinks).unwrap();
+        let mut most = 0.0f32;
+        for (v, seed) in VALLEYS.iter().flat_map(|v| (0..16).map(move |s| (v, s))) {
+            for t in v.told(&book, seed).things.iter().filter(|t| t.name == "kiln") {
+                for p in foot(&book, t, 0.3) {
+                    most = most.max(v.land.surface_at(p[0], p[1]).ground - t.at[1]);
+                }
+            }
+        }
+        most
+    };
+    let (free, held) = (rises(Value::Null), rises(json!(0.2)));
+    assert!(held > 0.0 && held < 0.25, "{held}");
+    assert!(free > 0.3, "{free}: a quarter of its height is more");
+}
+
+/// Landmarks are added until they call along as much of the road as they should, or there are as many
+/// as there may be.
+#[test]
+fn landmarks_are_added_until_they_call() {
+    let told = |calling: f32| {
+        let book = changed(|b| {
+            b["pace"]["calling"] = json!(calling);
+            b["pace"]["landmarks"] = json!([1, 3]);
+        })
+        .unwrap();
+        let (mut landmarks, mut called) = (0, 0.0);
+        for (v, seed) in VALLEYS.iter().flat_map(|v| (0..8).map(move |s| (v, s))) {
+            let what = v.told(&book, seed);
+            landmarks += what.places.iter().filter(|p| p.beat == Beat::Landmark).count();
+            called += what.called;
+        }
+        (landmarks, called / 16.0)
+    };
+    let (few, many) = (told(0.0), told(1.0));
+    assert_eq!(few.0, 16, "one a road is enough where none need call");
+    assert!(many.0 > 24 && many.1 > few.1 + 0.05, "{few:?} {many:?}");
+}
+
+/// The quiet between one place and the next is filled where the road is quiet too long.
+#[test]
+fn a_silence_is_filled() {
+    let gaps = |quiet: f32| {
+        let book = changed(|b| b["pace"]["quiet"] = json!(quiet)).unwrap();
+        let mut longest = 0.0;
+        for (v, seed) in VALLEYS.iter().flat_map(|v| (0..8).map(move |s| (v, s))) {
+            let what = v.told(&book, seed);
+            let near: Vec<f32> = what.places.iter().filter(|p| p.off < 30.0).map(|p| p.along).collect();
+            longest += near.windows(2).map(|w| w[1] - w[0]).fold(0.0, f32::max) / 16.0;
+        }
+        longest
+    };
+    let (kept, left) = (gaps(9.0), gaps(500.0));
+    assert!(kept < left, "at most {kept} m between two places on average, {left} where none are filled");
+}
+
 /// A landmark is seen, by a ray over the land alone, from about as much of the road as is said.
 #[test]
 fn a_landmark_is_in_sight_of_the_road_before_it() {
@@ -303,7 +416,7 @@ fn a_telling_is_the_same_to_the_bit_everywhere() {
         what.trails.iter().flat_map(|t| t.through.iter().flatten()).for_each(|v| eat(v.to_bits()));
         what.clear.iter().flatten().for_each(|v| eat(v.to_bits()));
     }
-    assert_eq!(hash, 0xa0bf_242f_962e_743c, "{hash:#018x}");
+    assert_eq!(hash, 0x94cb_ff1a_f2a4_c78c, "{hash:#018x}");
 }
 
 /// A book is added to while its roads are walked: a piece no tale tells, and one a tale tells and
@@ -484,6 +597,15 @@ fn a_book_that_makes_no_sense_is_refused_saying_what_and_where() {
         &|b| b["pieces"][3]["parts"][2]["lay"] = json!({ "mouth": { "out": 2 } }),
         "is by the piece's trail, and it has none",
     );
+    assert!(
+        arched(json!({ "over": { "every": 0 } })).expect_err("no way apart").contains("lay.over.every must be over 0")
+    );
+    refused(
+        &|b| b["pieces"][10]["parts"][1]["lay"] = json!({ "over": { "every": 4 } }),
+        "is over the trail, and `lantern` does not span it (`spans`)",
+    );
+    refused(&|b| b["pace"]["quiet"] = json!(0), "pace.quiet must be over 0");
+    refused(&|b| b["pace"]["calling"] = json!(1.5), "pace.calling");
     refused(
         &|b| b["pieces"][3]["parts"][0]["lay"] = json!({ "beside": { "part": "lantern", "distance": [0, 1] } }),
         "is beside `lantern`, which is no earlier part of its piece (none)",

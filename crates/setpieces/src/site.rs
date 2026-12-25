@@ -3,10 +3,11 @@
 
 use integra_kernel::math::Vec3;
 use integra_math::ease::smoothstep;
-use integra_terrain::num::{lerp, max, min, within};
+use integra_terrain::num::{lerp, max, min, order_key, within};
 
-use crate::book::{Beat, Near, Piece, Seen};
+use crate::book::{Beat, Book, Near, Piece, Seen};
 use crate::ground::{EYE, FACE, Ground, dot2};
+use crate::lay::Stood;
 use crate::{Miss, Reason};
 
 /// The least a site must be of anything its piece asks for (a niche, a feature): under it the land
@@ -257,20 +258,60 @@ impl Views {
         for (v, &k) in self.from.iter().enumerate() {
             let ahead = (at as f32 - k as f32) * road.step;
             let (way, metres) = if ahead >= 0.0 { (0, ahead) } else { (1, -ahead) };
-            if !within(metres, seen.before) {
+            if metres < seen.before[0] {
                 continue;
             }
-            all += 1.0;
+            // How much of the metres asked see it decides whether it may stand there; what else of the
+            // road does is as much called along.
+            let asked = metres <= seen.before[1];
+            all += if asked { 1.0 } else { 0.0 };
             let to = [foot.x - road.points[k][0], foot.z - road.points[k][1]];
             let h = road.heading[k];
             let on = dot2(to, h) * if way == 0 { 1.0 } else { -1.0 };
             if on > std::f32::consts::FRAC_1_SQRT_2 * dot2(to, to).sqrt() && self.notices(ground, k, foot, seen.height)
             {
-                sees += 1.0;
+                sees += if asked { 1.0 } else { 0.0 };
                 from[v * 2 + way] = true;
             }
         }
         Sighted { share: if all > 0.0 { sees / all } else { 0.0 }, from }
+    }
+
+    /// When `things`, laid out together, first come in sight of who walks the road, metres walked on and
+    /// walked back, at the soonest and at the latest: once they are ahead and the tallest of them, or half
+    /// of how wide they spread, is large enough to be noticed (a gap in the wood may show it from there),
+    /// and once it is seen and stays so.
+    pub fn comes(&self, ground: &Ground, book: &Book, things: &[Stood]) -> [[Option<f32>; 2]; 2] {
+        let road = &ground.road;
+        let tall = |t: &Stood| book.things[&t.name].size[1] * t.scale;
+        let Some(heart) = things.iter().max_by_key(|t| order_key(tall(t))) else { return [[None; 2]; 2] };
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for t in things {
+            let half = max(t.half[0], t.half[1]);
+            for k in 0..2 {
+                lo[k] = min(lo[k], t.at[k] - half);
+                hi[k] = max(hi[k], t.at[k] + half);
+            }
+        }
+        let height = tall(heart);
+        let size = max(height, max(hi[0] - lo[0], hi[1] - lo[1]) * 0.5);
+        let top = Vec3::new(heart.at[0], heart.y + height * 0.85, heart.at[1]);
+        let sees = |k: usize, back: bool, clear: bool| {
+            let (p, h) = (road.points[k], road.heading[k]);
+            let to = [top.x - p[0], top.z - p[1]];
+            let far = dot2(to, to).sqrt();
+            let on = dot2(to, h) * if back { -1.0 } else { 1.0 };
+            size >= self.notice * far
+                && on > std::f32::consts::FRAC_1_SQRT_2 * far
+                && (clear || ground.sees(Vec3::new(p[0], road.height[k] + EYE, p[1]), top))
+        };
+        let last = road.points.len() - 1;
+        [true, false].map(|clear| {
+            let stays = |w: &&[usize], back: bool| sees(w[0], back, clear) && sees(w[1], back, clear);
+            let on = self.from.windows(2).find(|w| stays(w, false)).map(|w| w[0]);
+            let back = self.from.windows(2).rev().find(|w| stays(w, true)).map(|w| last - w[1]);
+            [on, back].map(|k| k.map(|k| k as f32 * road.step))
+        })
     }
 
     /// The share of the road within `reach` metres along it from which something `height` tall at

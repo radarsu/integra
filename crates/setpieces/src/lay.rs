@@ -2,12 +2,13 @@
 //! own, clear of the road, the water, edges and one another.
 
 use integra_kernel::Random;
+use integra_terrain::Land;
 use integra_terrain::num::{derive, max, min, sin_cos_turns};
 
 use crate::book::{Body, Book, Faces, Lay, Part, Piece};
 use crate::draw::{count, stream, winner};
 use crate::ground::{Ground, dot2, right, towards};
-use crate::trail;
+use crate::{Thing, trail};
 
 /// The most of its height a thing may be under the ground at one side when it stands on the ground
 /// at the other: more, and it is on a slope it was not made for.
@@ -165,13 +166,13 @@ impl Foot {
 
     /// The ground under it, read every `step` metres or closer, and at its corners, its sides'
     /// middles and its own at least.
-    fn under(&self, ground: &Ground, step: f32) -> Under {
+    fn under(&self, land: &Land, step: f32) -> Under {
         let n = self.half.map(|h| (2.0 * h / step).ceil().clamp(2.0, 32.0) as i32);
         let mut under = Under { low: f32::MAX, high: f32::MIN, wet: false, afloat: Some(f32::MAX) };
         for j in 0..=n[1] {
             for i in 0..=n[0] {
                 let p = self.corner(2.0 * i as f32 / n[0] as f32 - 1.0, 2.0 * j as f32 / n[1] as f32 - 1.0);
-                let s = ground.scene.land.surface_at(p[0], p[1]);
+                let s = land.surface_at(p[0], p[1]);
                 under.low = min(under.low, s.ground);
                 under.high = max(under.high, s.ground);
                 under.wet |= s.on_water();
@@ -211,6 +212,30 @@ impl Foot {
     }
 }
 
+impl Body {
+    /// How high `thing`, one of these, stands on `land` as that now is: the lowest ground under it (the
+    /// bed, for what wades), or the water it lies on ([`Thing::at`]). A game that treads a trail or cuts
+    /// a floor once a road is composed asks again.
+    pub fn foot(&self, land: &Land, thing: &Thing) -> f32 {
+        let half = [self.size[0] * thing.scale * 0.5, self.size[2] * thing.scale * 0.5];
+        let under = Foot { at: [thing.at[0], thing.at[2]], front: thing.front(), half }.under(land, FINE);
+        if self.wades.is_some() { under.low } else { under.afloat.unwrap_or(under.low) }
+    }
+
+    /// Whether `land`, as it now is, still holds `thing`, one of these set down on it: the ground rises
+    /// under it by no more than it may. A floor cut hard by raises the ground round it.
+    pub fn held(&self, land: &Land, thing: &Thing) -> bool {
+        let half = [self.size[0] * thing.scale * 0.5, self.size[2] * thing.scale * 0.5];
+        let under = Foot { at: [thing.at[0], thing.at[2]], front: thing.front(), half }.under(land, FINE);
+        under.high - under.low <= self.rise(thing.scale)
+    }
+
+    /// How far the ground may rise under one at `scale`, metres.
+    fn rise(&self, scale: f32) -> f32 {
+        max(min(SUNK * self.size[1] * scale, self.sinks.unwrap_or(f32::MAX)), 0.12)
+    }
+}
+
 impl Among<'_> {
     /// `foot` stood there as one of `part` (a `body` at `scale`), if the ground and everything else
     /// lets it stand: its height.
@@ -246,7 +271,9 @@ impl Among<'_> {
         if ground.scene.reserved.iter().any(|c| foot.distance([c.x, c.z]) < c.radius) {
             return None;
         }
-        for &(line, half) in self.trails.iter().chain(trail.iter()) {
+        // What spans its own trail stands over it.
+        let own_way = trail.iter().filter(|_| !matches!(part.lay, Lay::Over { .. }));
+        for &(line, half) in self.trails.iter().chain(own_way) {
             if trail::distance(line, foot.at) < reach + half && line.iter().any(|&p| foot.distance(p) < half) {
                 return None;
             }
@@ -258,17 +285,22 @@ impl Among<'_> {
             }
         }
         // A few points of its ground tell most that will not do.
-        let level = |under: &Under| under.high - under.low <= max(SUNK * body.size[1] * scale, 0.12);
-        let holds = |under: &Under| if part.floats { under.afloat.is_some() } else { !under.wet && level(under) };
-        if !holds(&foot.under(ground, ROUGH)) {
+        let most = body.rise(scale);
+        let level = |under: &Under| under.high - under.low <= most;
+        let holds = |under: &Under| match (part.floats, body.wades) {
+            (false, _) => !under.wet && level(under),
+            (true, None) => under.afloat.is_some(),
+            (true, Some(deep)) => under.afloat.is_some_and(|w| w - under.low <= deep) && level(under),
+        };
+        if !holds(&foot.under(land, ROUGH)) {
             return None;
         }
-        let under = foot.under(ground, FINE);
+        let under = foot.under(land, FINE);
         if !holds(&under) {
             return None;
         }
         if part.floats {
-            return under.afloat;
+            return if body.wades.is_some() { Some(under.low) } else { under.afloat };
         }
         if !body.spans {
             for (u, v) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
@@ -330,7 +362,7 @@ impl Among<'_> {
         match &part.lay {
             Lay::Row { .. } => shares(wanted).map(Slot::Share).collect(),
             Lay::Ring { .. } => (0..wanted).map(|k| Slot::Share((k as f32 + 0.5) / wanted as f32)).collect(),
-            Lay::Trail { every, out } => {
+            Lay::Trail { every, .. } | Lay::Over { every } => {
                 let Some((line, _)) = trail else { return Vec::new() };
                 let mut slots = Vec::new();
                 // From the piece back towards the road, so what lines the way begins at its end.
@@ -340,6 +372,10 @@ impl Among<'_> {
                     along += integra_math::plane::distance(w[0], w[1]);
                     if along >= next {
                         next += *every;
+                        let Lay::Trail { out, .. } = &part.lay else {
+                            slots.push(Slot::Beside { at: w[0], facing: [-way[0], -way[1]] });
+                            continue;
+                        };
                         let side = right(way);
                         for s in [*out, -*out] {
                             let at = [w[0][0] + side[0] * s, w[0][1] + side[1] * s];
@@ -444,6 +480,7 @@ impl Among<'_> {
                     let r = match part.lay {
                         Lay::At(_) => 0.3 * t as f32,
                         Lay::Row { .. } | Lay::Trail { .. } => 0.12 * t as f32,
+                        Lay::Over { .. } => 0.05 * t as f32,
                         Lay::Mouth { .. } => 0.25 * t as f32,
                         _ => 0.0,
                     };
@@ -497,7 +534,7 @@ impl Among<'_> {
                 let mut best = (f32::MAX, plot.front);
                 for _ in 0..5 {
                     let front = facing(self.ground, Faces::Any, at, 1.0, plot.front, rng);
-                    let under = Foot { at, front, half }.under(self.ground, ROUGH);
+                    let under = Foot { at, front, half }.under(self.ground.scene.land, ROUGH);
                     if under.high - under.low < best.0 {
                         best = (under.high - under.low, front);
                     }

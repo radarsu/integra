@@ -318,6 +318,11 @@ pub struct Spot {
     /// None: on the land, a building fitted to it as the town's are.
     #[serde(default)]
     pub floor: Option<f32>,
+    /// A building with no foundation (a cart, a lamp on its foot) set down on the ground as it lies once
+    /// everything before it stands: on the lowest of it under its footprint, nothing fitted, graded,
+    /// raised or painted. Without a `floor`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loose: bool,
     /// A building's width (along its front) and depth, metres; none: its archetype's largest.
     #[serde(default)]
     pub size: Option<[f32; 2]>,
@@ -1922,6 +1927,9 @@ impl Recipe {
             }
             if s.facing > 3 {
                 return Err(format!("`{n}`: {what}.facing must be 0..3 (quarter turns), is {}", s.facing));
+            }
+            if s.loose && s.floor.is_some() {
+                return Err(format!("`{n}`: {what} is `loose` on the ground, and has a `floor` of its own"));
             }
             if s.floor.is_some_and(|f| !f.is_finite()) {
                 return Err(format!("`{n}`: {what}.floor must be finite"));
