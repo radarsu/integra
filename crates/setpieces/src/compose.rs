@@ -124,11 +124,7 @@ pub(crate) fn compose(scene: &Scene, book: &Book, seed: u64) -> Composition {
     let mut best: Option<(u32, Telling)> = None;
     for &(_, tale) in tales.iter().take(TALES) {
         let told = stage.tell(tale);
-        if told.silent == 0 {
-            best = Some((0, told));
-            break;
-        }
-        // The land cannot tell it whole: the next may do better.
+        let whole = told.silent == 0;
         if best.as_ref().is_none_or(|&(silent, _)| told.silent < silent) {
             if let Some((_, worse)) = best.replace((told.silent, told)) {
                 untold.push(worse.tale.name.clone());
@@ -136,6 +132,10 @@ pub(crate) fn compose(scene: &Scene, book: &Book, seed: u64) -> Composition {
         } else {
             untold.push(tale.name.clone());
         }
+        if whole {
+            break;
+        }
+        // The land cannot tell it whole: the next may do better.
     }
     let (_, told) = best.expect("a tale was tried");
     told.written(untold)

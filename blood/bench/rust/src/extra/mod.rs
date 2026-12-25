@@ -7,13 +7,14 @@ use crate::{Agree, Case, Workload};
 
 mod ground;
 mod held;
+mod land;
 mod play;
 mod render;
 mod shown;
 mod worn;
 
 pub fn cases() -> Vec<Case> {
-    [held::cases(), play::cases(), ground::cases(), render::cases(), worn::cases(), shown::cases()].concat()
+    [held::cases(), play::cases(), ground::cases(), render::cases(), worn::cases(), shown::cases(), land::cases()].concat()
 }
 
 /// A case of this port's own.

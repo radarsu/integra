@@ -1,0 +1,317 @@
+/// The features of the land a piece may ask to be at ([[Near]]), each a field over the coarse grid, 0..1, made when the first
+/// piece asks for it ([[make_ready]]); and how well a sample meets a niche.
+namespace ig.setpieces
+
+/// How far either side of the road the steep ground that makes narrows is looked for, metres.
+priv const NARROW_REACH: f32 = 60.0
+
+/// Make whatever `piece` asks of the ground that is not made yet.
+priv fn make_ready(mut g: Ground, piece: Piece) {
+    let niche = piece.site.niche
+    if g.habitat is .None && (niche.height.is_some() || niche.above.is_some() || niche.drained.is_some()) {
+        // What a niche asks of the land itself, whatever its recipe's own layers do.
+        let any = ig.terrain.Band { from: 0.0, full: 0.0, until: 1.0, to: 1.0 }
+        let asks = ig.terrain.ScatterLayer {
+            name: "set pieces", density: std.Map.new(), spacing: 1.0, radius: 1.0, height: 1.0,
+            niche: .Some(ig.terrain.Niche { height: .Some(any), above: .Some(any), drained: .Some(any) }),
+        }
+        g.habitat = .Some(ig.terrain.Habitat.of(g.scene.land, [asks], .None))
+    }
+    for near in piece.site.near {
+        match near {
+            .CliffFoot => if g.faces is .None { g.faces = .Some(cliffs_of(g)) },
+            .Shore => {}
+            _ => {
+                if near is .WoodEdge | .Clearing && g.wood.len() == 0 { g.wood = wood_of(g) }
+                let k = std.arena.Ordinal.index(near)
+                if g.fields[k].len() == 0 { g.fields[k] = field_of(g, near) }
+            }
+        }
+    }
+}
+
+/// What of a niche composing reads: the land's own.
+priv fn of_the_land(n: ig.terrain.Niche) -> ig.terrain.Niche {
+    ig.terrain.Niche {
+        moisture: n.moisture, slope: n.slope, height: n.height, above: n.above, shore: n.shore, drained: n.drained,
+    }
+}
+
+/// How well the sample `c` meets a niche ([[of_the_land]]), 0..1, as the scatter reads it.
+priv fn suited(g: Ground, niche: ig.terrain.Niche, c: u64) -> f32 {
+    let p = place_of(g, c)
+    let (i, j) = g.scene.land.ground.frame.nearest(p.x, p.y)
+    let k = g.scene.land.zones.index(i, j)
+    if g.habitat is .Some(habitat) { return habitat.suit(niche, g.scene.land, .None, k, p.x, p.y) }
+    ig.terrain.band(niche.moisture, g.scene.land.moisture.data[k])
+        * ig.terrain.band(niche.slope, g.scene.land.slope.data[k])
+        * ig.terrain.band(niche.shore, g.scene.land.hydrology.shore.data[k])
+}
+
+/// `x` within a band `[from, full, until, to]`, 0..1.
+@inline(always) priv fn banded(x: f32, from: f32, full: f32, until: f32, to: f32) -> f32 {
+    ig.terrain.Band { from, full, until, to }.weight(x)
+}
+
+/// How much the sample `c` is at `near`, 0..1, for a piece of `radius`.
+priv fn much_at(g: Ground, near: Near, c: u64, radius: f32) -> f32 {
+    match near {
+        // The foot is where the piece ends: its back to the face, no more than a few steps out.
+        .CliffFoot => {
+            let .Some(cliffs) = g.faces else { return 0.0 }
+            let face = cliffs.nearest[c]
+            if face == NOWHERE { return 0.0 }
+            let away = place_of(g, face.to_u64()).distance(place_of(g, c))
+            ig.math.smoothstep(3.0, 7.0, cliffs.tops[face.to_u64()] - g.blocks[c].mean)
+                * banded(away, 0.0, radius * 0.7, radius + 5.0, radius + 12.0)
+        }
+        .Shore => {
+            banded(shore_at(g, place_of(g, c)), 0.0, 1.0, radius + 1.0, radius + 7.0)
+        }
+        _ => g.fields[std.arena.Ordinal.index(near)][c],
+    }
+}
+
+/// How far the water's edge is from the land's sample nearest `p`, metres (under 0: in it).
+@inline(always) priv fn shore_at(g: Ground, p: ig.math.Vec2) -> f32 {
+    let (i, j) = g.scene.land.ground.frame.nearest(p.x, p.y)
+    g.scene.land.hydrology.shore.get(i, j)
+}
+
+/// The faces of the land, and the nearest of them to every sample.
+priv fn cliffs_of(g: Ground) -> Cliffs {
+    let n = g.off.len()
+    let tops: Vec<f32> = Vec.filled(n, 0.0)
+    let nearest: Vec<u32> = Vec.filled(n, NOWHERE)
+    for c in 0..n {
+        let own = g.blocks[c]
+        if own.steep < FACE { continue }
+        let low = own.low
+        let high = own.high
+        for w in WAYS {
+            if cell_beside(g.frame, c % g.frame.nx, c / g.frame.nx, w.di, w.dj) is .Some(m) {
+                low = ig.terrain.min(low, g.blocks[m].low)
+                high = ig.terrain.max(high, g.blocks[m].high)
+            }
+        }
+        tops[c] = high
+        if high - low >= 5.0 { nearest[c] = c.to_u32() }
+    }
+    spread(g.frame, mut nearest, { c => place_of(g, c) })
+    Cliffs { nearest, tops }
+}
+
+/// Steps of about `metres` each way out, in cells.
+priv fn ways_out(g: Ground, metres: f32) -> [(i64, i64); 8] {
+    let out: [(i64, i64); 8] = [(0, 0); 8]
+    for w in 0..8 {
+        let by = (metres / (g.frame.cell * WAYS[w].length)).round().to_i64()
+        out[w] = (WAYS[w].di * by, WAYS[w].dj * by)
+    }
+    out
+}
+
+/// A feature over the whole grid.
+priv fn field_of(g: Ground, near: Near) -> Vec<f32> {
+    match near {
+        .Bend => bends(g),
+        .Crest => {
+            let out = ways_out(g, 24.0)
+            each_near(g, { c, i, j =>
+                let lower: f32 = 0.0
+                let drop: f32 = 0.0
+                for (di, dj) in out {
+                    // A map's edge is no lower: nothing stands over what is not there.
+                    let fall: f32 = match cell_beside(g.frame, i, j, di, dj) {
+                        .Some(m) => g.blocks[c].mean - g.blocks[m].mean,
+                        .None => 0.0,
+                    }
+                    lower += if fall > 1.5 { 0.125 } else { 0.0 }
+                    drop += fall * 0.125
+                }
+                ig.math.smoothstep(0.5, 0.8, lower) * ig.math.smoothstep(1.0, 4.0, drop)
+            })
+        }
+        .Hollow => {
+            let out = [ways_out(g, 12.0), ways_out(g, 20.0), ways_out(g, 28.0)]
+            each_near(g, { c, i, j =>
+                let closed: f32 = 0.0
+                for w in 0..8 {
+                    for ring in 0..3 {
+                        let (di, dj) = out[ring][w]
+                        let is_closed = match cell_beside(g.frame, i, j, di, dj) {
+                            .Some(m) => g.blocks[m].mean - g.blocks[c].mean > 4.0,
+                            .None => true,
+                        }
+                        if is_closed {
+                            closed += 0.125
+                            break
+                        }
+                    }
+                }
+                ig.math.smoothstep(0.55, 0.85, closed)
+            })
+        }
+        .Narrows => beside_the_road(g, narrows(g)),
+        .Pass => beside_the_road(g, passes(g)),
+        .WoodEdge => each_near(g, { c, i, j =>
+            let thick: f32 = 0.0
+            let thin: f32 = 1.0
+            for w in WAYS {
+                let there = g.wood[cell_beside(g.frame, i, j, w.di * 3, w.dj * 3) ?? c]
+                thick = ig.terrain.max(thick, there)
+                thin = ig.terrain.min(thin, there)
+            }
+            ig.math.smoothstep(0.15, 0.4, thick - thin)
+        }),
+        .Clearing => {
+            let out = ways_out(g, 16.0)
+            each_near(g, { c, i, j =>
+                let round: f32 = 0.0
+                for (di, dj) in out {
+                    let there: f32 = match cell_beside(g.frame, i, j, di, dj) {
+                        .Some(m) => ig.terrain.min(g.wood[m], 0.5),
+                        .None => 0.0,
+                    }
+                    round += there * 0.125
+                }
+                ig.math.smoothstep(0.15, 0.3, round)
+                    * ig.terrain.clamp01(1.5 - 2.0 * g.wood[c] / ig.terrain.max(round, 0.01))
+            })
+        }
+        .CliffFoot | .Shore => [],
+    }
+}
+
+/// `f` of every sample (its index, its column and row) near enough the road for any piece, 0 for the rest.
+priv fn each_near(g: Ground, f: (u64, u64, u64) -> f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(g.off.len())
+    for j in 0..g.frame.nz {
+        for i in 0..g.frame.nx {
+            let c = out.len()
+            out.push(if size_of(g.off[c]) <= g.reach { f(c, i, j) } else { 0.0 })
+        }
+    }
+    out
+}
+
+/// How much of a wood each sample stands in: the crowns over it and its neighbours.
+priv fn wood_of(g: Ground) -> Vec<f32> {
+    Vec.from_fn(g.crowns.len(), { c =>
+        let sum = g.crowns[c].share
+        let n: f32 = 1.0
+        for w in WAYS {
+            if cell_beside(g.frame, c % g.frame.nx, c / g.frame.nx, w.di, w.dj) is .Some(m) {
+                sum += g.crowns[m].share
+                n += 1.0
+            }
+        }
+        sum / n
+    })
+}
+
+/// The outsides of the road's bends: what it runs straight at where it turns away.
+priv fn bends(g: Ground) -> Vec<f32> {
+    let looked = looked_at(g)
+    for c in 0..looked.len() {
+        if looked[c] > 0.0 {
+            let turn = bend_at(g.road, g.on[c].to_u64())
+            let outside = if g.off[c] < 0.0 { turn } else { -turn }
+            looked[c] = ig.math.smoothstep(6.0, 20.0, looked[c]) * ig.math.smoothstep(0.2, 0.55, outside)
+        }
+    }
+    looked
+}
+
+/// Metres of the road, walked either way, from which each sample lies straight ahead, 20 to 76 metres off, the ground
+/// between not hiding it.
+priv fn looked_at(g: Ground) -> Vec<f32> {
+    let looked: Vec<f32> = Vec.filled(g.off.len(), 0.0)
+    let every = std.num.max(steps_of(g.road, 4.0), 1)
+    let k: u64 = 0
+    while k < g.road.points.len() {
+        let p = g.road.points[k]
+        for way in [1.0f32, -1.0] {
+            let ahead = g.road.heading[k].scale(way)
+            let across = right_of(ahead)
+            for out in 0..15 {
+                let t = 20.0 + out.to_f32() * 4.0
+                let middle = p.add(ahead.scale(t))
+                if !g.frame.contains(middle.x, middle.y)
+                    || g.blocks[cell_near(g, middle)].mean > g.road.height[k] + EYE + 0.15 * t
+                {
+                    break
+                }
+                for (aside, share) in [(-4.0f32, 0.5f32), (0.0, 1.0), (4.0, 0.5)] {
+                    looked[cell_near(g, p.add(ahead.scale(t)).add(across.scale(aside)))] += 4.0 * share
+                }
+            }
+        }
+        k += every
+    }
+    looked
+}
+
+/// What holds along the road (one value a point), held by every sample beside it.
+priv fn beside_the_road(g: Ground, along: Vec<f32>) -> Vec<f32> { g.on.map({ k => along[k.to_u64()] }) }
+
+/// How much of the narrows each point of the road is: the steep ground either side much closer than it is along the road
+/// round about.
+priv fn narrows(g: Ground) -> Vec<f32> {
+    let road = g.road
+    let ends = NARROW_REACH / 4.0
+    let across = Vec.from_fn(road.points.len(), { k =>
+        let r = right_of(road.heading[k])
+        let wide: f32 = 0.0
+        for side in [1.0f32, -1.0] {
+            let out = ends
+            for step in 1..=ends.to_u64() {
+                let t = step.to_f32() * 4.0
+                let p = ig.math.vec2(road.points[k].x + r.x * side * t, road.points[k].y + r.y * side * t)
+                if !g.frame.contains(p.x, p.y) || g.blocks[cell_near(g, p)].mean > road.height[k] + 4.0 {
+                    out = step.to_f32()
+                    break
+                }
+            }
+            wide += out * 4.0
+        }
+        wide
+    })
+    let mean = windowed(across, steps_of(road, 80.0), { w =>
+        let sum: f32 = 0.0
+        for v in w { sum += v }
+        sum / w.len().to_f32()
+    })
+    let least = windowed(across, steps_of(road, 16.0), { w => least_of(w) })
+    Vec.from_fn(across.len(), { k =>
+        ig.math.smoothstep(0.1, 0.35, 1.0 - across[k] / ig.terrain.max(mean[k], 1.0))
+            * if across[k] <= least[k] + 4.0 { 1.0 } else { 0.0 }
+    })
+}
+
+/// How much each point of the road is the top of a climb, come to either way.
+priv fn passes(g: Ground) -> Vec<f32> {
+    let h = g.road.height
+    let far = steps_of(g.road, 90.0)
+    let near = steps_of(g.road, 15.0)
+    let last = h.len() - 1
+    Vec.from_fn(h.len(), { k =>
+        let top = std.f32.MIN
+        for v in h[back_from(k, near)..std.num.min(k + near, last) + 1] { top = ig.terrain.max(top, v) }
+        if h[k] < top - 0.5 { return 0.0 }
+        let before = least_of(h[back_from(k, far)..k + 1])
+        let after = least_of(h[k..std.num.min(k + far, last) + 1])
+        ig.math.smoothstep(2.0, 5.0, ig.terrain.min(h[k] - before, h[k] - after))
+    })
+}
+
+priv fn least_of(values: [f32]) -> f32 {
+    let least = std.f32.MAX
+    for v in values { least = ig.terrain.min(least, v) }
+    least
+}
+
+/// `f` of the values within `r` of each place of `line`.
+priv fn windowed(line: Vec<f32>, r: u64, f: [f32] -> f32) -> Vec<f32> {
+    Vec.from_fn(line.len(), { k => f(line[back_from(k, r)..std.num.min(k + r + 1, line.len())]) })
+}

@@ -135,7 +135,9 @@ unless the code would look wrong without.
   "x", omit_empty: true, flatten: true)`, a declared default (`speed: f32 = 1.5`) fills a missing key,
   and enums are externally tagged. Not derived: a variant with two or more *positional* fields (name
   them), fixed arrays (`ig.math.get_floats`/`put_floats`) and untagged enums (write the four functions
-  of `impl std.Json`, looking at the first byte; `math/json.blood` shows one).
+  of `impl std.Json`, looking at the first byte; `math/json.blood` shows one). A variant
+  with one positional field derives as `{"Name": {"0": …}}`, not serde's `{"Name": …}`: write its
+  functions by hand too (`setpieces/text.blood`).
 - Bytes: load from a `[u8]` (`std.bytes.load_u32_le(b, at)`), build with `std.bytes.Bytes`, store with
   `v.put_u32_le(at, x)`.
 - C libraries are called through `extern service`; every C symbol is listed in the manifest's

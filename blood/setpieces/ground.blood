@@ -1,0 +1,369 @@
+/// What the land, the road and the growth offer whoever builds beside them, read once for a whole road: a coarse grid
+/// ([[CELL]] metres, its samples on the land's own) that every search asks first, and the road ([[Road]]). Features of the
+/// land ([[Near]]) and its habitat are made when the first piece asks for them ([[make_ready]]).
+namespace ig.setpieces
+
+/// Metres between two samples of the coarse grid (the nearest whole number of the land's own).
+priv const CELL: f32 = 4.0
+/// Ground as steep as this (rise over run) is a face, nothing to stand on.
+priv const FACE: f32 = 1.0
+/// Growth at least this tall is a tree: it closes a view and makes a wood.
+priv const TREE: f32 = 4.0
+/// The share of a tree's height its crown begins at: under it one sees between the trunks.
+priv const CROWN_FROM: f32 = 0.35
+/// How much of a view through a cell all under crowns they close.
+priv const CROWN_CLOSES: f32 = 0.6
+/// Clear sight left (0..1) at which something behind the leaves is no longer seen.
+priv const CLEAR: f32 = 0.4
+/// A walker's eyes over the road, metres.
+priv const EYE: f32 = 1.6
+/// No road, no face near.
+priv const NOWHERE: u32 = std.u32.MAX
+
+/// One of the eight ways out of a cell, in cells, and how long a step that way is.
+@derive(Copy)
+priv struct WayOut { di: i64, dj: i64, length: f32 }
+
+priv const WAYS: [WayOut; 8] = [
+    WayOut { di: 1, dj: 0, length: 1.0 }, WayOut { di: 1, dj: 1, length: ig.terrain.SQRT_2 },
+    WayOut { di: 0, dj: 1, length: 1.0 }, WayOut { di: -1, dj: 1, length: ig.terrain.SQRT_2 },
+    WayOut { di: -1, dj: 0, length: 1.0 }, WayOut { di: -1, dj: -1, length: ig.terrain.SQRT_2 },
+    WayOut { di: 0, dj: -1, length: 1.0 }, WayOut { di: 1, dj: -1, length: ig.terrain.SQRT_2 },
+]
+
+/// What the crowns over a block of the land take of a view: the share of it under them, and where they begin and end over
+/// the sea, metres.
+@derive(Copy)
+priv struct Crowns { share: f32 = 0.0, from: f32 = std.f32.MAX, to: f32 = std.f32.MIN }
+
+/// The ground of a block round a coarse sample: its mean, least and most height, metres, and its steepest (rise over run).
+@derive(Copy)
+priv struct Block { mean: f32, low: f32, high: f32, steep: f32 }
+
+/// The land read for building on (see the file's docs).
+priv struct Ground {
+    scene: view Scene
+    /// The coarse grid.
+    frame: ig.terrain.Frame
+    blocks: Vec<Block>
+    road: Road
+    /// The farthest off the road any piece may be, metres.
+    reach: f32
+    /// Each sample's nearest point of the road, and how far off it lies ([[nearest_on]]).
+    on: Vec<u32>
+    off: Vec<f32>
+    /// How far each sample is from the nearest ground reserved, metres (under 0: on it).
+    kept: Vec<f32>
+    crowns: Vec<Crowns>
+    /// The nearest face to each sample (its sample, or [[NOWHERE]]), and how high each face's top is, once asked for.
+    faces: Option<Cliffs>
+    /// Features that are the same for every piece, by [[Near]]: empty until asked for.
+    fields: Vec<Vec<f32>>
+    /// How much of a wood each sample stands in: the crowns over it and its neighbours. Empty until asked for.
+    wood: Vec<f32>
+    /// Set once a piece asks its height, its height over the floor or what drains by it.
+    habitat: Option<ig.terrain.Habitat>
+}
+
+priv struct Cliffs { nearest: Vec<u32>, tops: Vec<f32> }
+
+/// Read `scene`, for pieces no farther than `reach` metres off its road.
+priv fn ground_of(scene: view Scene, reach: f32) -> Ground {
+    let land = scene.land
+    let fine = land.ground.frame
+    let step = ig.terrain.max((CELL / fine.cell).round(), 1.0).to_u64()
+    let frame = ig.terrain.Frame {
+        origin: fine.origin, cell: fine.cell * step.to_f32(), nx: (fine.nx - 1) / step + 1, nz: (fine.nz - 1) / step + 1,
+    }
+    let n = frame.nx * frame.nz
+    let blocks = blocks_of(land, frame, step)
+    let road = road_of(scene)
+    // The nearest of the road spread over the grid from the samples it passes, then found exactly from there.
+    let on: Vec<u32> = Vec.filled(n, NOWHERE)
+    for k in 0..road.points.len() {
+        let p = road.points[k]
+        let (i, j) = frame.nearest(p.x, p.y)
+        let c = ig.math.cell_of(i, j, frame.nx)
+        let at = frame.position(i, j)
+        if on[c] == NOWHERE || p.sub(at).length_squared() < road.points[on[c].to_u64()].sub(at).length_squared() {
+            on[c] = k.to_u32()
+        }
+    }
+    spread(frame, mut on, { k => road.points[k] })
+    let off: Vec<f32> = Vec.filled(n, 0.0)
+    for c in 0..n {
+        let (k, d) = nearest_on(road, frame.position(c % frame.nx, c / frame.nx), on[c].to_u64())
+        on[c] = k.to_u32()
+        off[c] = d
+    }
+    let kept = Vec.from_fn(n, { c =>
+        let at = frame.position(c % frame.nx, c / frame.nx)
+        let least = std.f32.MAX
+        for held in scene.reserved {
+            least = ig.terrain.min(least, ig.math.vec2(held.x, held.z).distance(at) - held.radius)
+        }
+        least
+    })
+    let crowns = crowns_of(scene.growth, frame)
+    let fields: Vec<Vec<f32>> = Vec.from_fn(FEATURES, { _k =>
+        let none: Vec<f32> = []
+        none
+    })
+    Ground {
+        scene, frame, blocks, road, reach: reach + CELL, on, off, kept, crowns, faces: .None, fields, wood: [],
+        habitat: .None,
+    }
+}
+
+/// The land's blocks of `step` samples round every sample of `frame`.
+priv fn blocks_of(land: ig.terrain.Land, frame: ig.terrain.Frame, step: u64) -> Vec<Block> {
+    let fine = land.ground.frame
+    let half = step / 2
+    let blocks: Vec<Block> = Vec.with_capacity(frame.nx * frame.nz)
+    for cj in 0..frame.nz {
+        let j0 = back_from(cj * step, half)
+        let j1 = std.num.min(cj * step + step - half, fine.nz)
+        for ci in 0..frame.nx {
+            let i0 = back_from(ci * step, half)
+            let i1 = std.num.min(ci * step + step - half, fine.nx)
+            let sum: f32 = 0.0
+            let block = Block { mean: 0.0, low: std.f32.MAX, high: std.f32.MIN, steep: 0.0 }
+            for j in j0..j1 {
+                let row = j * fine.nx
+                let heights = land.ground.heights.data[row + i0..row + i1]
+                let slopes = land.slope.data[row + i0..row + i1]
+                for k in 0..heights.len() {
+                    sum += heights[k]
+                    block.low = ig.terrain.min(block.low, heights[k])
+                    block.high = ig.terrain.max(block.high, heights[k])
+                    block.steep = ig.terrain.max(block.steep, slopes[k])
+                }
+            }
+            block.mean = sum / ((j1 - j0) * (i1 - i0)).to_f32()
+            blocks.push(block)
+        }
+    }
+    blocks
+}
+
+/// The crowns of what grows there.
+priv fn crowns_of(growth: ig.terrain.Props, frame: ig.terrain.Frame) -> Vec<Crowns> {
+    let crowns: Vec<Crowns> = Vec.filled(frame.nx * frame.nz, Crowns {})
+    let area = frame.cell * frame.cell
+    for p in growth.items {
+        let layer = growth.layers[p.layer.to_u64()]
+        let tall = layer.height * p.scale
+        if tall < TREE { continue }
+        let r = ig.terrain.max(layer.canopy, layer.radius) * p.scale
+        let (i, j) = frame.nearest(p.x, p.z)
+        let c = ig.math.cell_of(i, j, frame.nx)
+        let was = crowns[c]
+        crowns[c] = Crowns {
+            share: ig.terrain.min(was.share + std.f32.PI * r * r / area, 1.0),
+            from: ig.terrain.min(was.from, p.y + tall * CROWN_FROM), to: ig.terrain.max(was.to, p.y + tall),
+        }
+    }
+    crowns
+}
+
+/// Give every sample the nearest of the seeds some samples hold (`at`: where a seed is; [[NOWHERE]]: no seed), by two passes
+/// over the grid, each sample learning from the neighbours before it.
+priv fn spread(frame: ig.terrain.Frame, mut seeds: Vec<u32>, at: u64 -> ig.math.Vec2) {
+    let wide = frame.nx
+    let deep = frame.nz
+    for j in 0..deep {
+        for i in 0..wide {
+            learn(frame, mut seeds, i, j, [(-1, 0), (-1, -1), (0, -1), (1, -1)], { s => at(s) })
+        }
+        for i in 0..wide { learn(frame, mut seeds, wide - 1 - i, j, [(1, 0)], { s => at(s) }) }
+    }
+    for back in 0..deep {
+        let j = deep - 1 - back
+        for i in 0..wide {
+            learn(frame, mut seeds, wide - 1 - i, j, [(1, 0), (1, 1), (0, 1), (-1, 1)], { s => at(s) })
+        }
+        for i in 0..wide { learn(frame, mut seeds, i, j, [(-1, 0)], { s => at(s) }) }
+    }
+}
+
+/// The square of how far sample `(i, j)` is from where its seed is, unbounded without one.
+@inline(always) priv fn off_seed(p: ig.math.Vec2, seed: u32, at: u64 -> ig.math.Vec2) -> f32 {
+    if seed == NOWHERE { std.f32.MAX } else { p.sub(at(seed.to_u64())).length_squared() }
+}
+
+priv fn learn(
+    frame: ig.terrain.Frame, mut seeds: Vec<u32>, i: u64, j: u64, from: [(i64, i64)], at: u64 -> ig.math.Vec2,
+) {
+    let p = frame.position(i, j)
+    let k = ig.math.cell_of(i, j, frame.nx)
+    let best = off_seed(p, seeds[k], { s => at(s) })
+    for (di, dj) in from {
+        if cell_beside(frame, i, j, di, dj) is .Some(m) {
+            let seed = seeds[m]
+            let d = off_seed(p, seed, { s => at(s) })
+            if d < best {
+                best = d
+                seeds[k] = seed
+            }
+        }
+    }
+}
+
+/// The sample `(di, dj)` cells from column and row `(i, j)`, if the grid has it.
+@inline(always)
+priv fn cell_beside(frame: ig.terrain.Frame, i: u64, j: u64, di: i64, dj: i64) -> Option<u64> {
+    let a = i.to_i64() + di
+    let b = j.to_i64() + dj
+    if a >= 0 && b >= 0 && a < frame.nx.to_i64() && b < frame.nz.to_i64() {
+        .Some(ig.math.cell_of(a.to_u64(), b.to_u64(), frame.nx))
+    } else {
+        .None
+    }
+}
+
+/// The coarse sample nearest a point.
+@inline(always) priv fn cell_near(g: Ground, at: ig.math.Vec2) -> u64 {
+    let (i, j) = g.frame.nearest(at.x, at.y)
+    ig.math.cell_of(i, j, g.frame.nx)
+}
+
+@inline(always) priv fn place_of(g: Ground, c: u64) -> ig.math.Vec2 { g.frame.position(c % g.frame.nx, c / g.frame.nx) }
+
+/// The nearest point of the road to `at` and how far off it that is.
+@inline(always) priv fn road_at(g: Ground, at: ig.math.Vec2) -> (u64, f32) { nearest_on(g.road, at, g.on[cell_near(g, at)].to_u64()) }
+
+/// Whether `p` is on the road.
+priv fn is_on_road(g: Ground, p: ig.math.Vec2) -> bool { size_of(road_at(g, p).1) <= g.road.half }
+
+/// Whether sample `c` lies past an end of the road rather than beside it.
+priv fn is_beyond(g: Ground, c: u64) -> bool {
+    let k = g.on[c].to_u64()
+    let last = g.road.points.len() - 1
+    if k != 0 && k != last { return false }
+    let ahead = place_of(g, c).sub(g.road.points[k]).dot(g.road.heading[k])
+    if k == 0 { ahead < -2.0 } else { ahead > 2.0 }
+}
+
+/// Whether water lies between the road and whatever stands `radius` metres round sample `c`.
+priv fn is_over_water(g: Ground, c: u64, radius: f32) -> bool {
+    let land = g.scene.land
+    let a = g.road.points[g.on[c].to_u64()]
+    let b = place_of(g, c)
+    let far = a.distance(b)
+    let t = g.road.half
+    while t < far - radius {
+        let p = a.lerp(b, t / far)
+        let (i, j) = land.ground.frame.nearest(p.x, p.y)
+        if land.hydrology.lake.get(i, j) != 0 { return true }
+        t += 1.5
+    }
+    false
+}
+
+/// Whether `from` sees `to`, both over the land: no ground between them, and not too many leaves. The last few metres are
+/// `to`'s own. From past the map's edge nothing is seen.
+priv fn is_seen(g: Ground, from: ig.math.Vec3, to: ig.math.Vec3) -> bool {
+    let ground = g.scene.land.ground
+    if !ground.frame.contains(from.x, from.z) { return false }
+    let dx = to.x - from.x
+    let dz = to.z - from.z
+    let steps = ((dx * dx + dz * dz).sqrt() / CELL).floor()
+    // In samples of the land's grid, a step at a time: the nearest sample to each is read.
+    let (gx, gz) = ground.frame.to_grid(from.x, from.z)
+    let (hx, hz) = ground.frame.to_grid(to.x, to.z)
+    let many = ig.terrain.max(steps, 1.0)
+    let by = ig.math.vec3((hx - gx) / many, (to.y - from.y) / many, (hz - gz) / many)
+    let coarse = ground.frame.cell / g.frame.cell
+    let clear: f32 = 1.0
+    for k in 1..steps.to_u64() {
+        let t = k.to_f32()
+        let x = gx + by.x * t
+        let z = gz + by.z * t
+        let y = from.y + by.y * t
+        if ground.heights.get((x + 0.5).to_u64(), (z + 0.5).to_u64()) > y { return false }
+        let c = ig.math.cell_of((x * coarse + 0.5).to_u64(), (z * coarse + 0.5).to_u64(), g.frame.nx)
+        if c >= g.crowns.len() { continue }
+        let over = g.crowns[c]
+        if over.share > 0.0 && y > over.from && y < over.to {
+            clear *= 1.0 - CROWN_CLOSES * over.share
+            if clear < CLEAR { return false }
+        }
+    }
+    true
+}
+
+/// A sample a walk from the road may go on from, for a heap to take the nearest of first, and the least sample of equals:
+/// each counted down.
+@derive(Copy, Eq, Ord)
+priv struct Reached { near: u32, first: u32 }
+
+@inline(always) priv fn reached(far: f32, at: u64) -> Reached {
+    Reached { near: std.u32.MAX - ig.terrain.order_key(far), first: std.u32.MAX - at.to_u32() }
+}
+
+/// The height of the land's own sample `(i, j)`, not a number where no foot may stand.
+priv fn foothold(g: Ground, i: u64, j: u64) -> f32 {
+    let ground = g.scene.land.ground
+    let k = ig.math.cell_of(i, j, ground.frame.nx)
+    let is_firm = g.scene.land.slope.data[k] < FACE && g.scene.land.hydrology.shore.data[k] > 1.0
+    if !is_firm { return std.f32.NAN }
+    let p = ground.frame.position(i, j)
+    for held in g.scene.reserved {
+        let room = held.radius + 1.0
+        if ig.math.vec2(held.x, held.z).sub(p).length_squared() < room * room { return std.f32.NAN }
+    }
+    ground.heights.data[k]
+}
+
+/// How far a walker who climbs no steeper than `grade` goes from the road to each sample, metres, a climb counted for more
+/// than it is long; unbounded where none leads. Other pieces are not asked: it says where a trail may be looked for and
+/// which way.
+priv fn ways_from(g: Ground, grade: f32) -> Vec<f32> {
+    let fine = g.scene.land.ground.frame
+    let heights = g.scene.land.ground.heights
+    let step = (g.frame.cell / fine.cell).round().to_u64()
+    let n = g.off.len()
+    let far: Vec<f32> = Vec.filled(n, std.f32.MAX)
+    // Asked when a sample is first come to.
+    let known: Vec<Option<f32>> = Vec.filled(n, .None)
+    let next: std.BinaryHeap<Reached> = std.BinaryHeap.new()
+    for c in 0..n {
+        if size_of(g.off[c]) <= g.frame.cell * 0.75 {
+            far[c] = 0.0
+            next.push(reached(0.0, c))
+        }
+    }
+    while next.pop() is .Some(best) {
+        let c = (std.u32.MAX - best.first).to_u64()
+        if std.u32.MAX - best.near != ig.terrain.order_key(far[c]) { continue }
+        let ci = c % g.frame.nx
+        let cj = c / g.frame.nx
+        let i = ci * step
+        let j = cj * step
+        // A road is walked whatever it lies over.
+        let here = if far[c] == 0.0 { heights.get(i, j) } else { known[c] ?? std.f32.NAN }
+        for w in WAYS {
+            let .Some(m) = cell_beside(g.frame, ci, cj, w.di, w.dj) else { continue }
+            if size_of(g.off[m]) > g.reach || far[m] <= far[c] { continue }
+            let run = g.frame.cell * w.length
+            let a = m % g.frame.nx * step
+            let b = m / g.frame.nx * step
+            let there = known[m] ?? foothold(g, a, b)
+            known[m] = .Some(there)
+            let climb = (there - here) / run / grade
+            if !(climb >= -1.1 && climb <= 1.1) { continue }
+            let d = far[c] + run * (1.0 + climb * climb)
+            if d >= far[m] { continue }
+            // Neither water nor a step on the way across.
+            let mid = foothold(g, (i + a) / 2, (j + b) / 2)
+            let most = 0.65 * grade * run
+            if is_between(mid - here, -most, most) && is_between(there - mid, -most, most) {
+                far[m] = d
+                next.push(reached(d, m))
+            }
+        }
+    }
+    far
+}
+
+@inline(always) priv fn is_between(x: f32, low: f32, high: f32) -> bool { x >= low && x <= high }

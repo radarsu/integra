@@ -1,0 +1,369 @@
+/// The pace of a course: which stretches it is made of (`shape.course.stretches`) and what each asks of its line,
+/// its floor, its walls and its river, row by row of the map, so that a road narrows and opens and its river
+/// broadens, parts and changes sides, instead of running alike from end to end. Worked out before the land is
+/// shaped ([[Pace.along]]); [[Course.lay]] draws the course from it, the path and the river what lies along it.
+///
+/// Everything here is one value a row of the map's grid, as a course's lines are one point a row ([[Line]]), so
+/// the course's line, its path's and its river's share their indices.
+namespace ig.terrain
+
+/// A stretch as laid on a map.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Laid {
+    /// Its index in the recipe's `shape.course.stretches`; none for the valley's two mouths.
+    pub kind: Option<u16>
+    /// Where it begins and ends, metres from the map's +Z edge along z.
+    pub from: f32
+    pub to: f32
+}
+
+/// What a course is like at every row of the map, and the stretches it comes from in order from the map's +Z end.
+/// Without `stretches` it is the same all along.
+@derive(Eq, Show, std.Json)
+pub struct Pace {
+    pub laid: Vec<Laid>
+    /// What the width the walls rise over is multiplied by.
+    pub walls: Vec<f32>
+    /// The side the path keeps to and the river opposite it: 1 (the path on the +X side of the line, where its
+    /// `offset` is positive), -1 the other way round, between where they cross.
+    pub side: Vec<f32>
+    /// What the river's width is multiplied by.
+    pub water: Vec<f32>
+    /// What the river's distance from the line is multiplied by.
+    pub away: Vec<f32>
+    /// Half the width of the river's island (0 without one), metres.
+    pub island: Vec<f32>
+    /// How far the island's middle lies off the river's, a share of the room it leaves.
+    pub aside: Vec<f32>
+    /// Where they cross (the path at a ford), metres from the map's +Z edge along z.
+    pub fords: Vec<f32>
+}
+
+/// How near a stretch's end its own ways give way to the next one's, as a share of the shorter.
+priv const TURN: f32 = 0.28
+/// The least metres of map the river and the path take to change sides, either way from where they cross.
+priv const CROSSING: f32 = 17.0
+/// How far from a landing they do, metres.
+priv const OFF_LANDINGS: f32 = 9.0
+/// The most a line may run aside over the map's length between two bends.
+priv const ASIDE: f32 = 0.6
+/// The most it may at a mouth.
+priv const MOUTH_ASIDE: f32 = 0.8
+
+/// One stretch while it is laid out.
+@derive(Copy)
+priv struct Drawn {
+    kind: Option<u16>
+    from: f32
+    to: f32
+    width: f32
+    walls: f32
+    water: f32
+    away: f32
+}
+
+/// What a pace makes of its course: its line's `x` at every row, and its floor's width there.
+pub struct Paced { pub pace: Pace, pub xs: Vec<f32>, pub width: Vec<f32> }
+
+/// The pace of a course without stretches: the same all along its `rows`.
+pub fn Pace.even(rows: u64) -> Pace {
+    let one: Vec<f32> = Vec.filled(rows, 1.0)
+    let none: Vec<f32> = Vec.filled(rows, 0.0)
+    Pace {
+        laid: [], walls: one.clone(), side: one.clone(), water: one.clone(), away: one, island: none.clone(),
+        aside: none, fords: [],
+    }
+}
+
+/// The pace of `spec` on a map of `frame`; `path`: whose landings a crossing keeps clear of.
+pub fn Pace.along(spec: CourseSpec, path: Option<PathSpec>, frame: Frame, seed: u64) -> Paced {
+    let rng = ig.math.Rng.seeded(derive(seed, salt("stretches")))
+    let edge = frame.far().y
+    let long = edge - frame.origin.y
+    // How far from the +Z edge each row is.
+    let rows = Vec.from_fn(frame.nz, { j => edge - frame.position(0, j).y })
+    let mouth = if spec.mouths is .Some(m) { m.length * long } else { 0.0 }
+    let ring = spec.ring(mouth, long, mut rng)
+    let xs = spec.bent(ring, rows, frame, mouth, long, mut rng)
+
+    let drawn: Vec<Drawn> = []
+    if spec.mouths is .Some(m) {
+        let end = Drawn { kind: .None, from: 0.0, to: mouth, width: m.width, walls: m.walls, water: 1.0, away: 1.0 }
+        drawn.push(end)
+        for d in ring { drawn.push(d) }
+        end.from = long - mouth
+        end.to = long
+        drawn.push(end)
+    } else {
+        drawn = ring
+    }
+    let noise = Fractal.fbm(derive(seed, salt("course width")).to_u32(), 3)
+    let width = blend(drawn, rows, { d => d.width })
+    for j in 0..width.len() {
+        width[j] = clamp(width[j] * (1.0 + 0.12 * noise.sample(rows[j] / 30.0, 0.5)), spec.width.low, spec.width.high)
+    }
+    let pace = Pace {
+        laid: drawn.map({ d => Laid { kind: d.kind, from: d.from, to: d.to } }),
+        walls: blend(drawn, rows, { d => d.walls }), water: blend(drawn, rows, { d => d.water }),
+        away: blend(drawn, rows, { d => d.away }), side: [], island: Vec.filled(rows.len(), 0.0),
+        aside: Vec.filled(rows.len(), 0.0), fords: [],
+    }
+    pace.part(spec, drawn, rows, mut rng)
+    pace.cross(spec, path, drawn, rows, long, mut rng)
+    Paced { pace, xs, width }
+}
+
+/// The line's `x` at every row, `rows` metres from the +Z edge: a bend in the middle of every stretch of `ring`,
+/// to the other side than the last more often than not, no farther aside than the way between them allows; then
+/// the mouths.
+priv fn CourseSpec.bent(
+    spec: CourseSpec, ring: Vec<Drawn>, rows: Vec<f32>, frame: Frame, mouth: f32, long: f32, mut rng: ig.math.Rng,
+) -> Vec<f32> {
+    let low = frame.origin.x
+    let high = frame.far().x
+    let centre = (low + high) * 0.5
+    let half_map = (high - low) * 0.5
+    let side: f32 = if rng.unit() < 0.5 { -1.0 } else { 1.0 }
+    // Each bend's place along the map and how far aside it is.
+    let bends: Vec<ig.math.Vec2> = [ig.math.Vec2.ZERO]
+    for d in ring {
+        let sway = spec.stretches[(d.kind ?? 0).to_u64()].sway ?? range(spec.sway * 0.55, spec.sway)
+        let at = (d.from + d.to) * 0.5
+        let room = max(0.0, half_map - d.width * 0.5 - spec.margin)
+        let x = side * room * rng.range(sway.low, sway.high)
+        if bends.len() > 1 {
+            let last = bends[bends.len() - 1]
+            x = clamp(x, last.y - ASIDE * (at - last.x), last.y + ASIDE * (at - last.x))
+        }
+        bends.push(ig.math.vec2(at, x))
+        if rng.unit() < 0.8 { side = -side }
+    }
+    // It settles where its mouths begin, so what stands there (a road's gate) looks straight down it, and swings
+    // away behind a shoulder from there on.
+    let first = ig.math.vec2(mouth, settled(bends[1], mouth))
+    let last = ig.math.vec2(long - mouth, settled(bends[bends.len() - 1], long - mouth))
+    let first_swing = spec.swing(first.y, mouth, mut rng)
+    let last_swing = spec.swing(last.y, mouth, mut rng)
+    bends[0] = first
+    bends.push(last)
+    rows.map({ m =>
+        let x = if m < mouth {
+            let out = (mouth - m) / mouth
+            first.y + first_swing * out * out
+        } else if m > long - mouth {
+            let out = (m - (long - mouth)) / mouth
+            last.y + last_swing * out * out
+        } else {
+            let past = std.slice.partition_point(bends, { b => b.x <= m })
+            let k = std.num.min(std.num.max(past, 1), bends.len() - 1)
+            let a = bends[k - 1]
+            let b = bends[k]
+            lerp(a.y, b.y, ig.math.smoothstep(a.x, max(b.x, a.x + 1e-3), m))
+        }
+        centre + x
+    })
+}
+
+/// How far aside a line whose last bend is `bend` has settled by `way`.
+priv fn settled(bend: ig.math.Vec2, way: f32) -> f32 {
+    let run = ASIDE * (bend.x - way).abs()
+    clamp(bend.y * 0.6, bend.y - run, bend.y + run)
+}
+
+/// How far a line `x` aside where its mouth begins swings away in it, to the side with the more room.
+priv fn CourseSpec.swing(spec: CourseSpec, x: f32, mouth: f32, mut rng: ig.math.Rng) -> f32 {
+    let .Some(m) = spec.mouths else { return 0.0 }
+    let reach = min(rng.range(m.swing.low, m.swing.high), MOUTH_ASIDE * mouth)
+    if x > 0.0 { -reach } else { reach }
+}
+
+/// The river's part in the stretch `d`, if it has one.
+priv fn CourseSpec.river_in(spec: CourseSpec, d: Drawn) -> Option<StretchRiver> {
+    if d.kind is .Some(kind) { spec.stretches[kind.to_u64()].river.clone() } else { .None }
+}
+
+/// The river's islands: a lens in the middle of each stretch that has one.
+priv fn Pace.part(mut p: Pace, spec: CourseSpec, drawn: Vec<Drawn>, rows: Vec<f32>, mut rng: ig.math.Rng) {
+    for d in drawn {
+        let .Some(river) = spec.river_in(d) else { continue }
+        let .Some(wide) = river.island else { continue }
+        let half = rng.range(wide.low, wide.high) * 0.5
+        let aside = rng.range(-0.6, 0.6)
+        let at = (d.from + d.to) * 0.5
+        let reach = (d.to - d.from) * 0.36
+        for k in 0..rows.len() {
+            let u = (rows[k] - at) / reach
+            if u > -1.0 && u < 1.0 {
+                p.island[k] = half * (1.0 - u * u)
+                p.aside[k] = aside * (1.0 - u * u)
+            }
+        }
+    }
+}
+
+/// The sides the path and the river keep to, changing over in every stretch that says so where it is farthest from
+/// the path's landings (and not at all where it has no such place).
+priv fn Pace.cross(
+    mut p: Pace, spec: CourseSpec, path: Option<PathSpec>, drawn: Vec<Drawn>, rows: Vec<f32>, long: f32,
+    mut rng: ig.math.Rng,
+) {
+    let landings: Vec<ig.math.Vec2> = if path is .Some(way) { way.landings.clone() } else { [] }
+    let first: f32 = if rng.unit() < 0.5 { -1.0 } else { 1.0 }
+    for d in drawn {
+        let .Some(river) = spec.river_in(d) else { continue }
+        if !river.crosses { continue }
+        let best = OFF_LANDINGS
+        let at: Option<f32> = .None
+        let m = d.from + CROSSING
+        while m <= d.to - CROSSING {
+            let off = std.f32.MAX
+            for l in landings { off = min(off, (m - l.x * long).abs() - l.y) }
+            if off > best {
+                best = off
+                at = .Some(m)
+            }
+            m += 1.0
+        }
+        if at is .Some(m) { p.fords.push(m) }
+    }
+    p.side = rows.map({ m =>
+        let side = first
+        for at in p.fords { side *= 1.0 - 2.0 * ig.math.smoothstep(at - CROSSING, at + CROSSING, m) }
+        side
+    })
+}
+
+/// How far a row `m` metres from the map's +Z edge is along it from the nearest ford, metres.
+@inline(always)
+pub fn Pace.off_fords(p: Pace, m: f32) -> f32 {
+    let least = std.f32.MAX
+    for at in p.fords { least = min(least, (m - at).abs()) }
+    least
+}
+
+/// The stretches of the ring that fill the map between its mouths, in order from the +Z end: from a drawn one on,
+/// either way round, then all made longer or shorter to fit.
+priv fn CourseSpec.ring(spec: CourseSpec, mouth: f32, long: f32, mut rng: ig.math.Rng) -> Vec<Drawn> {
+    let count = spec.stretches.len()
+    let inner = long - 2.0 * mouth
+    let at = rng.below(count.to_u32()).to_u64()
+    let step: u64 = if rng.unit() < 0.5 { 1 } else { count - 1 }
+    let drawn: Vec<Drawn> = []
+    let end: f32 = 0.0
+    while end < inner {
+        let s = spec.stretches[at]
+        let there = rng.unit() < s.chance
+        let length = rng.range(s.length.low, s.length.high)
+        let width = spec.width.at(rng.range(s.open.low, s.open.high))
+        if there {
+            let water: f32 = 1.0
+            let away: f32 = 1.0
+            if s.river is .Some(r) {
+                water = r.width
+                away = r.away
+            }
+            drawn.push(Drawn { kind: .Some(at.to_u16()), from: end, to: end + length, width, walls: s.walls, water, away })
+            end += length
+        }
+        at = (at + step) % count
+    }
+    // The last one stands only if more of it is on the map than off it.
+    let last = drawn[drawn.len() - 1]
+    if drawn.len() > 1 && end - inner > (last.to - last.from) * 0.5 {
+        let _ = drawn.try_pop()
+        end = last.from
+    }
+    let fit = inner / end
+    for d in mut drawn {
+        d.from = mouth + d.from * fit
+        d.to = mouth + d.to * fit
+    }
+    drawn
+}
+
+/// `value` of the stretch every row lies in, each giving way to the next about the end they share.
+priv fn blend(drawn: Vec<Drawn>, rows: Vec<f32>, value: Drawn -> f32) -> Vec<f32> {
+    let turn = Vec.from_fn(drawn.len(), { k =>
+        if k == 0 { 0.0 } else { TURN * min(drawn[k - 1].to - drawn[k - 1].from, drawn[k].to - drawn[k].from) }
+    })
+    let own = drawn.map({ d => value(d) })
+    rows.map({ m =>
+        let k = std.num.min(std.slice.partition_point(drawn, { d => d.to < m }), drawn.len() - 1)
+        if k > 0 && m - drawn[k].from < turn[k] {
+            lerp(own[k - 1], own[k], ig.math.smoothstep(-turn[k], turn[k], m - drawn[k].from))
+        } else if k + 1 < drawn.len() && drawn[k].to - m < turn[k + 1] {
+            lerp(own[k], own[k + 1], ig.math.smoothstep(-turn[k + 1], turn[k + 1], m - drawn[k].to))
+        } else {
+            own[k]
+        }
+    })
+}
+
+/// How many places along the course [[ByAlong]] and [[Climb]] keep.
+priv const PLACES: u64 = 512
+
+/// Values, one a row, read by the share of the way along a course ([[Nearest]]'s `along`): what a sample asks of the
+/// row its nearest point lies in.
+pub struct ByAlong { values: Vec<f32> }
+
+/// `values` at the points of `line`.
+pub fn ByAlong.of(line: Line, values: Vec<f32>) -> ByAlong {
+    ByAlong { values: Vec.from_fn(PLACES, { k => values[line.at(k.to_f32() / (PLACES - 1).to_f32()).index] }) }
+}
+
+@inline(always)
+pub fn ByAlong.at(b: ByAlong, along: f32) -> f32 {
+    b.values[(clamp01(along) * (PLACES - 1).to_i32().to_f32() + 0.5).to_i32().to_u64()]
+}
+
+/// How far on its way up (or down) a course is at every share of the way along it: a view that is `level` leaves
+/// most of its share of the course's heights to the stretches either side.
+pub struct Climb { by: Vec<f32> }
+
+/// How far outside a view the course climbs as it does everywhere again, metres.
+priv const LEVELS_OUT: f32 = 14.0
+
+/// The climb of `spec` along `line`, whose stretches lie as `pace` has them; none where it is even.
+pub fn Climb.of(spec: CourseSpec, pace: Pace, line: Line, frame: Frame) -> Option<Climb> {
+    let edge = frame.far().y
+    let views: Vec<(Laid, f32)> = []
+    for laid in pace.laid {
+        let .Some(kind) = laid.kind else { continue }
+        if spec.stretches[kind.to_u64()].view is .Some(v) { if v.level < 1.0 { views.push((laid, v.level)) } }
+    }
+    if views.is_empty() { return .None }
+    let by: Vec<f32> = Vec.with_capacity(PLACES)
+    let climbed: f32 = 0.0
+    for k in 0..PLACES {
+        by.push(climbed)
+        let m = edge - line.at((k.to_f32() + 0.5) / (PLACES - 1).to_f32()).at.y
+        let rate: f32 = 1.0
+        for (laid, level) in views {
+            rate = min(rate, lerp(level, 1.0, ig.math.smoothstep(0.0, LEVELS_OUT, max(laid.from - m, m - laid.to))))
+        }
+        climbed += rate
+    }
+    let all = by[PLACES - 1]
+    for b in mut by { b /= all }
+    .Some(Climb { by })
+}
+
+/// The share of its climb the course has made `along` it.
+@inline(always)
+pub fn Climb.at(c: Climb, along: f32) -> f32 { between_places(c.by, along) }
+
+/// [[PLACES]] values read `along` the course, each place's giving way to the next's.
+@inline(always)
+priv fn between_places(values: [f32], along: f32) -> f32 {
+    let at = clamp01(along) * (PLACES - 1).to_i32().to_f32()
+    let k = std.num.min(at.to_i32(), (PLACES - 2).to_i32())
+    lerp(values[k.to_u64()], values[k.to_u64() + 1], at - k.to_f32())
+}
+
+/// Where along it the course has made `climbed` of its climb.
+pub fn Climb.along(c: Climb, climbed: f32) -> f32 {
+    let k = std.num.min(std.num.max(std.slice.partition_point(c.by, { b => b <= climbed }), 1), PLACES - 1)
+    let a = c.by[k - 1]
+    let b = c.by[k]
+    (k.to_f32() - 1.0 + clamp01((climbed - a) / max(b - a, 1e-9))) / (PLACES - 1).to_f32()
+}

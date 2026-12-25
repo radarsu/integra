@@ -1,0 +1,237 @@
+/// A trail from the road to a piece: the cheapest way a walker takes within its grade, winding a little as a trodden way
+/// does, found on a grid of its own about the piece.
+namespace ig.setpieces
+
+/// Metres between two places a trail may pass.
+priv const STRIDE: f32 = 2.0
+/// How far round the straight way to the road it may go about, metres.
+priv const ABOUT: f32 = 24.0
+/// The most places a search opens before it gives up: a trail that is there is found within a tenth of them, and one that is
+/// not would ask every place about.
+priv const MOST_OPENED: u32 = 500
+/// Steps from a place: to its neighbours and a knight's move on, so a trail turns gently.
+priv const GAIT: [(i32, i32); 16] = [
+    (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1), (2, 1), (1, 2), (-1, 2), (-2, 1), (-2, -1),
+    (-1, -2), (1, -2), (2, -1),
+]
+
+/// A place a trail may go on from, for a heap to take first the one with the least left to go (as an order key), then the
+/// least column, row and cost: each counted down.
+@derive(Copy, Eq, Ord)
+priv struct Onward { ease: u32, column: i32, row: i32, cost: u32 }
+
+/// The grid a trail is looked for on: `reach` places either way of the end it leads to.
+@derive(Copy)
+priv struct About { end: ig.math.Vec2, reach: i32, side: u64 }
+
+@inline(always) priv fn index_in(a: About, i: i32, j: i32) -> u64 { (j + a.reach).to_u64() * a.side + (i + a.reach).to_u64() }
+
+@inline(always) priv fn spot_in(a: About, i: i32, j: i32) -> ig.math.Vec2 {
+    ig.math.vec2(a.end.x + i.to_f32() * STRIDE, a.end.y + j.to_f32() * STRIDE)
+}
+
+/// How hard the going is at `p`, by patches a few steps wide: what makes a trail wind.
+priv fn going_at(grain: u32, p: ig.math.Vec2) -> f32 {
+    let x = p.x / 9.0
+    let z = p.y / 9.0
+    let i = x.floor()
+    let j = z.floor()
+    let a = i.to_i32()
+    let b = j.to_i32()
+    let near = ig.terrain.lerp(grain_at(grain, a, b), grain_at(grain, a + 1, b), x - i)
+    let far = ig.terrain.lerp(grain_at(grain, a, b + 1), grain_at(grain, a + 1, b + 1), x - i)
+    1.0 + 1.1 * ig.terrain.lerp(near, far, z - j)
+}
+
+@inline(always) priv fn grain_at(grain: u32, i: i32, j: i32) -> f32 { (ig.terrain.hash2(grain, i, j) >> 16).to_f32() / 65_536.0 }
+
+/// The way to `end` from the middle of the road, or of whichever of the trails `laid` (their corners) it comes to first,
+/// over ground `is_open` says is free; none within `way`'s grade. `far`: how far each coarse sample is from the road for
+/// such a way ([[ways_from]]), which draws the search along.
+priv fn lead(
+    g: Ground, end: ig.math.Vec2, way: Way, far: Vec<f32>, laid: Vec<Vec<ig.math.Vec2>>, seed: u64,
+    is_open: ig.math.Vec2 -> bool,
+) -> Option<Vec<ig.math.Vec2>> {
+    let reach = ((size_of(road_at(g, end).1) + ABOUT) / STRIDE).ceil().to_i32()
+    let about = About { end, reach, side: (2 * reach + 1).to_u64() }
+    let n = about.side * about.side
+    // The height of each place, not a number where no trail goes; read when first come to.
+    let heights: Vec<Option<f32>> = Vec.filled(n, .None)
+    let first = tread(g, end, { p => is_open(p) })
+    if first.is_nan() { return .None }
+    heights[index_in(about, 0, 0)] = .Some(first)
+    let grain = (ig.terrain.derive(seed, 1) & 0xffff_ffff).to_u32()
+    let cost: Vec<f32> = Vec.filled(n, std.f32.MAX)
+    let from: Vec<(i32, i32)> = Vec.filled(n, (0, 0))
+    let next: std.BinaryHeap<Onward> = std.BinaryHeap.new()
+    cost[index_in(about, 0, 0)] = 0.0
+    next.push(onward(left_to_go(g, far, end), 0, 0, 0.0))
+    let arrived: Option<(ig.math.Vec2, i32, i32)> = .None
+    let opened: u32 = 0
+    while next.pop() is .Some(best) {
+        let i = -best.column
+        let j = -best.row
+        let k = index_in(about, i, j)
+        if std.f32.from_bits(std.u32.MAX - best.cost) != cost[k] { continue }
+        opened += 1
+        if opened > MOST_OPENED { return .None }
+        let q = spot_in(about, i, j)
+        if is_on_road(g, q) {
+            arrived = .Some((g.road.points[road_at(g, q).0], i, j))
+            break
+        }
+        if fork_near(laid, q) is .Some(fork) {
+            arrived = .Some((fork, i, j))
+            break
+        }
+        let here = heights[k] ?? std.f32.NAN
+        for (di, dj) in GAIT {
+            let a = i + di
+            let b = j + dj
+            if a < -reach || b < -reach || a > reach || b > reach { continue }
+            let m = index_in(about, a, b)
+            let p = spot_in(about, a, b)
+            let there = heights[m] ?? tread(g, p, { p => is_open(p) })
+            heights[m] = .Some(there)
+            if there.is_nan() { continue }
+            let run = STRIDE * (di * di + dj * dj).to_f32().sqrt()
+            let grade = (there - here) / run / way.grade
+            if !(grade >= -1.0 && grade <= 1.0) { continue }
+            let climb = run * (1.0 + 2.0 * grade * grade)
+            // However soft the going, no better than the way there known.
+            if cost[k] + climb >= cost[m] { continue }
+            let on = cost[k] + climb * going_at(grain, p)
+            // Dry on the way across too: asked only where the nearest water is near enough to lie there.
+            if on < cost[m]
+                && (shore_at(g, p) + shore_at(g, q) > run + way.width || is_open_across(q, p, run, { p => is_open(p) }))
+            {
+                cost[m] = on
+                from[m] = (i, j)
+                next.push(onward(on + left_to_go(g, far, p), a, b, on))
+            }
+        }
+    }
+    let (start, i, j) = arrived?
+    let line = [start, spot_in(about, i, j)].to_vec()
+    while i != 0 || j != 0 {
+        let (a, b) = from[index_in(about, i, j)]
+        i = a
+        j = b
+        line.push(spot_in(about, i, j))
+    }
+    .Some(simplified(smoothed(g, line, way, { p => is_open(p) }), 0.25))
+}
+
+@inline(always) priv fn onward(ahead: f32, i: i32, j: i32, cost: f32) -> Onward {
+    Onward { ease: std.u32.MAX - ig.terrain.order_key(ahead), column: -i, row: -j, cost: std.u32.MAX - cost.to_bits() }
+}
+
+/// The height of the ground at `p` where a trail may go, else not a number.
+@inline(always) priv fn tread(g: Ground, p: ig.math.Vec2, is_open: ig.math.Vec2 -> bool) -> f32 {
+    let (a, b) = g.scene.land.ground.frame.nearest(p.x, p.y)
+    if g.scene.land.slope.get(a, b) < FACE && is_open(p) { g.scene.land.ground.height_at(p.x, p.y) } else { std.f32.NAN }
+}
+
+/// What is left to go from `p`, near enough: the search keeps to what the coarse grid found, and leaves it only for good
+/// reason.
+@inline(always) priv fn left_to_go(g: Ground, far: Vec<f32>, p: ig.math.Vec2) -> f32 {
+    1.6 * ig.terrain.min(far[cell_near(g, p)], 400.0)
+}
+
+/// Where a trail at `p` comes onto one of those `laid`.
+priv fn fork_near(laid: Vec<Vec<ig.math.Vec2>>, p: ig.math.Vec2) -> Option<ig.math.Vec2> {
+    for line in laid {
+        for k in 1..line.len() {
+            let (q, _) = ig.math.closest_on_segment2(p, line[k - 1], line[k])
+            if p.distance(q) < 0.75 * STRIDE { return .Some(q) }
+        }
+    }
+    .None
+}
+
+/// Whether the ground is open a metre at a time from `a` to `b`, `run` metres apart.
+@inline(always) priv fn is_open_across(
+    a: ig.math.Vec2, b: ig.math.Vec2, run: f32, is_open: ig.math.Vec2 -> bool,
+) -> bool {
+    for n in 1..run.to_u64() + 1 { if !is_open(a.lerp(b, n.to_f32() / (run + 1.0))) { return false } }
+    true
+}
+
+/// A place a trail passes, and its height.
+@derive(Copy)
+priv struct Footing { at: ig.math.Vec2, height: f32 }
+
+@inline(always) priv fn steepness(a: Footing, b: Footing) -> f32 {
+    ig.terrain.max(a.height - b.height, b.height - a.height) / ig.terrain.max(a.at.distance(b.at), 0.1)
+}
+
+/// `line` as a foot would round it: its points a step apart, each drawn time and again to its neighbours' middle, where that
+/// is free ground and no steeper than `way` allows or it is already.
+priv fn smoothed(
+    g: Ground, line: Vec<ig.math.Vec2>, way: Way, is_open: ig.math.Vec2 -> bool,
+) -> Vec<ig.math.Vec2> {
+    let ground = g.scene.land.ground
+    let p = paced(line, STRIDE).map({ at => Footing { at, height: ground.height_at(at.x, at.y) } })
+    for _ in 0..6 {
+        for k in 1..back_from(p.len(), 1) {
+            let before = p[k - 1]
+            let own = p[k]
+            let after = p[k + 1]
+            let to = own.at.scale(0.4).add(before.at.add(after.at).scale(0.3))
+            let next = Footing { at: to, height: ground.height_at(to.x, to.y) }
+            let is = ig.terrain.max(steepness(before, own), steepness(own, after))
+            if ig.terrain.max(steepness(before, next), steepness(next, after)) <= ig.terrain.max(way.grade, is)
+                && (is_open(to) || is_on_road(g, to))
+            {
+                p[k] = next
+            }
+        }
+    }
+    p.map({ q => q.at })
+}
+
+/// Points about `step` metres apart along `line`, both its ends among them.
+priv fn paced(line: Vec<ig.math.Vec2>, step: f32) -> Vec<ig.math.Vec2> {
+    let out: Vec<ig.math.Vec2> = []
+    for k in 1..line.len() {
+        let n = ig.terrain.max((line[k - 1].distance(line[k]) / step).round(), 1.0).to_u64()
+        for m in 0..n { out.push(line[k - 1].lerp(line[k], m.to_f32() / n.to_f32())) }
+    }
+    if line.len() > 0 { out.push(line[line.len() - 1]) }
+    out
+}
+
+/// `line` without the points it is within `off` metres of anyway (Douglas and Peucker).
+priv fn simplified(line: Vec<ig.math.Vec2>, off: f32) -> Vec<ig.math.Vec2> {
+    let last = line.len() - 1
+    let keep: Vec<bool> = Vec.filled(line.len(), false)
+    keep[0] = true
+    keep[last] = true
+    let spans: Vec<(u64, u64)> = [(0, last)]
+    while spans.try_pop() is .Some((a, b)) {
+        let worst = off
+        let found: Option<u64> = .None
+        for k in a + 1..b {
+            let d = ig.math.segment_distance2(line[k], line[a], line[b])
+            if d > worst {
+                worst = d
+                found = .Some(k)
+            }
+        }
+        if found is .Some(k) {
+            keep[k] = true
+            spans.push((a, k))
+            spans.push((k, b))
+        }
+    }
+    let out: Vec<ig.math.Vec2> = []
+    for k in 0..line.len() { if keep[k] { out.push(line[k]) } }
+    out
+}
+
+/// The distance from `p` to `line`, metres.
+priv fn off_line(line: Vec<ig.math.Vec2>, p: ig.math.Vec2) -> f32 {
+    let least = std.f32.MAX
+    for k in 1..line.len() { least = ig.terrain.min(least, ig.math.segment_distance2(p, line[k - 1], line[k])) }
+    least
+}

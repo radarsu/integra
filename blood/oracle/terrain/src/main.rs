@@ -6,7 +6,7 @@ mod looks;
 
 use std::time::Instant;
 
-use integra_terrain::course::{Course, Line};
+use integra_terrain::course::{Course, Line, Ways};
 use integra_terrain::num::{derive, salt};
 use integra_terrain::{Frame, Grid, Land, Recipe};
 use integra_terrain::{climate, ecology, erosion, evolve, noise, num, path, patch, pond, river, shape, site, streams, water, zones};
@@ -33,6 +33,9 @@ impl Digest {
     fn line(&mut self, line: &Line) {
         line.points.iter().for_each(|p| self.fs(p));
         self.fs(&line.s);
+    }
+    fn pools(&mut self, pools: &Grid<u16>) {
+        pools.data.iter().for_each(|&p| self.word(p as u64));
     }
 }
 
@@ -72,14 +75,23 @@ fn cases() -> Vec<(String, Recipe, u64)> {
         patch(&mut v, &over);
         out.push((format!("villages/{name}"), recipe(name, v), 3));
     }
+    // An archetype's own zones and layers, but for what only the game reads of them (whose look they are drawn as).
+    let own = |list: &Value, over: Value| -> Vec<Value> {
+        let mut list = list.as_array().unwrap().clone();
+        list.iter_mut().for_each(|v| patch(v, &over));
+        list
+    };
     for name in ["bamboo-forest", "gorge-river", "high-pass", "marsh", "mesa-bridges", "terraced-hills"] {
         let archetype = read(&format!("{DATA}/territories/archetypes/{name}.json"));
         let mut v = read(&format!("{DATA}/terrain/wood-valley.json"));
         patch(&mut v, &read(&format!("{DATA}/levels/territory.json"))["terrain"]["patch"]);
         patch(&mut v, &archetype["recipe"]);
-        let width = &archetype["width"];
         patch(&mut v, &serde_json::json!({
-            "size": [width, 360], "shape": { "path": { "landings": [[0.05, 12], [0.5, 10], [0.95, 12]] } }
+            "size": [archetype["width"], 640],
+            "shape": { "path": { "landings": [[0.05, 12], [0.35, 10], [0.65, 10], [0.95, 12]] } },
+            "zones": { "rules": own(&archetype["zones"], serde_json::json!({ "paint": null, "turf": null, "colors": ["#446633", "#778855"] })) },
+            "scatter": own(&archetype["scatter"], serde_json::json!({ "as": null })),
+            "cover": null, "details": null, "pigments": null
         }));
         out.push((format!("territories/{name}"), recipe(name, v), 5));
     }
@@ -94,7 +106,7 @@ fn cases() -> Vec<(String, Recipe, u64)> {
     for (name, over, seed) in [
         ("valley", None, 1), ("valley", None, 2), ("course", None, 1), ("course", None, 2),
         ("valley", Some("worn"), 1), ("valley", Some("worn"), 4), ("valley", Some("gullied"), 1), ("course", Some("farmed"), 1),
-        ("course", Some("farmed"), 6),
+        ("course", Some("farmed"), 6), ("road", None, 1), ("road", None, 4),
     ] {
         let mut v = read(&format!("{OWN}/{name}.json"));
         if let Some(p) = over {
@@ -109,8 +121,44 @@ fn cases() -> Vec<(String, Recipe, u64)> {
 /// if asked for).
 fn generate(recipe: &Recipe, seed: u64, stage: &mut dyn FnMut(&str, &mut dyn FnMut() -> u64)) {
     let frame = Frame::centred(recipe.size, recipe.cell);
-    let mut course = recipe.shape.course.as_ref().map(|c| Course::new(c, frame, derive(seed, salt("course"))));
+    let (mut course, mut ways) = match &recipe.shape.course {
+        Some(c) => {
+            let (course, ways) = Course::new(c, &recipe.shape, frame, derive(seed, salt("course")));
+            (Some(course), ways)
+        }
+        None => (None, Ways::default()),
+    };
     if let Some(c) = &course {
+        stage("pace", &mut || {
+            let (mut d, p) = (Digest::new(), &c.pace);
+            for l in &p.laid {
+                d.word(l.kind.map_or(0xffff, u64::from));
+                d.fs(&[l.from, l.to]);
+            }
+            for row in [&p.walls, &p.side, &p.water, &p.away, &p.island, &p.aside, &p.fords] {
+                d.fs(row);
+            }
+            d.0
+        });
+        stage("ways", &mut || {
+            let mut d = Digest::new();
+            for w in [&ways.path, &ways.river].into_iter().flatten() {
+                d.line(&w.line);
+                d.fs(&w.half);
+                w.near.iter().for_each(|n| d.fs(&[n.along, n.across, n.distance]));
+            }
+            d.0
+        });
+        stage("views", &mut || {
+            let mut d = Digest::new();
+            for v in &c.views {
+                d.word(u64::from(v.stretch));
+                v.hull.iter().for_each(|p| d.fs(p));
+                d.f(v.beside);
+            }
+            c.view.iter().for_each(|v| d.fs(&v.data));
+            d.0
+        });
         stage("course", &mut || {
             let mut d = Digest::new();
             d.line(&c.line);
@@ -127,6 +175,16 @@ fn generate(recipe: &Recipe, seed: u64, stage: &mut dyn FnMut(&str, &mut dyn FnM
     }
     let mut ground = shape::shape(recipe, frame, derive(seed, salt("shape")), course.as_ref());
     stage("shape", &mut || floats(&ground.heights.data));
+    let mut runs = Vec::new();
+    if let (Some(spec), Some(way), Some(c)) = (&recipe.shape.river, &ways.river, &course) {
+        runs = river::grade(&mut ground, spec, way, c);
+        stage("graded", &mut || {
+            let mut d = Digest::new();
+            d.fs(&ground.heights.data);
+            runs.iter().for_each(|&k| d.word(k as u64));
+            d.0
+        });
+    }
     if let Some(spec) = &recipe.evolve {
         evolve::evolve(&mut ground, spec, recipe.climate.as_ref(), course.as_ref(), None, derive(seed, salt("evolve")));
         stage("evolve", &mut || floats(&ground.heights.data));
@@ -138,14 +196,20 @@ fn generate(recipe: &Recipe, seed: u64, stage: &mut dyn FnMut(&str, &mut dyn FnM
     stage("thermal", &mut || floats(&ground.heights.data));
     erosion::gullies(&mut ground, &recipe.erosion, weather);
     stage("gullies", &mut || floats(&ground.heights.data));
-    shape::late(&mut ground, recipe, derive(seed, salt("shape")), course.as_ref());
-    stage("late", &mut || floats(&ground.heights.data));
+    let mut terraced = shape::late(&mut ground, recipe, derive(seed, salt("shape")), course.as_ref());
+    stage("late", &mut || {
+        let mut d = Digest::new();
+        d.fs(&ground.heights.data);
+        terraced.iter().for_each(|t| d.fs(&t.data));
+        d.0
+    });
     if let Some(basins) = &recipe.shape.basins {
         shape::carve_basins(&mut ground, basins, derive(seed, salt("basins")));
         stage("basins", &mut || floats(&ground.heights.data));
     }
-    if let (Some(spec), Some(c)) = (&recipe.shape.path, course.as_mut()) {
-        path::lay(&mut ground, spec, c, derive(seed, salt("path")));
+    let mut trail = None;
+    if let (Some(spec), Some(way), Some(c)) = (&recipe.shape.path, ways.path.take(), course.as_mut()) {
+        trail = Some((spec, path::lay(&mut ground, spec, way, c, derive(seed, salt("path")))));
         stage("path", &mut || {
             let mut d = Digest::new();
             d.fs(&ground.heights.data);
@@ -154,26 +218,32 @@ fn generate(recipe: &Recipe, seed: u64, stage: &mut dyn FnMut(&str, &mut dyn FnM
             d.0
         });
     }
-    if let (Some(spec), Some(c)) = (&recipe.shape.river, course.as_mut()) {
-        river::carve(&mut ground, spec, c, derive(seed, salt("river")));
+    if let (Some(spec), Some(way), Some(c)) = (&recipe.shape.river, ways.river.take(), course.as_mut()) {
+        river::carve(&mut ground, spec, way, &runs, c, recipe.shape.path.as_ref().map_or(0.0, |p| p.width * 0.5));
         stage("river", &mut || {
             let mut d = Digest::new();
             d.fs(&ground.heights.data);
             let r = c.river.as_ref().unwrap();
             d.line(&r.line);
-            r.pools.data.iter().for_each(|&p| d.word(p as u64));
+            d.pools(&r.pools);
             d.fs(&r.levels);
             d.fs(&r.surface);
             d.0
         });
     }
+    let mut pond = None;
     if let (Some(spec), Some(c)) = (&recipe.shape.pond, course.as_mut()) {
         let landings = recipe.shape.path.as_ref().map_or(&[][..], |p| p.landings.as_slice());
-        pond::carve(&mut ground, spec, c, landings, derive(seed, salt("pond")));
+        pond = pond::carve(&mut ground, spec, c, landings, derive(seed, salt("pond")));
         stage("pond", &mut || {
             let mut d = Digest::new();
             d.fs(&ground.heights.data);
             d.fs(&c.pond.unwrap_or([-1.0; 3]));
+            if let Some(p) = &pond {
+                d.word(p.middle as u64);
+                d.f(p.level);
+                d.pools(&p.under);
+            }
             d.0
         });
     }
@@ -188,16 +258,27 @@ fn generate(recipe: &Recipe, seed: u64, stage: &mut dyn FnMut(&str, &mut dyn FnM
                 d.fs(&s.surface);
                 d.fs(&s.width);
             }
-            n.pools.data.iter().for_each(|&p| d.word(p as u64));
+            d.pools(&n.pools);
             d.fs(&n.levels);
             d.0
         });
     }
     let r = course.as_ref().and_then(|c| c.river.as_ref());
-    let hydrology = water::hydrology(&ground, &recipe.water, r, network.as_ref());
+    if let Some(cut) = &mut terraced {
+        let carved = [r.map(|r| &r.pools), network.as_ref().map(|s| &s.pools), pond.as_ref().map(|p| &p.under)];
+        for pools in carved.into_iter().flatten() {
+            cut.data.iter_mut().zip(&pools.data).filter(|(_, p)| **p != 0).for_each(|(c, _)| *c = 0.0);
+        }
+    }
+    let trail = trail.as_ref().map(|(spec, laid)| (*spec, laid));
+    let mut hydrology = water::hydrology(&mut ground, &recipe.water, r, network.as_ref(), pond.as_ref(), trail);
+    if let (Some(cut), Some(bed)) = (&terraced, recipe.shape.terraces.iter().filter_map(|t| t.bed).reduce(num::min)) {
+        water::puddle(&mut ground, &mut hydrology, cut, bed);
+    }
     stage("water", &mut || {
         let mut d = Digest::new();
-        hydrology.lake.data.iter().for_each(|&l| d.word(l as u64));
+        d.fs(&ground.heights.data);
+        d.pools(&hydrology.lake);
         for l in &hydrology.lakes {
             d.fs(&[l.level, l.area, l.depth, l.centre[0], l.centre[1]]);
             d.word(l.samples as u64);
@@ -220,8 +301,10 @@ fn generate(recipe: &Recipe, seed: u64, stage: &mut dyn FnMut(&str, &mut dyn FnM
     let climate = recipe.climate.as_ref().zip(rain.as_ref());
     let moisture = zones::moisture(&recipe.moisture, &ground, &slope, &hydrology, climate, derive(seed, salt("moisture")));
     stage("moisture", &mut || floats(&moisture.data));
-    let trail = course.as_ref().and_then(|c| c.path_distance.as_ref());
-    let zoned = zones::classify(recipe, &ground, &slope, &moisture, &hydrology, trail, derive(seed, salt("zones")));
+    let lay = zones::Lay {
+        ground: &ground, slope: &slope, moisture: &moisture, water: &hydrology, course: course.as_ref(), terraced: terraced.as_ref(),
+    };
+    let zoned = zones::classify(recipe, &lay, derive(seed, salt("zones")));
     stage("zones", &mut || {
         let mut d = Digest::new();
         zoned.data.iter().for_each(|&z| d.word(z as u64));

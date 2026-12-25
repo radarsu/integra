@@ -319,6 +319,7 @@ fn cases() -> Vec<Case> {
         let all = ["growing", "fronted", "composed", "structured", "pruned"];
         out.push(Case { name: "everything".into(), ..own("town", &all, "valley", seed, None) });
         out.push(own("hamlet", &[], "valley", seed, Some([0.0, 0.0])));
+        out.push(own("hamlet", &["loose"], "valley", seed, Some([0.0, 0.0])));
     }
     // The one with the roofs no other is built with: a flat one asked for a valley, a swept hip gable against a wall.
     out.push(Case { name: "forms".into(), ..own("town", &[], "valley", 14, None) });
