@@ -145,7 +145,7 @@ simulation; a game's rules know nothing of either. The server links a game's rul
 browser client adds its presentation. [ARCHITECTURE.md](ARCHITECTURE.md) is the full picture.
 
 <details>
-<summary><b>All 39 crates</b></summary>
+<summary><b>All 42 crates</b></summary>
 
 | Layer | Crate | What it is |
 |---|---|---|
@@ -187,6 +187,7 @@ browser client adds its presentation. [ARCHITECTURE.md](ARCHITECTURE.md) is the 
 | | [`web`](crates/web) | A client's page in the browser: connection, staged loading, worker threads, records. |
 | Tools | [`cli`](crates/cli) | Headless tools for agents and humans: simulate, replay, inspect, trace, fork, test netcode, bake and render. JSON in, JSON out. |
 | | [`assets`](crates/assets) | Offline baking: model assets, FLAC recordings, precompressed web roots. |
+| | [`review`](crates/review) | A scene reviewed without anybody looking: the faults a player would complain of in one that was played and drawn, when, how badly and what to do. |
 | | [`toy`](crates/toy) | The smallest complete integra game, with a data directory of its own: the game the engine's tests play. |
 | | [`stamp`](crates/stamp) | Stamps a program with the git commit it was built from. |
 | | [`unify`](crates/unify) | Pins third-party features so each crate compiles once per checkout. |
@@ -298,6 +299,7 @@ integra rpc                                             # JSON-RPC over stdio: o
 integra terrain recipe.json --seed 1 --map map.png --view aerial.png   # generate and render terrain
 integra model turnaround look.json --pose run --frames 8 --out run.png # bake and render a character
 integra ui render hud.json --preview 4 --out hud.png    # lay out and draw a UI document on the CPU
+integra review runs/fight/replay --against runs/before             # name the faults of a drawn scene, and what changed
 ```
 
 ## Documentation
@@ -317,7 +319,7 @@ under [docs/architecture/](docs/architecture/):
 | [Operator tools](docs/architecture/operator-tools.md) | | [Models](docs/architecture/models.md) | |
 | [Durable partitions](docs/architecture/durable-partitions.md) | | [UI](docs/architecture/ui.md) | |
 | [Time](docs/architecture/time.md) | | [Effects](docs/architecture/effects.md) | |
-| [Weather](docs/architecture/weather.md) | | [Surfaces](docs/architecture/surfaces.md) | |
+| [Weather](docs/architecture/weather.md) | | [Surfaces](docs/architecture/surfaces.md) | [Review](docs/architecture/review.md) |
 | [Recordings](docs/architecture/recordings.md) | | | |
 | [Screenings](docs/architecture/screenings.md) | | | |
 

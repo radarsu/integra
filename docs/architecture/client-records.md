@@ -126,6 +126,8 @@ entries left out; the file writes each object's keys sorted, shares to 5 decimal
 - `camera`: the camera as drawn (shaken and kicked): `eye` and `target` in world metres, `fov_y`
   in radians; null for a frame drawn without a world.
 - `size`: the tags image's width and height (the pictures').
+- `lock`: the entity the camera is held onto (null: none); `ground`: how high the ground under your
+  feet is (metres; null: nobody of yours in the world). For whoever judges the take (`review.md`).
 - `visible`: everything the frame's tags image shows, from the first frame a thing is drawn and
   however small (the enter and exit rule is for `events` alone), largest share first (ties by
   identity), each:
@@ -140,6 +142,12 @@ entries left out; the file writes each object's keys sorted, shares to 5 decimal
   summed and its box round them all. A guide's pixels are all those its look covers by at least
   one 8-bit level, its faint fill too (`tags.md`): a danger arc drawn as a bright rim over a
   barely tinted fan covers the whole fan.
+  Every thing has its `colour`, `[r, g, b]`, in the tags' picture. A figure or a monster has more,
+  what a reader cannot tell from pixels: `at`, where its middle stands (metres); `head`, where its
+  head is in the picture (fractions, past 0..1 when it is out of it, null behind the eye); `foe`,
+  that it hunts you; `attacks`, that it winds up or strikes; `inside`, whose drawn body its trunk
+  is in and how far the shortest way out is (`{"entity", "depth_m"}`, absent where none). A game's client hands these
+  in with its tags; one that does not leaves them out.
 - `events`: what entered on this frame (largest first) then what exited, each `type` (`enters` or
   `exits`), `kind`, `name`, `entity` (absent where none) and `region` (an exit's where it was last
   seen).

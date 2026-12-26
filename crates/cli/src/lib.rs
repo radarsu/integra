@@ -25,6 +25,7 @@ mod predict;
 mod prop;
 mod shatter;
 mod regions;
+mod review;
 mod rpc;
 mod runs;
 mod settlement;
@@ -156,6 +157,11 @@ enum Command {
     /// thinned points; or only the changes (--changes), only the jumps (--jump DIST), or every
     /// sample into a file (--out).
     Trace(trace::TraceArgs),
+    /// What is wrong with a scene that was played and drawn (`replay-client --layers`), before a
+    /// player says it: the camera, the guides, the interface, the light, the bodies, the blows, the
+    /// frames. A ranked list, a sheet of the worst moments and a JSON report; `--against` holds it
+    /// against another take of the same scene.
+    Review(review::ReviewArgs),
     /// Anti-cheat: replay a recording through the game's auditor and report, per actor (and
     /// account, for server recordings), what looks like an aimbot or a wallhack.
     Audit { run: PathBuf },
@@ -632,6 +638,7 @@ fn run<G: Observed + Hosting + Toolkit, P: Presenter<Game = G>>(cli: Cli) -> Exi
             runs::fork::<G>(&run, tick, ticks, seed, &sets, record)
         }
         Command::Trace(args) => trace::run::<G>(args),
+        Command::Review(args) => review::run(args),
         Command::Audit { run } => runs::audit::<G>(&run),
         Command::Episode(args) => episode::run::<G>(args),
         Command::Predict { run, actor, latency, from, to, min_error, limit } => predict::predict::<G>(
