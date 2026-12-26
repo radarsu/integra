@@ -105,7 +105,7 @@ pub(crate) async fn create_pipelines(
     // pipelines it changes.
     let previous_shaders = previous.map(|p| p.shaders.clone()).unwrap_or_default();
     let mut shaders: HashMap<&'static str, Shader> = HashMap::new();
-    let rest_shaders = ["guides", "particles", "effects", "vfx"];
+    let rest_shaders = ["guides", "particles", "effects", "vfx", "trails"];
     let plain_label = if want.directional_only { "mesh directional" } else { "mesh plain" };
     for label in ["scene", "static mesh", "model", "sky", "post"]
         .into_iter()
@@ -177,6 +177,11 @@ pub(crate) async fn create_pipelines(
             pipeline_layout("vfx distortion", &[Some(&view_b), Some(&layouts.vfx), Some(depth)]),
             pipeline_layout("vfx distortion apply", &[Some(&view_b), None, Some(&distortion.apply)]),
         )
+    });
+    let trail_layout = pipeline_layout("trails", &[Some(&view_b), Some(&layouts.trails)]);
+    let trail_distort_layout = layouts.distortion.as_ref().filter(|_| distort_module.is_some()).map(|distortion| {
+        let depth = &distortion.depth[usize::from(msaa && caps.msaa4)];
+        pipeline_layout("trail distortion", &[Some(&view_b), Some(&layouts.trails), Some(depth)])
     });
     let volume_shader = shaders.get(crate::volume::MODULE);
     let volume_layout = layouts.volumes.as_ref().filter(|_| volume_shader.is_some()).map(|volumes| {
@@ -1234,6 +1239,39 @@ pub(crate) async fn create_pipelines(
                     })
                     .await,
                 ])
+            }
+            _ => None,
+        },
+        trail_main: if rest {
+            Some(
+                b.pipeline(PipelineSpec {
+                    depth_write: false,
+                    depth_test: DepthTest::NearerOrEqual,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    ..spec("trails", &trail_layout, &shaders["trails"], "vs_trail", Some("fs_trail"), &crate::trails::BUFFERS, None, main)
+                })
+                .await,
+            )
+        } else {
+            None
+        },
+        trail_distort: match (&trail_distort_layout, distort_module) {
+            (Some(layout), Some(module)) => {
+                let pushes = Target { color: Some(crate::distortion::PUSHES), depth: None, samples: 1, shadow: false };
+                let add = wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                };
+                Some(
+                    b.pipeline(PipelineSpec {
+                        depth_write: false,
+                        depth_test: DepthTest::Always,
+                        blend: Some(wgpu::BlendState { color: add, alpha: add }),
+                        ..spec("trail distortion", layout, module, "vs_trail", Some("fs_distort_trail"), &crate::trails::BUFFERS, None, pushes)
+                    })
+                    .await,
+                )
             }
             _ => None,
         },

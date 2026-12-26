@@ -618,7 +618,9 @@ pub struct VfxSimLook {
     pub soft: f32,
     /// About how many are alive (the fill budget's and the cost's estimate).
     pub count: f32,
-    pub pad: [f32; 2],
+    /// The first frame a particle may start at.
+    pub frame_from: f32,
+    pub pad: f32,
     /// Where they are, about, and their mean size over a life: what the order and the budget weigh.
     pub centre: [f32; 3],
     pub size_mean: f32,

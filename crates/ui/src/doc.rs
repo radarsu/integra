@@ -31,6 +31,10 @@
 //! **Conditions** (`visible`, `present`, `flash`, `pulse`, a leaving's `when`, a label's `first`)
 //! hold while the value they name is truthy (`"$name"`), while it is not (`"!$name"`), or while it
 //! compares with a number as they say (`"$name > 2"`, `"$plate.@{n}.segments > @{k}"`).
+//!
+//! **Attention.** A node's `attention` says how much it matters and what it may do when the moment
+//! asks for quiet, a `surface` dims with its scene, and the document's own `attention` tunes both:
+//! [`crate::attention`].
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -38,6 +42,7 @@ use integra_math::ease;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
 
+use crate::attention::{Policy, Slots, Tag};
 use crate::value::{Template, Value};
 
 #[derive(Deserialize)]
@@ -61,6 +66,9 @@ struct DocumentSpec {
     /// Screen regions no painted node may cover, unless it names the zone in `may_cover`.
     #[serde(default)]
     keep_clear: Vec<ZoneSpec>,
+    /// How its elements take the moment ([`crate::attention`]).
+    #[serde(default)]
+    attention: Policy,
     #[serde(default)]
     templates: BTreeMap<String, Json>,
     /// Icons to load besides those a `src` names: the choices of icons whose `src` is bound
@@ -126,6 +134,11 @@ pub(crate) struct Document {
     pub states: usize,
     /// The nodes whose place in the layout values decide: those with `present` or `extent`.
     pub restyled: Vec<usize>,
+    pub attention: Policy,
+    /// How many of its nodes have an `attention` ([`Tag::ordinal`]), and where it finds the moment
+    /// among the values (none: no node asks, [`Node::attends`]).
+    pub tagged: usize,
+    pub moment: Option<Slots>,
 }
 
 /// A node after templates are expanded, with its key for animation state and reports.
@@ -146,6 +159,8 @@ pub(crate) struct Node {
     pub has_labels: bool,
     /// A text leaf is in its layout subtree, itself included.
     pub has_text: bool,
+    /// A node that takes the moment (an `attention`, a `surface`) is in its tree, itself included.
+    pub attends: bool,
 }
 
 /// A node that reads a value, and what for.
@@ -187,6 +202,9 @@ pub(crate) fn load(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Resul
         texts: 0,
         states: 0,
         restyled: Vec::new(),
+        attention: spec.attention,
+        tagged: 0,
+        moment: None,
     };
     doc.number()?;
     doc.intern(spec.icons);
@@ -197,8 +215,8 @@ pub(crate) fn load(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Resul
 const MAX_ZONES: usize = 64;
 
 impl Document {
-    /// Give the nodes their states, what they may cover and their places among the texts, and
-    /// find those values restyle.
+    /// Give the nodes their states, what they may cover and their places among the texts and among
+    /// those with an `attention`, and find those values restyle and those that take the moment.
     fn number(&mut self) -> Result<(), String> {
         if self.keep_clear.len() > MAX_ZONES {
             return Err(format!("more than {MAX_ZONES} `keep_clear` zones"));
@@ -214,6 +232,11 @@ impl Document {
                     node.may_cover |= 1 << zone;
                 }
             }
+            if let Some(tag) = &mut node.spec.attention {
+                tag.ordinal = self.tagged;
+                self.tagged += 1;
+            }
+            node.attends = node.spec.attention.is_some() || node.spec.surface;
             if at < laid_out_from {
                 continue;
             }
@@ -227,6 +250,7 @@ impl Document {
             }
         }
         self.states = states.len();
+        spread(&mut self.nodes, |node| &mut node.attends);
         Ok(())
     }
 
@@ -258,6 +282,13 @@ impl Document {
                 readers[bound.slot].push(Reader { node: at, reads });
             });
         }
+        // The moment is read once a frame, for every node that takes it: no node of its own does.
+        self.moment = self.nodes[0].attends.then(|| {
+            let mut moment = Slots::new();
+            moment.bounds_mut().for_each(|bound| bound.slot = place(bound.name.clone(), &mut slots, &mut bindings));
+            moment
+        });
+        readers.resize_with(bindings.len(), Vec::new);
         (self.bindings, self.readers) = (bindings, readers);
     }
 }
@@ -306,6 +337,9 @@ impl Node {
         let leaving = spec.leave.as_mut().and_then(|leave| leave.when.as_mut());
         for cond in spec.present.iter_mut().chain(leaving) {
             bound(&mut cond.bound, Reads::Layout);
+        }
+        if let Some(tag) = &mut spec.attention {
+            tag.bounds_mut().for_each(|to| bound(to, Reads::Paint));
         }
         if let Some(template) = &mut self.text {
             template.bounds_mut().for_each(|to| bound(to, Reads::Text));
@@ -419,6 +453,9 @@ fn build(json: Json, path: String, nodes: &mut Vec<Node>) -> Result<(), String> 
             _ => {}
         }
     }
+    if let Some(tag) = &spec.attention {
+        tag.check().map_err(|e| format!("{key}: `attention`: {e}"))?;
+    }
     if spec.label.is_some() && (spec.at.is_some() || spec.translate.is_some()) {
         return Err(format!("{key}: a label is placed round its anchor, not by `at` or `translate`"));
     }
@@ -429,8 +466,8 @@ fn build(json: Json, path: String, nodes: &mut Vec<Node>) -> Result<(), String> 
     let (at, has_text) = (nodes.len(), text.is_some());
     let below: Vec<(Json, String)> =
         children.into_iter().enumerate().map(|(i, child)| (child, format!("{key}/{i}"))).collect();
-    let (end, text_ordinal, state, may_cover, has_labels) = (at + 1, 0, 0, 0, false);
-    nodes.push(Node { key, spec, text, end, text_ordinal, state, may_cover, has_labels, has_text });
+    let (end, text_ordinal, state, may_cover, has_labels, attends) = (at + 1, 0, 0, 0, false, false);
+    nodes.push(Node { key, spec, text, end, text_ordinal, state, may_cover, has_labels, has_text, attends });
     for (child, path) in below {
         let child_at = nodes.len();
         build(child, path, nodes)?;
@@ -476,14 +513,19 @@ fn number_labels(nodes: &mut [Node]) -> Result<usize, String> {
             })?;
         }
     }
+    spread(nodes, |node| &mut node.has_labels);
+    Ok(count)
+}
+
+/// What holds of a node holds of every node it is under.
+fn spread(nodes: &mut [Node], holds: impl Fn(&mut Node) -> &mut bool) {
     for at in (0..nodes.len()).rev() {
         let mut child = at + 1;
-        while child < nodes[at].end && !nodes[at].has_labels {
-            nodes[at].has_labels = nodes[child].has_labels;
+        while child < nodes[at].end && !*holds(&mut nodes[at]) {
+            *holds(&mut nodes[at]) = *holds(&mut nodes[child]);
             child = nodes[child].end;
         }
     }
-    Ok(count)
 }
 
 /// Expand the node `json` into `out`: a `repeat` into its copies, a `use` into its template, and
@@ -844,6 +886,15 @@ pub(crate) struct NodeSpec {
 
     /// Keep-clear zones this node (and its children) may paint into.
     pub may_cover: Vec<String>,
+    /// How much it matters, and what it (with everything under it) does when the moment asks for
+    /// quiet, or for the ground it stands on ([`crate::attention`]): `"background"`, `"useful"`,
+    /// `"wanted"` or `"vital"`, or `{"urgency": …, "for": …, "may": {…}, "rest": {…}}`. What it
+    /// stands on is its rectangle as laid out, so it goes on the node as large as what it draws.
+    pub attention: Option<Tag>,
+    /// It is a surface (a sheet of paper, a panel): it and everything on it are as bright as the
+    /// scene behind them lets them be ([`crate::attention::Policy::dark`]). One on another is the
+    /// one sheet.
+    pub surface: bool,
 
     // placement
     /// Put the node, once laid out, at this point of the screen: `[x, y]` in fractions of its

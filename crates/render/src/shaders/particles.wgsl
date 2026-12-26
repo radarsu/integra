@@ -16,8 +16,9 @@
 // of smoke over the whole picture then costs its shape, not the scene's lighting again.
 // It is laid over the scene premultiplied: `encode_hdr(light) · cover`, with alpha
 // `cover · mix(m, 1, opacity)` where `m` is the brightest stored channel of the light it gives
-// off (its share of the light, for a puff or a drop: what it reflects is an over-composite). Opacity 1 is an over-composite that hides what is behind; at
-// opacity 0 the light adds to what is behind as a screen in the stored range (`s + d·(1 - s)`):
+// off (its share of the light, for a puff or a drop: what it reflects is an over-composite).
+// Opacity 1 is an over-composite that hides what is behind; at opacity 0 (and for a glow as far as
+// it is dim) the light adds to what is behind as a screen in the stored range (`s + d·(1 - s)`):
 // about additive while either is dim, and never past the range however many flames are stacked.
 // A ripple is laid over the water it lies on as what its slopes change there: the light they
 // reflect beyond what flat water does is added (a screen, as above), and where they reflect less
@@ -109,14 +110,24 @@ fn vs_particle(in: ParticleIn) -> ParticleOut {
     var axis_y = up * turn.x - right * turn.y;
 
     // Never narrower than about a pixel: a smaller sprite is spread over it, fainter.
-    let size = max(in.center.w, 0.0);
+    var size = max(in.center.w, 0.0);
+    var streak = 1.0;
+    var bright = 1.0;
+    if (in.sprite == SPRITE_SPARK && in.extra.x > 0.0) {
+        // No two sparks alike: most small, dim and short, a few big, bright and long (its seed's).
+        let own = fract(in.extra.x * vec2<f32>(61.7, 97.3));
+        let few = own.x * own.x * own.x;
+        size = size * mix(0.5, 1.3, few);
+        bright = mix(0.45, 1.7, few);
+        streak = mix(0.55, 1.45, own.y);
+    }
     let depth = max(-(view.view * vec4<f32>(center, 1.0)).z, 1e-3);
     let pixel = 2.0 * depth * view.viewport.w / max(view.viewport.y, 1.0);
     let radius = max(max(size, pixel * 0.9), 1e-5);
     let thin = size / radius;
 
     // Stretched: the long axis along the stretch as it lies in the plane.
-    let along = in.stretch - facing * dot(in.stretch, facing);
+    let along = (in.stretch - facing * dot(in.stretch, facing)) * streak;
     let length_along = length(along);
     var half = 0.0;
     if (length_along > radius * 0.02) {
@@ -137,7 +148,7 @@ fn vs_particle(in: ParticleIn) -> ParticleOut {
     let world = center - forward * pull + axis_x * (corner.x * (radius + half)) + axis_y * (corner.y * radius);
     out.clip = view.view_proj * vec4<f32>(world, 1.0);
     out.local = vec3<f32>(corner.x * (1.0 + reach), corner.y, reach);
-    out.color = in.color;
+    out.color = vec4<f32>(in.color.rgb * bright, in.color.a);
     out.params = vec4<f32>(f32(in.sprite), in.extra.y, in.extra.x, spread * near);
 
     let towards_eye = facing * select(1.0, -1.0, dot(facing, forward) > 0.0);
@@ -172,7 +183,7 @@ fn vs_particle(in: ParticleIn) -> ParticleOut {
         let at = mix(center, world, 0.5);
         let at_depth = max(-(view.view * vec4<f32>(at, 1.0)).z, 1e-3);
         let local = point_gathered(at);
-        out.air = vec4<f32>(local.light, air_shadow(at, at_depth));
+        out.air = vec4<f32>(soft_lamps(local.light), air_shadow(at, at_depth));
         out.air_way = local.way;
     }
     return out;
@@ -213,7 +224,10 @@ fn sprite_glow(p: vec2<f32>, r: f32, color: vec3<f32>, core: f32, seed: f32) -> 
     let o = vec2<f32>(seed * 61.7, seed * 23.3) + 3.0;
     let flicker = fbm(p * 1.6 + o, effect_octaves(2));
     let rr = r * (1.0 + 0.5 * flicker * smoothstep(0.0, 0.7, r));
-    let body = exp(-rr * rr * 3.0) * rim_ease(r);
+    // Light falls off fast from what gives it and then lingers: bright as it may be, its middle alone
+    // is burnt out, and it never ends at an edge.
+    let near = max(1.0 - rr * rr, 0.0);
+    let body = near * near / (1.0 + 6.0 * rr * rr) * rim_ease(r);
     let w = mix(0.1, 0.75, clamp(core, 0.0, 1.0));
     let hot = exp(-(rr * rr) / (w * w) * 1.4);
     let peak = max(brightest(color), 1e-4);
@@ -223,11 +237,11 @@ fn sprite_glow(p: vec2<f32>, r: f32, color: vec3<f32>, core: f32, seed: f32) -> 
     return glowing(light, body);
 }
 
-// A billowing puff: a few soft lumps (one in the middle, six round it, gaussian, merging into one
-// another), its outline eaten into by noise (the more `ragged`, the smaller the lumps and the more
-// the outline breaks into wisps); shaded as the bulging surface the lumps make, lit from above
-// (and a little by the sun), darker in the folds between them and beneath, each finer billow in
-// its own shadow.
+// A puff of smoke or dust: gas, not a ball. A body out of round and turned its own way (`seed`),
+// its thickness heaped up and torn by noise carried along by coarser noise, the more so the more
+// `ragged`; light passes as much of it as it is thin (Beer's law), so it thins out to nothing with
+// no outline at all. Shaded by how its thickness slopes, gently: light scatters about inside gas, so
+// its shaded side is dim rather than black, its thin parts as bright as what falls on them.
 fn sprite_puff(
     p: vec2<f32>,
     r: f32,
@@ -239,91 +253,71 @@ fn sprite_puff(
     footprint: f32,
 ) -> Shade {
     let ragged = clamp(ragged_param, 0.0, 1.0);
-    let variant = fract(seed);
-    let o = vec2<f32>(variant * 113.7, variant * 71.3) + 5.0;
-    // Churned, so lumps are not round.
-    let churn = noise_d(p * 1.2 + o).yz * (0.05 + 0.08 * ragged);
-    let at = p + churn;
-    var field = 0.0;
-    var slope = vec2<f32>(0.0);
-    for (var i = 0; i < 7; i = i + 1) {
-        // Each lump's own random numbers: a low-discrepancy sequence, shifted by the seed.
-        let h = fract(f32(i) * vec3<f32>(0.7548777, 0.5698403, 0.324718) + variant * vec3<f32>(17.13, 31.71, 23.37));
-        var c = vec2<f32>(0.0, -0.05);
-        var s = 0.55;
-        if (i > 0) {
-            let a = (f32(i) + h.x * 0.8) * (2.0 * PI / 6.0);
-            let d = 0.34 + h.y * 0.2;
-            c = vec2<f32>(cos(a), sin(a)) * d;
-            s = 0.32 + h.z * 0.2 - d * 0.1;
-        }
-        s = s * mix(1.0, 0.8, ragged);
-        let v = at - c;
-        let e = exp(-dot(v, v) / (s * s) * 2.5) * (0.75 + 0.25 * h.z);
-        field = field + e;
-        slope = slope - v * (5.0 / (s * s)) * e;
-    }
-    let low = mix(0.16, 0.08, ragged);
-    if (field * 2.2 < low) {
-        // Nothing the noise below could raise past the outline.
+    let own = fract(fract(seed) * vec3<f32>(113.7, 71.3, 37.9));
+    let o = own.xy * 91.0 + 5.0;
+    // Carried about by a broad churn, then an egg lying its own way.
+    let churn = noise_d(p * 1.15 + o);
+    let at = p + churn.yz * (0.1 + 0.07 * ragged);
+    let turn = vec2<f32>(cos(own.z * PI), sin(own.z * PI));
+    let long = 1.02 + 0.3 * own.x;
+    let egg = vec2<f32>(dot(at, turn) * long, dot(at, vec2<f32>(-turn.y, turn.x)) * (2.25 - long));
+    let body = 1.0 - dot(egg, egg) * 1.3;
+    let least = mix(0.55, 0.85, ragged);
+    if (body < -least || r >= 1.0) {
+        // Nothing the noise below could raise out of nothing.
         return glowing(color, 0.0);
     }
+    let heaps = fbm_d(at * 2.3 + o * 1.7, effect_octaves(4), footprint * 2.3);
+    let thick = max(body * 0.95 + heaps.x * mix(1.0, 1.55, ragged) - 0.22 * ragged, 0.0) * (1.0 - smoothstep(0.62, 1.0, r));
+    let cover = 1.0 - exp(-thick * thick * 2.6);
 
-    // Billows on the billows (fading out finer than a pixel), and the outline's wisps.
-    let fine = fbm_d(at * 3.0 + o, effect_octaves(3), footprint * 3.0).x;
-    var wisps = 0.0;
-    if (ragged > 0.0) {
-        wisps = fbm_d(at * 6.0 + o * 1.7 + vec2<f32>(fine * 0.4), effect_octaves(2), footprint * 6.0).x;
-    }
-    let eaten = fine * (0.4 + 0.3 * ragged) + wisps * 0.5 * ragged;
-    let density = field * (1.0 + eaten) - ragged * 0.25;
-    let cover = smoothstep(low, mix(0.5, 0.9, ragged), density) * (1.0 - smoothstep(0.8, 1.0, r));
-
-    // The surface the lumps make, bulging towards the eye, lit from above (and a little towards
-    // the eye), a touch more on the sun's side; darker beneath.
-    let bumped = normalize(vec3<f32>(-slope * 0.3, 1.0));
-    let sky = normalize(vec3<f32>(up * 0.9, 0.5));
-    let lit = clamp(dot(bumped, sky) * 0.6 + 0.4, 0.0, 1.0);
-    let sunny = max(dot(bumped, sun), 0.0) * 0.3;
-    let below = smoothstep(-0.9, 0.6, dot(p, up));
-    // Each billow in its own shade: thicker towards the light, in its own shadow (a step
-    // towards the light through the same noise); and darker where the puff is densest.
-    let towards = up * 0.9 + sun.xy * 0.3;
-    let nudge = towards / max(length(towards), 1e-3) * 0.1;
-    let ahead = fbm_d((at + nudge) * 3.0 + o, effect_octaves(2), footprint * 3.0).x;
-    let billows = 1.0 - 0.35 * clamp((ahead - fine) * 3.0, -1.0, 1.0);
-    let thick = smoothstep(0.6, 1.6, field);
-    let folds = mix(0.6, 1.0, below) * (1.0 - 0.15 * thick) * billows;
-    let shade = (0.35 + 0.85 * lit + sunny) * folds;
-    // Lit by the scene: the same bulging surface, a little rounder towards its rim; its thin
-    // edges let the key light through.
-    let round = normalize(vec3<f32>(p * 0.6 - slope * 0.3, 1.0));
-    return Shade(color * shade, cover, round, folds, 1.0 - smoothstep(low, 1.2, density));
+    // Which way it faces, by how its thickness slopes (the egg's, turned back, and the heaps').
+    let fall = vec2<f32>(egg.x * long, egg.y * (2.25 - long)) * 2.5;
+    let slope = -(turn * fall.x + vec2<f32>(-turn.y, turn.x) * fall.y) + heaps.yz * 1.6;
+    let n = normalize(vec3<f32>(-slope * 0.3 * min(thick * 1.6, 1.0), 1.0));
+    // Deep in it, and under it, a little less light arrives.
+    let deep = smoothstep(0.35, 1.3, thick);
+    let under = 0.5 - 0.5 * clamp(dot(n.xy, up) * 1.6 + dot(p, up) * 0.5, -1.0, 1.0);
+    let folds = 1.0 - deep * (0.12 + 0.34 * under);
+    let lit = 0.72 + 0.3 * dot(n.xy, up) + 0.25 * max(dot(n, sun), 0.0);
+    return Shade(color * lit * folds, cover, n, folds, 1.0 - cover);
 }
 
-// A hard bright point, white at its heart; stretched, it brightens towards its head.
-fn sprite_spark(p: vec2<f32>, r: f32, reach: f32, color: vec3<f32>) -> Shade {
-    let r2 = r * r;
-    let body = exp(-r2 * 5.5) * rim_ease(r);
-    let hot = exp(-r2 * 28.0);
+// A spark: a hard bright point, white at its heart; stretched, a streak drawn out behind it, widest
+// just behind its head and tapering to nothing, brightest at the head.
+fn sprite_spark(p: vec2<f32>, reach: f32, color: vec3<f32>) -> Shade {
     let t = clamp(p.x / (1.0 + reach) * 0.5 + 0.5, 0.0, 1.0);
-    let head = mix(1.0, mix(0.08, 1.0, t * t), smoothstep(0.0, 0.6, reach));
+    let drawn = smoothstep(0.0, 0.6, reach);
+    // Its half width along it, and the round of its head.
+    let wide = mix(1.0, 0.1 + 0.9 * pow(t, 1.3), drawn);
+    let beyond = max(abs(p.x) - reach, 0.0);
+    let y = p.y / wide;
+    let r2 = beyond * beyond + y * y;
+    let body = exp(-r2 * 6.5) * rim_ease(sqrt(r2));
+    let hot = exp(-r2 * 30.0) * mix(1.0, t * t, drawn);
+    let head = mix(1.0, 0.04 + 0.96 * t * t * t, drawn);
     let white = vec3<f32>(brightest(color));
-    let light = mix(color, white, hot * 0.7) * (1.0 + hot * 3.0) * (0.6 + 0.4 * head);
+    let light = mix(color, white, hot * 0.7) * (1.0 + hot * 3.0) * (0.55 + 0.45 * head);
     return glowing(light, body * head);
 }
 
-// A thin annulus `thickness` of the radius wide: swelling from its inner edge to a bright outer
-// rim that ends crisply (but anti-aliased); never thinner than about a pixel.
-fn sprite_ring(r: f32, aa: f32, thickness: f32, color: vec3<f32>) -> Shade {
+// A front running outwards, `thickness` of the radius wide: never a drawn circle. Its radius
+// wanders with the direction, it is thick here and thread thin there, frayed on its inside, and
+// stretches of it are missing (`seed`: which). Swelling to a bright outer rim, never thinner than about
+// a pixel.
+fn sprite_ring(p: vec2<f32>, r: f32, aa: f32, thickness: f32, color: vec3<f32>, seed: f32) -> Shade {
     let t = clamp(thickness, 0.005, 1.0);
-    let wide = max(t, aa * 2.5);
-    let outer = 1.0 - aa * 1.5;
-    let inner = outer - wide;
-    let x = clamp((r - inner) / wide, 0.0, 1.0);
+    let dir = p / max(r, 1e-4);
+    let o = vec2<f32>(seed * 41.3, seed * 17.9);
+    let broad = noise(dir * 1.8 + o);
+    let fine = noise(dir * 8.0 + o * 2.3 + r * 2.0);
+    let outer = 0.93 - aa * 1.5 + 0.05 * broad + 0.02 * fine;
+    let wide = max(t * (0.75 + 0.6 * broad + 0.35 * fine), aa * 2.5);
+    let x = clamp((r - outer + wide) / wide, 0.0, 1.0);
     let rise = x * x * (3.0 - 2.0 * x);
     let edge = 1.0 - smoothstep(outer - max(wide * 0.18, aa), outer + aa, r);
-    let band = rise * rise * edge * (t / wide);
+    let gaps = smoothstep(-0.3, 0.25, 0.65 * broad + 0.45 * fine + 0.12);
+    let band = rise * rise * edge * gaps * min(t / wide, 1.0);
     let white = vec3<f32>(brightest(color));
     let light = mix(color, white, rise * edge * 0.3) * (0.8 + 0.6 * rise * edge);
     return glowing(light, band);
@@ -342,9 +336,12 @@ fn sprite_drop(
     up: vec2<f32>,
     sun: vec3<f32>,
 ) -> Shade {
-    let size = 0.9;
+    // Drawn out by its speed it thins to a tail behind it, never a pill.
+    let t = clamp(p.x / (1.0 + reach) * 0.5 + 0.5, 0.0, 1.0);
+    let drawn_out = smoothstep(0.0, 0.6, reach);
+    let size = 0.9 * mix(1.0, mix(0.12, 1.0, smoothstep(0.0, 0.9, t)), drawn_out);
     let rr = r / size;
-    let edge = 1.0 - smoothstep(1.0 - aa * 2.0 / size, 1.0, rr);
+    let edge = 1.0 - smoothstep(max(1.0 - aa * 2.0 / size, 0.0), 1.0, rr);
     let flat_q = q / size;
     let n = vec3<f32>(flat_q * min(1.0, 0.999 / max(rr, 1e-4)), sqrt(max(1.0 - rr * rr, 0.0)));
     // Lit by the sun where it is above the horizon, else from above.
@@ -353,12 +350,12 @@ fn sprite_drop(
     let diffuse = clamp(dot(n, key) * 0.5 + 0.5, 0.0, 1.0);
     let rim = pow(1.0 - n.z, 2.5);
     let h = normalize(key + vec3<f32>(0.0, 0.0, 1.0));
-    let glint = pow(max(dot(n, h), 0.0), 90.0) * 9.0;
+    // In flight it is a smear, not a marble: its one bright point smears out with it.
+    let glint = pow(max(dot(n, h), 0.0), 90.0) * mix(9.0, 1.5, drawn_out);
     let caustic = exp(-dot(flat_q + key.xy * 0.45, flat_q + key.xy * 0.45) * 9.0) * 0.6;
     let peak = brightest(color);
-    let t = clamp(p.x / (1.0 + reach) * 0.5 + 0.5, 0.0, 1.0);
-    let head = mix(1.0, mix(0.15, 1.0, t), smoothstep(0.0, 0.6, reach));
-    let light = color * (0.3 + 0.55 * diffuse + caustic) + vec3<f32>(peak * 0.5 + 0.1) * rim
+    let head = mix(1.0, mix(0.15, 1.0, t), drawn_out);
+    let light = color * (0.3 + 0.55 * diffuse + caustic) + vec3<f32>(peak * 0.5 + mix(0.1, 0.02, drawn_out)) * rim
         + vec3<f32>(glint * (0.5 + peak));
     return Shade(light, edge * mix(0.8, 1.0, rim) * head, n, 1.0, 0.0);
 }
@@ -510,14 +507,20 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     } else if (kind == SPRITE_PUFF) {
         s = sprite_puff(p, r, in.color.rgb, param, seed, up, sun, footprint);
     } else if (kind == SPRITE_SPARK) {
-        s = sprite_spark(p, r, reach, in.color.rgb);
+        s = sprite_spark(p, reach, in.color.rgb);
     } else if (kind == SPRITE_RING) {
-        s = sprite_ring(r, aa, param, in.color.rgb);
+        s = sprite_ring(p, r, aa, param, in.color.rgb, seed);
     } else if (kind == SPRITE_DROP) {
         s = sprite_drop(p, q, r, aa, reach, in.color.rgb, up, sun);
     }
 
-    let cover = clamp(s.cover, 0.0, 1.0) * in.params.w * soft_fade(in.clip.xy, in.emits_soft.y, in.emits_soft.z);
+    var there = clamp(s.cover, 0.0, 1.0) * in.params.w;
+    if (kind == SPRITE_SPARK) {
+        // White-hot and thinner than a pixel, it still fills more of the pixel than it covers: the
+        // brighter, the more, so sparks are seen by day as by night.
+        there = 1.0 - pow(1.0 - min(there, 0.999), 1.0 + 0.5 * log2(1.0 + brightest(s.light)));
+    }
+    let cover = there * soft_fade(in.clip.xy, in.emits_soft.y, in.emits_soft.z);
     let opacity = clamp(in.color.a, 0.0, 1.0);
     let emits = in.emits_soft.x;
     // What it reflects, only where some of it reflects and as much as it is there.
@@ -537,5 +540,8 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     // What it gives off screens over what is behind; what it reflects is laid over it as much as
     // it is there.
     let screen = brightest(stored) * select(1.0, emits, kind == SPRITE_PUFF || kind == SPRITE_DROP);
-    return vec4<f32>(stored * cover, cover * mix(screen, 1.0, opacity));
+    // A glow is light and nothing else: it hides what is behind it as it outshines it, and a dim one
+    // over a sunlit ground adds what little it has, never a grey smudge.
+    let hides = opacity * select(1.0, smoothstep(0.15, 0.7, brightest(stored)), kind == SPRITE_GLOW);
+    return vec4<f32>(stored * cover, cover * mix(screen, 1.0, hides));
 }

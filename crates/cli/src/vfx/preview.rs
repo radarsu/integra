@@ -37,6 +37,8 @@ pub fn judged(library: &Library, plan: &Plan, subject: &Subject, preset: &str, s
         quality: preset,
         size: effect.size * plan.stage.scale,
         moving: plan.stage.speed > 0.0,
+        // A part is judged in what uses it.
+        hides: effect.hides || effect.part,
         until: Some(subject.until.min(effect.duration)).filter(|age| age.is_finite()),
         ends: subject.lasts.is_finite().then_some(subject.lasts),
         span: plan.span,

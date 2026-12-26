@@ -332,7 +332,7 @@ impl<'a> Shoot<'a> {
         let camera = stage.camera(subject, age);
         let glowing = self.render(camera, backdrop, age, Draw::Glowing)?;
         let body = look::body(&glowing, &shot.lit, &self.thresholds);
-        let alone = look::measure(&glowing, &shot.empty, &shot.lit, &body, &body, &self.thresholds, self.plan.metres_per_pixel());
+        let alone = look::measure(&glowing, &shot.empty, &shot.lit, &body, &body, None, &self.thresholds, self.plan.metres_per_pixel());
         (look.hue, look.saturation, look.hot, look.fire) = (alone.hue, alone.saturation, alone.hot, alone.fire);
         Ok(())
     }
@@ -444,15 +444,17 @@ pub fn record(shoot: &mut Shoot, film: Option<(&Path, u32)>, masks: bool) -> Res
             most = most.most(shots[0].cost);
             costs.push((age, shots[0].cost));
             for (((row, shot), body), backdrop) in rows.iter_mut().zip(shots).zip(&bodies).zip(&plan.backdrops) {
-                let mut look = look::measure(&shot.image, &shot.empty, &shot.lit, body, &footprint, &thresholds, metres);
+                let person = plan.stage.person(subject, age, plan.size);
+                let mut look = look::measure(&shot.image, &shot.empty, &shot.lit, body, &footprint, person, &thresholds, metres);
                 shoot.fire_alone(subject, age, *backdrop, &shot, &mut look)?;
                 // A cut along the ground is a sprite's only where its soft particles alone make it
-                // (`Shoot::soft`): a fireball's gas or a mesh resting on the ground meets it there.
-                if look::cut(&look) {
+                // (`Shoot::soft`): a fireball's gas or a mesh resting on the ground meets it there. A
+                // dark rim is a cloud's only there too: a splinter or a stone has dark sides of its own.
+                if look::cut(&look) || look::outlined(&look) {
                     let soft = shoot.soft(subject, age, *backdrop)?;
                     let soft_body = look::body(&soft, &shot.lit, &thresholds);
-                    let alone = look::measure(&soft, &shot.empty, &shot.lit, &soft_body, &soft_body, &thresholds, metres);
-                    (look.edge.line, look.edge.line_pixels) = (alone.edge.line, alone.edge.line_pixels);
+                    let alone = look::measure(&soft, &shot.empty, &shot.lit, &soft_body, &soft_body, None, &thresholds, metres);
+                    (look.edge.line, look.edge.line_pixels, look.edge.dark) = (alone.edge.line, alone.edge.line_pixels, alone.edge.dark);
                 }
                 let mask = masks.then(|| look::masked(&shot.image, &shot.empty, body, &thresholds, &look));
                 row.push((shot.image, mask, look));
@@ -505,7 +507,8 @@ pub fn record(shoot: &mut Shoot, film: Option<(&Path, u32)>, masks: bool) -> Res
             for (s, subject) in plan.subjects.iter().enumerate() {
                 let shot = shoot.shot(subject, age, plan.backdrops[0])?;
                 let body = look::body(&shot.image, &shot.lit, &thresholds);
-                let mut look = look::measure(&shot.image, &shot.empty, &shot.lit, &body, &body, &thresholds, metres);
+                let person = plan.stage.person(subject, age, plan.size);
+                let mut look = look::measure(&shot.image, &shot.empty, &shot.lit, &body, &body, person, &thresholds, metres);
                 shoot.fire_alone(subject, age, plan.backdrops[0], &shot, &mut look)?;
                 filmed[s].push((age, look));
                 if count == 1 {

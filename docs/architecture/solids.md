@@ -73,3 +73,44 @@ Hull (box ∩ ≤ 6 planes) ─► faces ─► the town's meshes (drawn)
   nodes and return original hull indices in ascending order. The index is rebuilt only when the
   world's hulls change; conversion trades some build time for cheaper retained queries.
 - **Regression checks.** `integra-physics` checks stair stalls, balcony doors and grounding; the game tests cover entering houses, wrecked floors and monster movement. `physics.character` ([*Performance guards*](performance-guards.md)) times movement against three.js.
+
+## Bodies made of parts
+
+A creature too long or too tall for its box is a **compound body** (`integra_spatial::Compound`): up
+to eight capsules (`Part`: a head, a chest, a haunch, not each toe) and the box round them all. The
+box its own rules walk it by stays what goes through a door; the parts are what everyone else meets.
+
+```text
+a kind's data: its parts, pose by pose ─► Compound::blend(weights) ─► placed(Frame: feet, heading)
+     ├► contact · way_out ─► integra_physics::press ─► a push for move_character (nobody stands in it)
+     ├► Targets::of ─► Reach ─► blades, arcs, cones, blasts (falloff from the nearest part)
+     ├► sweep (a ball) ─► shots, thrown things, a camera's way      crosses ─► sight
+     └► nearest · bounds · extent ─► locks, markers, how far apart to stand
+```
+
+- **Posed by the rules.** A game keeps, in its replicated state, how much of each of its poses a
+  creature is in (standing, crouched, reared, leaping, down) and eases it a step a tick;
+  `Compound::blend` mixes the poses' parts by those weights and `placed` turns them with its heading.
+  The skeleton a client draws is never asked, so the server and every client have the same body.
+- **A broad test first.** `Extent` is what holds every part of every pose whichever way it faces:
+  asked before a creature is posed at all. A placed body carries its bounds, asked before any part.
+  Nothing allocates; a query is a few closest-point tests in basic IEEE operations and `sqrt`.
+- **Pressed aside, never popped** (`integra_physics::press`). Whoever is on their feet meets the line
+  drawn tight round its parts at the heights they cover (`Compound::way_out`), so there is no crook
+  between a head and a raised hand to run into and stick. What of someone's own step went into it is
+  taken back, so they slide along it as along a wall; what it moved onto them is a shove over the
+  ground, at most `Shove::speed`. Something faster than a shove (a leap coming down, a charge) begins
+  up to `Shove::lead` ticks early. Whoever stands is left `Shove::headroom` over their head: nobody is
+  kept under a raised chest that would stop their jump. The push is a step the caller takes through
+  its own solids, so nobody goes through a wall; what the wall held back is the creature's to give.
+- **Fitted to what is drawn.** `compound::fit` works out the capsule that stands best for a part's
+  vertices over many frames; `Compound::coverage` says how much of a posed mesh lies outside the
+  parts, how far it sticks out, and how much of their surface has nothing drawn by it.
+
+A game with a long creature gives it parts and asks one body for everything:
+
+```rust
+let body = Compound::blend(kind.poses.iter().zip(eased).map(|(p, w)| (w, &p.parts[..]))).placed(&Frame { origin: feet, facing });
+if let Some(p) = press(&Walker { at, vel, stands }, &body, creature_vel, lean, &SHOVE) { /* move by p.by, keep p.vel */ }
+let hit = body.sweep(shot_from, shot_to, shot_radius);
+```

@@ -58,10 +58,6 @@ pub enum Look {
     Panel = 4,
     /// A glyph on a plane: `coord` = -1..1 across its square; `params.x` = which ([`Glyph`]).
     Glyph = 5,
-    /// The cut a blade sweeps: `coord` = (how far across, 0 at the blade .. 1 at its reach, how
-    /// old, 0 where the blade is now .. 1 where it was longest ago); `params` = (how bright its
-    /// leading edge burns, how much of what it swept is filled in 0..1).
-    Slash = 6,
     /// A stroke lying on the ground (`strokes`), two vertices a section: `coord` = (metres along
     /// it (a closed one's, both ways round from where it begins), -1 on its inner side .. 1 on its
     /// outer); `params` = (half its width in metres, how far its fire has passed there in metres
@@ -282,12 +278,6 @@ fn drape_cell(radius: f32) -> f32 {
 /// A dome's columns round it, and rings up it, each one fewer than its points.
 const DOME_SEGMENTS: usize = 72;
 const DOME_RINGS: usize = 14;
-
-/// The most a slash's blade turns between two edges drawn (radians, about 4.6°): edges further
-/// apart are filled in along a curve through them ([`GuideMesh::slash`]).
-const SLASH_TURN: f32 = 0.08;
-/// The most pieces a slash fills in between two edges given.
-const SLASH_SPLIT: usize = 12;
 
 /// A shape over the ground, the ground under it sampled once and the shape built over it once:
 /// what a guide that stays where it is can be drawn from frame after frame, only what changes from
@@ -795,55 +785,6 @@ impl GuideMesh {
         }
     }
 
-    /// The cut a blade sweeps ([`Look::Slash`]): `edges` from where the blade is now to where it
-    /// was longest ago, each its inner end (at the blade), its outer end (as far as the blow
-    /// reaches) and how old it is (0..1); `heat` how bright the leading edge burns, `fill` how much
-    /// of what it swept is filled in (1: a sheet of light; 0: only its rim and its leading edge).
-    ///
-    /// The cut is drawn through the edges as a curve, not from one to the next in straight lines:
-    /// between two edges the blade turned more than [`SLASH_TURN`] between, it is filled in along
-    /// a centripetal Catmull-Rom spline through them and their neighbours (each end apart). Edges
-    /// sampled once a frame (where a blade was drawn) are then drawn as the arc it swept at any
-    /// frame rate, and edges already close together (a crescent's) are drawn as they are given.
-    pub fn slash(&mut self, edges: &[([f32; 3], [f32; 3], f32)], heat: f32, fill: f32, tint: &Tint) {
-        if edges.len() < 2 {
-            return;
-        }
-        let params = [heat, fill.clamp(0.0, 1.0), 0.0, 0.0];
-        let mut previous: Option<(u32, u32)> = None;
-        let mut edge = |mesh: &mut GuideMesh, (inner, outer, age): ([f32; 3], [f32; 3], f32)| {
-            let a = mesh.vertex(inner, Look::Slash, [0.0, age], params, tint);
-            let b = mesh.vertex(outer, Look::Slash, [1.0, age], params, tint);
-            if let Some((pa, pb)) = previous {
-                mesh.quad(pa, pb, b, a);
-            }
-            previous = Some((a, b));
-        };
-        let last = edges.len() - 1;
-        for i in 0..=last {
-            if i > 0 {
-                let (from, to) = (edges[i - 1], edges[i]);
-                let turned = dot(normalize_or_zero(sub(from.1, from.0)), normalize_or_zero(sub(to.1, to.0)))
-                    .clamp(-1.0, 1.0)
-                    .acos();
-                let steps = ((turned / SLASH_TURN).ceil() as usize).clamp(1, SLASH_SPLIT);
-                if steps > 1 {
-                    // The neighbours each side, or, at an end, where the edges would go on past it.
-                    let before = if i >= 2 { edges[i - 2] } else { past(from, to, edges.get(i + 1)) };
-                    let after =
-                        if i < last { edges[i + 1] } else { past(to, from, i.checked_sub(2).map(|k| &edges[k])) };
-                    for s in 1..steps {
-                        let t = s as f32 / steps as f32;
-                        let inner = catmull_rom([before.0, from.0, to.0, after.0], t);
-                        let outer = catmull_rom([before.1, from.1, to.1, after.1], t);
-                        edge(self, (inner, outer, from.2 + (to.2 - from.2) * t));
-                    }
-                }
-            }
-            edge(self, edges[i]);
-        }
-    }
-
     /// A glyph `size` metres across, centred on `centre`, lying on the plane facing `normal`, its
     /// top towards `forward` (an arrow points that way).
     pub fn glyph(
@@ -911,43 +852,6 @@ fn spread(heights: &[f32]) -> f32 {
 fn basis(n: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let u = neg(perpendicular(n));
     (u, cross(n, u))
-}
-
-/// Where a slash's edges would go on past its end `at`, `next` and `then` being the edges after it
-/// inwards: one step on along the parabola through the three (along the line through two where
-/// there are only two). The missing neighbour of an end, so the curve leaves it the way the edges
-/// were turning, not along the chord to the next.
-fn past(
-    at: ([f32; 3], [f32; 3], f32),
-    next: ([f32; 3], [f32; 3], f32),
-    then: Option<&([f32; 3], [f32; 3], f32)>,
-) -> ([f32; 3], [f32; 3], f32) {
-    let on = |a: [f32; 3], b: [f32; 3], c: Option<[f32; 3]>| match c {
-        Some(c) => add(sub(scale(a, 3.0), scale(b, 3.0)), c),
-        None => sub(scale(a, 2.0), b),
-    };
-    (on(at.0, next.0, then.map(|t| t.0)), on(at.1, next.1, then.map(|t| t.1)), at.2)
-}
-
-/// The point `t` (0..1) of the way from `p[1]` to `p[2]` along the centripetal Catmull-Rom spline
-/// through `p` (Barry and Goldman's pyramid, knots spaced by the square root of each chord: it
-/// never loops or overshoots between unevenly spaced points).
-fn catmull_rom(p: [[f32; 3]; 4], t: f32) -> [f32; 3] {
-    let knot = |a: [f32; 3], b: [f32; 3]| distance(a, b).sqrt().max(1e-4);
-    let t0 = 0.0;
-    let t1 = t0 + knot(p[0], p[1]);
-    let t2 = t1 + knot(p[1], p[2]);
-    let t3 = t2 + knot(p[2], p[3]);
-    let u = t1 + (t2 - t1) * t;
-    let lerp = |a: [f32; 3], b: [f32; 3], ta: f32, tb: f32| {
-        add(scale(a, (tb - u) / (tb - ta)), scale(b, (u - ta) / (tb - ta)))
-    };
-    let a1 = lerp(p[0], p[1], t0, t1);
-    let a2 = lerp(p[1], p[2], t1, t2);
-    let a3 = lerp(p[2], p[3], t2, t3);
-    let b1 = lerp(a1, a2, t0, t2);
-    let b2 = lerp(a2, a3, t1, t3);
-    lerp(b1, b2, t1, t2)
 }
 
 /// The guides on the GPU: vertex and index buffers grown (to the next power of two) when a frame
@@ -1358,47 +1262,6 @@ mod tests {
                 hash.finish()
             );
         }
-    }
-
-    /// A blade of reach 1 swept round the origin in the ground plane, an edge every `step`
-    /// radians from where it is now (angle 0) back over `sweep`: as a smear samples it once a
-    /// frame.
-    fn swept(step: f32, sweep: f32) -> Vec<([f32; 3], [f32; 3], f32)> {
-        let n = (sweep / step).round() as usize;
-        (0..=n)
-            .map(|k| {
-                let a = -(k as f32) * step;
-                let way = [a.cos(), 0.0, a.sin()];
-                (scale(way, 0.4), way, k as f32 / n as f32)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn a_slash_sampled_sparsely_is_drawn_along_the_arc_it_swept() {
-        // 30 frames a second of a blade turning 20 radians a second: 38° between samples.
-        let edges = swept(0.66, 1.98);
-        let mut mesh = GuideMesh::new([0.0, 5.0, 0.0]);
-        mesh.slash(&edges, 1.0, 1.0, &Tint::new([1.0; 3], 1.0, 1.0));
-        let outer: Vec<[f32; 3]> = mesh.vertices.iter().filter(|v| v.coord[0] == 1.0).map(|v| v.position).collect();
-        assert!(outer.len() >= 3 * edges.len(), "filled in between the samples: {} edges drawn", outer.len());
-        // Every edge drawn is on the blade's circle, to within 1.5% of its reach (a straight chord
-        // 38° long sags 5.5% inside it).
-        for p in &outer {
-            assert!((length(*p) - 1.0).abs() < 0.015, "{p:?} off the arc by {}", length(*p) - 1.0);
-        }
-        // And each turns less than the most a slash turns between edges drawn.
-        for pair in outer.windows(2) {
-            assert!(dot(normalize_or_zero(pair[0]), normalize_or_zero(pair[1])).acos() <= SLASH_TURN + 1e-4);
-        }
-    }
-
-    #[test]
-    fn a_slash_sampled_finely_is_drawn_as_given() {
-        let edges = swept(0.05, 1.5);
-        let mut mesh = GuideMesh::new([0.0, 5.0, 0.0]);
-        mesh.slash(&edges, 1.0, 1.0, &Tint::new([1.0; 3], 1.0, 1.0));
-        assert_eq!(mesh.vertices.len(), 2 * edges.len());
     }
 }
 

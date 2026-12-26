@@ -153,7 +153,7 @@ impl VfxBuffers {
         halves.resize(rows as usize * RAMP_WIDTH * 4, 0);
         write_ramps(queue, &self.ramps, &halves, rows);
         for (i, b) in books.iter().enumerate() {
-            let flags = (b.looped as u32 | (b.liquid as u32) << 1) as f32;
+            let flags = (b.looped as u32 | (b.liquid as u32) << 1 | (b.one_way as u32) << 2) as f32;
             // Their slots are the slots' to say (`write_tables`).
             self.tables.books[i * BOOK_ROWS] = [b.cols as f32, b.rows as f32, b.frames as f32, b.motion_scale];
             self.tables.books[i * BOOK_ROWS + 1] = [b.pivot[0], b.pivot[1], NO_SLOT, flags];

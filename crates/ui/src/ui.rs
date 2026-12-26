@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use crate::attention::{self, Moment, Mood};
 use crate::doc::{Cond, Document, Num};
 use crate::text::Font;
 use crate::value::{Lookup, Resolved};
@@ -56,6 +57,9 @@ pub struct Ui {
     state: Vec<NodeState>,
     /// Where the labels go (none in a document without labels).
     labels: Option<Labels>,
+    /// The moment as last told ([`Ui::attend`]), and how each node with an `attention` stands.
+    mood: Mood,
+    stances: Vec<attention::State>,
     /// The layout, kept from frame to frame on the same viewport.
     layout: Option<Laid>,
     /// Shaped text: one that comes back (a cooldown's seconds) is not shaped again.
@@ -105,6 +109,8 @@ impl Ui {
             icons,
             state: vec![NodeState::default(); doc.states],
             labels: (doc.labels > 0).then(|| Labels::new(&doc)),
+            mood: Mood::default(),
+            stances: vec![attention::State::default(); doc.tagged],
             kept: Kept::new(&doc),
             doc,
             fonts,
@@ -121,6 +127,12 @@ impl Ui {
             frames: 0,
             pictured: 0,
         })
+    }
+
+    /// Say how the moment stands, `dt` seconds after the last time, before the frame's notices are
+    /// told and its document is drawn: into `values`, where both read it ([`attention`]).
+    pub fn attend(&mut self, moment: &Moment<'_>, dt: f32, values: &mut Values) {
+        self.mood.tell(&self.doc.attention, moment, dt, values);
     }
 
     /// Lay out, animate and paint one frame on a `width` × `height` pixel screen, `dt` seconds
@@ -178,6 +190,8 @@ impl Ui {
             pictured: &mut self.pictured,
             state: &mut self.state,
             labels: self.labels.as_mut(),
+            now: doc.moment.as_ref().map(|slots| slots.read(&doc.attention, values, viewport, scale)),
+            stances: &mut self.stances,
             quads: &mut self.quads,
             fresh: Vec::new(),
             reports: &mut self.reports,

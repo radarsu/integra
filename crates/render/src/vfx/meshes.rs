@@ -8,7 +8,7 @@ use super::*;
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VfxShape {
-    /// A sphere of radius 1: u round it, v from its top to its bottom. `params` unused.
+    /// A sphere of radius 1: u round it, v from its top to its bottom.
     Sphere = 0,
     /// An open tube along y from 0 to 1, u round it, v up it: radius 1 at the foot, `params.x`
     /// at the top (0: a cone), turned `params.y` turns round from its foot to its top (a twist).
@@ -37,7 +37,8 @@ pub struct VfxMesh {
     pub transform: [[f32; 4]; 4],
     /// What its material's light is multiplied by (rgb), and how much of it there is (a).
     pub color: [f32; 4],
-    /// Its shape's own (see [`VfxShape`]).
+    /// x, y, z: its shape's own (see [`VfxShape`]); w: how broken it is (0: whole .. 1: shreds), out of
+    /// round with stretches of it missing (`vfx_torn` in vfx.wgsl).
     pub params: [f32; 4],
     /// x, y: the share of u drawn (a slash revealed as it sweeps: 0, 0.4); z: added to the
     /// material's scrolling time (seconds), so meshes alike scroll apart; w unused.
@@ -162,7 +163,8 @@ pub struct VfxMaterial {
     /// x: 0..1, how much of it is lit by the scene rather than glowing ([`VfxMaterial::lit`]: 0,
     /// its ramp's light alone; 1, its colour an albedo lit by the sun through its shadows, the sky
     /// and the local lights, its ramp drawing nothing); y: its relief, how far its channel's slopes
-    /// tilt the normal it is lit by (0: flat); z, w unused.
+    /// tilt the normal it is lit by (0: flat); z: how fast it falls off from its middle line across
+    /// v (0: not; [`VfxMaterial::falling_off`]); w unused.
     pub light: [f32; 4],
 }
 
@@ -171,6 +173,8 @@ impl VfxMaterial {
     pub const ONE_SIDED: u32 = 1;
     /// A distortion ([`VfxMaterial::distorting`]).
     pub const DISTORT: u32 = 2;
+    /// Its own colour everywhere, no texture and no ramp read ([`VfxMaterial::plain`]).
+    pub const PLAIN: u32 = 4;
 
     /// Channel `channel` of `layer` once across, glowing through `ramp` at `emissive`, added to
     /// what is behind it, fading to its edges across.
@@ -185,6 +189,20 @@ impl VfxMaterial {
         }
     }
 
+    /// A glow with no texture and no ramp: `emissive` times the vertex's or instance's colour,
+    /// shaped by its edges alone (a bolt's channel, the light round it). Reads nothing: the
+    /// cheapest material there is.
+    pub fn plain(emissive: f32) -> VfxMaterial {
+        VfxMaterial { main: [-1.0, 0.0, 0.0, 0.0], tiling: [1.0, 1.0, -1.0, 0.0], ..VfxMaterial::new(0, 0, 0, emissive) }.flagged(VfxMaterial::PLAIN)
+    }
+
+    /// Falling off from its middle line across v as the light round a bright wire does: whole on
+    /// the line, half as much `1 / sqrt(tight)` of the way out, long faint skirts beyond, nothing at its
+    /// edges (0: not; its edges fade alone).
+    pub fn falling_off(self, tight: f32) -> VfxMaterial {
+        VfxMaterial { light: [self.light[0], self.light[1], tight.max(0.0), 0.0], ..self }
+    }
+
     /// Lit by the scene, `lit` of it (0..1): shaded as a surface by the sun through its shadows,
     /// the sky from above and below and the local lights, by its normal (a mesh's own; a ribbon
     /// lying flat, its plane's; one facing the eye, rounded across it like a tube), its colour
@@ -193,7 +211,7 @@ impl VfxMaterial {
     /// rock shell or a sheet of water has form. The sun's shadow and the local lights are found
     /// per vertex, the rest per pixel.
     pub fn lit(self, lit: f32, relief: f32) -> VfxMaterial {
-        VfxMaterial { light: [lit.clamp(0.0, 1.0), relief.max(0.0), 0.0, 0.0], ..self }
+        VfxMaterial { light: [lit.clamp(0.0, 1.0), relief.max(0.0), self.light[2], 0.0], ..self }
     }
 
     pub fn scrolling(self, u: f32, v: f32) -> VfxMaterial {

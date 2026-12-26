@@ -9,12 +9,25 @@
 //! ([`Severity::Warn`]) is a fault to mend; a note ([`Severity::Note`]) is right for some effects
 //! and wrong for most, to be looked at once.
 
-use integra_render::{Sprite, VfxMaterial};
+use integra_render::{EffectSprite, Sprite, VfxMaterial, VfxShape};
 
 use crate::cost::Budget;
 use crate::eval::Quality;
 use crate::format::{Role, Without};
-use crate::library::{Effect, EffectId, Emitter, Frames, Layer, Library, Look, RibbonSource, ShapeKind, What};
+use crate::library::{Effect, EffectId, Emitter, Frames, Layer, Library, Look, MESH_SHAPES, RibbonSource, ShapeKind, What};
+
+/// How little broken a blast's front may be before it is a circle drawn with a compass.
+const WHOLE: f32 = 0.15;
+/// The longest one stroke of a bolt stands (seconds), and the longest a bolt strikes again and again:
+/// real ones flicker for a few tenths of a second, each stroke gone in a few frames.
+const STROKE: f32 = 0.2;
+const STRUCK: f32 = 0.6;
+/// An arc this wide with its glow and this long (metres) is a bolt; a finer or a shorter one crackles
+/// over a blade, a body or a shot for as long as that does.
+const BOLT: f32 = 0.25;
+const BOLT_LONG: f32 = 4.0;
+/// Light this bright (a multiple of the unit the scene's own is in) turns the ground its colour.
+const FLOODED: f32 = 0.5;
 
 /// How sure a [`Finding`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -88,7 +101,11 @@ fn brightness(library: &Library, e: &Emitter) -> f32 {
 
 /// How bright a material's light gets through its ramp (0 for a distortion's).
 fn material_brightness(library: &Library, m: &VfxMaterial) -> f32 {
-    if m.flags() & VfxMaterial::DISTORT != 0 { 0.0 } else { m.look[1] * ramp_peak(library, m.look[0] as u32) }
+    match m.flags() {
+        f if f & VfxMaterial::DISTORT != 0 => 0.0,
+        f if f & VfxMaterial::PLAIN != 0 => m.look[1],
+        _ => m.look[1] * ramp_peak(library, m.look[0] as u32),
+    }
 }
 
 /// The fields layer `index` of `effect` writes that do nothing as it is, each with why: read off
@@ -173,6 +190,9 @@ fn ignored(library: &Library, effect: &Effect, index: usize, layer: &Layer) -> V
                     &["amplitude", "wavelength", "speed", "phase"],
                     "only a `wave`, a `helix` and an `arc` sway, coil or stray: a `path` and a `line` run straight",
                 );
+            }
+            if r.source == RibbonSource::Arc {
+                all(&["segments", "u_scale"], "an arc is drawn in as many pieces as its kinks ask, and shows no material to lay along it");
             }
             if r.to.is_some() {
                 all(&["length"], "it runs to its `to`: `length` is how far a line or an arc reaches only with no `to` and no target");
@@ -318,7 +338,11 @@ pub fn lint(library: &Library, effect: EffectId) -> Vec<Finding> {
     }
 
     // Fire with no light of its own.
-    let lit = effect.layers.iter().any(|l| matches!(l.what, What::Light(_)));
+    let lit = effect.layers.iter().any(|l| match &l.what {
+        What::Light(_) => true,
+        What::Ribbon(r) => r.light.is_some(),
+        _ => false,
+    });
     let brightest = effect
         .layers
         .iter()
@@ -396,9 +420,39 @@ pub fn lint(library: &Library, effect: EffectId) -> Vec<Finding> {
             );
         }
 
+        // Beads: dots alike, thrown abreast or strung along a line.
+        let dot = matches!(e.look, Look::Particle(Sprite::Glow | Sprite::Spark | Sprite::Drop) | Look::Effect(EffectSprite::Ember | EffectSprite::Glow))
+            && size < 0.15 * effect.size.max(1.0);
+        let one = |least: f32, most: f32| least > 0.75 * most;
+        let many = alive(effect, layer, e);
+        let abreast = burst_only && e.burst >= 8 && e.speed.most > 1.0 && one(e.speed.least, e.speed.most) && one(e.life.least, e.life.most);
+        let drawn_out = e.stretch > 0.0 && e.speed.most > 0.5;
+        let strung = (e.per_metre > 0.0 || matches!(e.shape, ShapeKind::Line | ShapeKind::Path | ShapeKind::Ring)) && many >= 6.0 && same_size && !drawn_out;
+        if dot && (abreast || strung) {
+            find(
+                warn,
+                "beads",
+                Some(layer),
+                if abreast {
+                    format!(
+                        "{} sparks thrown at one speed that die at one age: they fly abreast, a hoop of beads. Many small and a \
+                         few bright, none like the next: `speed` from a third of its most (`[2, 9]`), `life` as wide, \
+                         `\"size_random\": [0.4, 1.4]`, a `stretch` near 0.03, and `drag` and `gravity` to slow and drop them.",
+                        e.burst
+                    )
+                } else {
+                    format!(
+                        "about {many:.0} round dots of one size laid along a line: beads on a string. Draw them out along their \
+                         flight (`sprite` `spark`, `stretch` near 0.03, some `speed`), vary them (`\"size_random\": [0.4, 1.4]`), or \
+                         lay a `ribbon` there instead."
+                    )
+                },
+            );
+        }
+
         // Gone while still there: neither faded, eaten away, shrunk nor played out.
         let ends_visible = e.alpha.at(1.0) > 0.25 && e.size.at(1.0) > 0.25 * e.size.most();
-        let plays_out = matches!((e.look, e.frames), (Look::Book { looped: false, .. }, Frames::Life));
+        let plays_out = matches!((e.look, e.frames), (Look::Book { looped: false, .. }, Frames::Life(_)));
         let glows_out = !matches!(e.look, Look::Book { .. }) && e.glow.most() > 0.0 && e.glow.at(1.0) <= 0.0;
         let gathered = e.attract > 0.0;
         if ends_visible && e.erosion.at(1.0) < 0.5 && !plays_out && !glows_out && !gathered && !e.held {
@@ -418,14 +472,14 @@ pub fn lint(library: &Library, effect: EffectId) -> Vec<Finding> {
         if let Look::Book { book, ramp, .. } = e.look {
             let (birth, death) = e.color.ends();
             let albedo = birth.iter().chain(&death).copied().fold(0.0, f32::max);
-            if e.distort.is_none() && e.lit >= 0.5 && albedo < 0.03 && e.alpha.most() >= 0.8 {
+            if e.distort.is_none() && e.lit >= 0.5 && albedo < 0.014 && e.alpha.most() >= 0.8 {
                 find(
                     warn,
                     "dirt-clumps",
                     Some(layer),
                     format!(
                         "smoke with albedo {albedo:.3} at alpha {:.2}: nearly black and nearly opaque, it reads as clumps of \
-                         dirt. Lighter (`\"color\"` near [0.07, 0.065, 0.06] or above), thinner (`alpha` peaking near 0.6), \
+                         dirt. Lighter (`\"color\"` near [0.03, 0.028, 0.026] or above), thinner (`alpha` peaking near 0.6), \
                          bigger, and eaten away late (`erosion` rising in its last third).",
                         e.alpha.most()
                     ),
@@ -513,7 +567,7 @@ pub fn lint(library: &Library, effect: EffectId) -> Vec<Finding> {
         .layers
         .iter()
         .filter_map(|l| match &l.what {
-            What::Ribbon(r) if r.material.look[2] < 0.25 && r.material.flags() & VfxMaterial::DISTORT == 0 => {
+            What::Ribbon(r) if r.source != RibbonSource::Arc && r.material.look[2] < 0.25 && r.material.flags() & VfxMaterial::DISTORT == 0 => {
                 Some((l, r.material.look[1] * r.color.rgb.iter().copied().fold(0.0, f32::max) * l.intensity))
             }
             _ => None,
@@ -589,6 +643,87 @@ pub fn lint(library: &Library, effect: EffectId) -> Vec<Finding> {
                     layer.end, effect.duration
                 ),
             );
+        }
+        let window = layer.end.min(effect.duration) - layer.start;
+        // A bolt that stands there.
+        if let What::Ribbon(r) = &layer.what
+            && r.source == RibbonSource::Arc
+            && r.width.most() * layer.scale >= BOLT
+            && r.to.map_or(r.length, |to| integra_math::vec::distance(to, layer.offset)) >= BOLT_LONG
+        {
+            let stroke = if r.speed > 0.0 { 1.0 / r.speed } else { f32::INFINITY };
+            let struck = if r.strikes > 0 { r.strikes as f32 * stroke } else { f32::INFINITY }.min(window * mean(&r.fade).clamp(0.0, 1.0));
+            // One that plays as long as it is kept strikes as often as it likes.
+            let fault = if stroke.min(window) > STROKE {
+                Some(format!("one stroke of it stands for {:.2} s", stroke.min(window)))
+            } else if struck.is_finite() && struck > STRUCK {
+                Some(format!("it strikes again and again for {struck:.2} s"))
+            } else {
+                None
+            };
+            if let Some(fault) = fault {
+                find(
+                    warn,
+                    "held-bolt",
+                    Some(layer),
+                    format!(
+                        "{fault}: a pillar of light, not lightning. A bolt is two to four strokes in about a third of a second, \
+                         each another channel and gone in a few frames (`\"speed\": 12, \"strikes\": 3`, a window near 0.4 s); what is \
+                         left after the last is its afterimage. What lingers belongs to what it struck: a scorch, sparks, smoke."
+                    ),
+                );
+            }
+        }
+        // A front drawn with a compass, or a ball of glass.
+        if let What::Mesh(m) = &layer.what
+            && window.is_finite()
+            // One that swells and sinks again and again breathes; a front goes out once.
+            && layer.period.is_none()
+            && matches!(m.shape, VfxShape::Band | VfxShape::Tube | VfxShape::Sphere | VfxShape::Dome)
+            && (m.shape != VfxShape::Band || m.params[0].abs() >= 0.9)
+            && m.params[3] < WHOLE
+            && m.scale.most() > 1.5 * m.scale.at(0.0)
+            // One that has its size at once and keeps it is a body, not a front.
+            && m.scale.at(0.15) < 0.9 * m.scale.most()
+            && m.scale.most() * layer.scale * m.dimensions[0].max(m.dimensions[2]) >= 0.4
+        {
+            let drawn = if matches!(m.shape, VfxShape::Sphere | VfxShape::Dome) { "a ball of glass" } else { "a circle drawn with a compass" };
+            find(
+                warn,
+                "perfect-circle",
+                Some(layer),
+                format!(
+                    "a whole, even `{}` thrown outward: {drawn}, not a blast's front. Break it (`\"broken\": 0.6`), have it gone \
+                     within about 0.25 s, and let what it throws show how far it went: dust along the ground and a `distort` rather \
+                     than a bright line.",
+                    MESH_SHAPES.iter().find(|(_, shape, _)| *shape == m.shape).map_or("mesh", |(named, ..)| named.0)
+                ),
+            );
+        }
+        // Light that turns everything round it one colour.
+        let light = match &layer.what {
+            What::Light(l) => Some((l.color.rgb, l.intensity.most() * layer.intensity, l.radius.most(), window * mean(&l.intensity) / l.intensity.most().max(1e-6))),
+            What::Ribbon(r) => r.light.map(|[intensity, radius]| (r.color.rgb, intensity * layer.intensity, radius, 0.0)),
+            _ => None,
+        };
+        if let Some((rgb, intensity, radius, held)) = light {
+            let (most, least) = (rgb.iter().copied().fold(0.0, f32::max), rgb.iter().copied().fold(f32::MAX, f32::min));
+            // How far off it is still as bright as the scene is: by the square of the distance.
+            let reach = (intensity * most / FLOODED).max(0.0).sqrt().min(radius);
+            if most > 0.0 && (most - least) / most >= 0.5 && reach > 4.0 * effect.size.max(1.0) && held > 0.25 {
+                find(
+                    warn,
+                    "flood",
+                    Some(layer),
+                    format!(
+                        "a strongly coloured light that turns the ground its colour {reach:.0} m out from an effect {:.1} m big, for \
+                         {held:.2} s: a flood in which nothing else can be read. Its reach goes with the square root of its \
+                         `intensity`: lower it to a quarter for half the reach, take its `color` towards white, or let it die in a few \
+                         frames.",
+                        effect.size
+                    ),
+                );
+            }
         }
         // Debris that pops out of being, never lands, or is too small to be seen as a mesh.
         if let What::Debris(d) = &layer.what {

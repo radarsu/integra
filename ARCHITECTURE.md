@@ -463,14 +463,14 @@ Content as data:
 - [settlements.md](docs/architecture/settlements.md): towns planned on generated land, built in a game's style (`crates/settlement`)
 - [setpieces.md](docs/architecture/setpieces.md): small places composed along a road on generated land, each where the land gives it a reason (`crates/setpieces`)
 - [surfaces.md](docs/architecture/surfaces.md): one vocabulary of surface patterns and one standard they are drawn to (`crates/surface`)
-- [solids.md](docs/architecture/solids.md): hulls, boxes cut by planes, drawn exactly as they collide
+- [solids.md](docs/architecture/solids.md): hulls, boxes cut by planes, drawn exactly as they collide, and bodies made of parts
 - [rigid-bodies.md](docs/architecture/rigid-bodies.md): solids that fall, tip over, stack and sleep (`integra_physics::rigid`)
 - [navigation.md](docs/architecture/navigation.md): where agents can go, routes, flow fields and lines of sight
 - [props.md](docs/architecture/props.md): plants and rocks generated as meshes at four levels of detail (`crates/props`)
 - [detail-meshes.md](docs/architecture/detail-meshes.md): secondary forms and kits generated for clients and tools (`crates/detail`)
 - [reactions.md](docs/architecture/reactions.md): surfaces, clouds and statuses reacting by one table of rules (`integra-reactions`)
 - [models.md](docs/architecture/models.md): model recipes baked into skinned meshes, cloth, poses and animation (`crates/model`)
-- [ui.md](docs/architecture/ui.md): UI documents laid out, animated and painted, labels pinned over the world, notices told one at a time, numbers written as figures (`crates/ui`)
+- [ui.md](docs/architecture/ui.md): UI documents laid out, animated and painted, labels pinned over the world, notices told one at a time, what steps aside while attention is elsewhere, numbers written as figures (`crates/ui`)
 - [effects.md](docs/architecture/effects.md): visual effects as data files played by `integra_vfx`
 
 Presentation:
@@ -478,10 +478,12 @@ Presentation:
 - [rendering-tiers.md](docs/architecture/rendering-tiers.md): the renderer's tiers decided from the GPU, and what each draws
 - [tags.md](docs/architecture/tags.md): what a frame shows as data: which tagged model or guide each pixel shows, and the world and the UI apart, for headless replays and captures
 - [marks.md](docs/architecture/marks.md): marks on the ground that say where harm lands and how soon: strokes lit by the scene, merged per attack and held under a budget (`crates/render`)
+- [trails.md](docs/architecture/trails.md): what a blade leaves in the air it cuts, drawn from the blade's two ends each frame and a small spec (`crates/render`)
+- [duel-camera.md](docs/architecture/duel-camera.md): a camera that composes two bodies in one picture while they fight (`integra_camera::duel`)
 - [review.md](docs/architecture/review.md): the faults of a scene that was played and drawn, named, timed and compared with an earlier one (`crates/review`)
 - [atmosphere.md](docs/architecture/atmosphere.md): outdoor light derived from the sun, the moon and a physical atmosphere
 - [sound.md](docs/architecture/sound.md): the audio director, the mixer and the browser's audio thread
-- [feel.md](docs/architecture/feel.md): camera trauma, kicks and reactions that make an impact felt (`integra-feel`)
+- [feel.md](docs/architecture/feel.md): camera trauma, kicks, reactions, a blow's light where it lands and one budget for what the whole screen shows (`integra-feel`)
 
 Holding the line:
 

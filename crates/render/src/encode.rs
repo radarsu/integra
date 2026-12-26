@@ -1172,6 +1172,11 @@ impl Renderer {
                         self.profiler.draw(u64::from(triangles), 1);
                     }
                 }
+                soft_order::TRAILS => {
+                    if let Some(pipeline) = &p.trail_main {
+                        self.profiler.draw(self.trails.draw(pass, pipeline, run.start, run.count), u64::from(run.count));
+                    }
+                }
                 kind => unreachable!("no soft sprite kind {kind}"),
             }
         }
@@ -1459,6 +1464,9 @@ impl Renderer {
             pass.set_bind_group(0, &t.view_b, &[0]);
             let triangles = self.vfx.draw_distortions(&mut pass, [sprites, ribbons, meshes], &target.depth_group);
             self.profiler.draw(triangles, 1);
+            if let Some(pipeline) = &self.pipelines.trail_distort {
+                self.profiler.draw(self.trails.draw_distortions(&mut pass, pipeline, &target.depth_group), 1);
+            }
         }
         let (view, resolve_target, store) = match &t.msaa {
             Some(msaa) => (msaa, Some(&t.hdr.view), wgpu::StoreOp::Discard),

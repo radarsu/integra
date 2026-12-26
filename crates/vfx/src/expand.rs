@@ -46,6 +46,8 @@ pub struct Expanded {
     pub value: Value,
     /// Whether it is made to be used by other effects (its file's `part`).
     pub part: bool,
+    /// Whether it is meant to hide who stands in it (its file's `hides`).
+    pub hides: bool,
     pub params: Vec<Param>,
     /// The effects it uses, each once, in the order it first names them.
     pub uses: Vec<String>,
@@ -105,7 +107,7 @@ pub fn said(error: &str, also: &[&str]) -> String {
 }
 
 /// The fields an effect file has.
-pub const EFFECT_FIELDS: [&str; 10] = ["about", "duration", "size", "part", "params", "inputs", "layers", "beats", "low", "reference"];
+pub const EFFECT_FIELDS: [&str; 11] = ["about", "duration", "size", "part", "hides", "params", "inputs", "layers", "beats", "low", "reference"];
 
 /// The effects an effect file (as written, JSON) may use, each once, in the order it names them:
 /// each layer's `use` (one that is a `"$param"`, by the param's default), and every name a `use`
@@ -220,6 +222,10 @@ fn expand_with(name: &str, with: Option<&Map<String, Value>>, files: &BTreeMap<&
         None => false,
         Some(part) => part.as_bool().ok_or("`part` is true or false")?,
     };
+    let hides = match file.get("hides") {
+        None => false,
+        Some(hides) => hides.as_bool().ok_or("`hides` is true or false")?,
+    };
     let size = scope.values.entry("size".to_string()).or_insert(Value::from(1.0)).as_f64().unwrap_or(1.0);
     let layers = file.get("layers").and_then(Value::as_array).ok_or("an effect has `layers`, a list")?;
     let mut flat = Vec::new();
@@ -285,7 +291,7 @@ fn expand_with(name: &str, with: Option<&Map<String, Value>>, files: &BTreeMap<&
     for param in &mut params {
         param.used = named.contains(&param.name);
     }
-    Ok(Expanded { value: Value::Object(out), part, params, uses, inputs })
+    Ok(Expanded { value: Value::Object(out), part, hides, params, uses, inputs })
 }
 
 /// What a layer with no name is called in errors: its place among its effect's layers.
@@ -321,7 +327,10 @@ impl Scope {
             Value::String(text) => match (text.strip_prefix('$'), text.strip_prefix('=')) {
                 // An input's colour (with a gain, `"$tint*2"`) is had as it plays.
                 (Some(name), _) if self.inputs.contains(name.split('*').next().unwrap_or(name).trim()) => value.clone(),
-                (Some(name), _) => self.get(name)?.clone(),
+                (Some(named), _) => match named.split_once('*') {
+                    Some((name, gain)) => gained(self.get(name.trim())?, gain).map_err(|e| format!("`{text}`: {e}"))?,
+                    None => self.get(named)?.clone(),
+                },
                 (_, Some(source)) => {
                     let expr = crate::expr::parse(source)?;
                     if expr.names().iter().any(|n| self.inputs.contains(*n)) {
@@ -348,6 +357,20 @@ impl Scope {
 fn number(v: f64) -> Value {
     let tidy = (v * 1e9).round() / 1e9;
     if tidy.fract() == 0.0 && tidy.abs() < 1e15 { Value::from(tidy as i64) } else { Value::from(tidy) }
+}
+
+/// A colour as a file writes it (`crate::Color`), `gain` times as bright.
+fn gained(colour: &Value, gain: &str) -> Result<Value, String> {
+    let gain: f64 = gain.trim().parse().map_err(|_| format!("its gain `{}` is not a number", gain.trim()))?;
+    match colour {
+        Value::Array(_) => curve_times(colour, gain),
+        Value::String(text) => {
+            let (base, own) = text.split_once('*').unwrap_or((text, "1"));
+            let own: f64 = own.trim().parse().map_err(|_| format!("the gain of `{text}` is not a number"))?;
+            Ok(Value::from(format!("{}*{}", base.trim(), number(own * gain))))
+        }
+        other => Err(format!("{other} is not a colour, and only a colour takes a gain (write \"=...\" for a number)")),
+    }
 }
 
 /// A curve as a file writes it (`crate::Curve`), every value of it times `k`.

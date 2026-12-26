@@ -11,7 +11,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ease::Envelope;
-use crate::{Attenuation, Dip, Kick};
+use crate::{Attenuation, Dip, Flash, Kick};
 
 /// One kind of impact's feel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,7 +50,7 @@ pub struct Role {
     pub shake: f32,
     /// A jolt to this party's camera.
     pub kick: Option<KickImpulse>,
-    /// A flash of the party's figure's body (and, if the game wishes, a tint of its screen).
+    /// A flash of light on the party's figure's body, where the blow landed on it.
     pub flash: Option<Flash>,
     /// A screen-space pulse at the contact point, seen by this party.
     pub pulse: Option<Pulse>,
@@ -123,27 +123,6 @@ impl KickImpulse {
             turn: [self.yaw.to_radians(), self.pitch.to_radians(), self.roll.to_radians()],
             fov: self.fov.to_radians(),
         }
-    }
-}
-
-/// A flash of colour over a figure's body (or a viewer's screen).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Flash {
-    /// Linear RGB, `0..=1` per channel.
-    pub color: [f32; 3],
-    /// How much of the colour at its strongest, `0..=1`.
-    pub amount: f32,
-    /// Seconds at full strength.
-    pub hold: f32,
-    /// Seconds fading out.
-    pub fade: f32,
-}
-
-impl Flash {
-    /// The colour's share `t` seconds after the impact.
-    pub fn at(&self, t: f32) -> f32 {
-        self.amount * Envelope::new(0.0, self.hold, self.fade).at(t)
     }
 }
 

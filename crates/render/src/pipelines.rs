@@ -58,6 +58,8 @@ pub(crate) struct Layouts {
     pub(crate) clouds: Option<[wgpu::BindGroupLayout; 2]>,
     /// The VFX library and tables (vfx.rs), the VFX pipelines' group 1.
     pub(crate) vfx: wgpu::BindGroupLayout,
+    /// The trails' looks (trails.rs), the trail pipelines' group 1.
+    pub(crate) trails: wgpu::BindGroupLayout,
     /// `High`: the scene's depth the distortions test against and what laying their pushes over
     /// the scene reads (distortion.rs), their group 2.
     pub(crate) distortion: Option<std::sync::Arc<crate::distortion::DistortionLayouts>>,
@@ -196,6 +198,10 @@ pub(crate) struct Pipelines {
     /// With [`Settings::distortion`] (`High`, distortion.rs): distorting sprites, ribbons and
     /// meshes adding their pushes, then the pushes laid over the scene.
     pub(crate) vfx_distort: Option<[RenderPipeline; 4]>,
+    /// What blades leave in the air (trails.rs), blended with the VFX; and, where distortions are
+    /// drawn, their bodies' pushes.
+    pub(crate) trail_main: Option<RenderPipeline>,
+    pub(crate) trail_distort: Option<RenderPipeline>,
     /// With [`Settings::vfx_resolution`] at half (soft_half.rs): the half-resolution depth, the
     /// flipbook sprites drawn into their half-resolution target, and laying it back.
     pub(crate) soft_half: Option<[RenderPipeline; 3]>,

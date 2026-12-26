@@ -2,11 +2,14 @@
 //! out in it, and the shelter map that says what is out in it.
 //!
 //! - **Precipitation** is drawn without any buffer: each streak or flake is an instance whose
-//!   place, size and fall come from its index (`weather.wgsl`), in three nested boxes around the
+//!   place, size and fall come from its index (`weather.wgsl`), in nested boxes around the
 //!   camera (the nearest densest), each anchored in the world and wrapping around the camera, so
 //!   what falls stays put as the camera moves and never pops in at the edges (they fade). How
 //!   much falls is how many are drawn ([`RAIN_MOST`], [`SNOW_MOST`] at 1), not how transparent
-//!   they are.
+//!   they are. A drop is a hair-fine streak as long as a film camera's shutter makes it (a forearm;
+//!   less right by the lens, where that would cross the picture), and one in eight of them is
+//!   seen landing instead: the crown of water it throws up off whatever the shelter map holds
+//!   under it.
 //! - **The shelter map** is a top-down depth map of the opaque scene (boxes, spheres, static
 //!   meshes) over a square [`SHELTER_REACH`] metres either side of the camera, texel-snapped like
 //!   the shadow cascades so it does not crawl: where something is overhead, nothing falls (rain

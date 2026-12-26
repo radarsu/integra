@@ -41,7 +41,9 @@ pub(super) struct Kept {
     pub fresh: Vec<Quad>,
 }
 
-/// A node with too much under it for one piece.
+/// A node with too much under it for one piece, or one with a node in it that takes the moment
+/// ([`attends`](crate::doc::Node::attends)): where the foe stands moves every frame, and what such a
+/// node does about it is all that the pieces under it are to know of it ([`Above`]).
 pub(super) struct Spine {
     pub node: usize,
     pub parts: Vec<Part>,
@@ -112,13 +114,14 @@ impl Kept {
         let end = if doc.nodes[at].text.is_some() { at + 1 } else { doc.nodes[at].end };
         let mut child = at + 1;
         while child < end {
-            if doc.nodes[child].end - child > PIECE {
+            let apart = |at: usize| doc.nodes[at].end - at > PIECE || doc.nodes[at].attends;
+            if apart(child) {
                 parts.push(Part::Spine(self.plan(doc, child, keyed)));
                 child = doc.nodes[child].end;
                 continue;
             }
             let from = child;
-            while child < end && doc.nodes[child].end - from <= PIECE {
+            while child < end && !apart(child) && doc.nodes[child].end - from <= PIECE {
                 child = doc.nodes[child].end;
             }
             parts.push(Part::Piece(self.pieces.len()));

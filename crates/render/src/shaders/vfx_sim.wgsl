@@ -474,8 +474,8 @@ struct Look {
     lit: f32,
     soft: f32,
     count: f32,
+    frame_from: f32,
     pad0: f32,
-    pad1: f32,
     centre: vec3<f32>,
     size_mean: f32,
 }
@@ -562,9 +562,9 @@ fn cs_draw(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_in
     let seed = 0.001 + 0.998 * q.rolls_b.x;
     if (k.kind == 1u) {
         // A flipbook sprite.
-        var frame = u * k.frame_span;
+        var frame = k.frame_from + u * k.frame_span;
         if (k.fps >= 0.0) {
-            frame = q.rolls_b.y * k.frame_span + a * k.fps;
+            frame = k.frame_from + q.rolls_b.y * k.frame_span + a * k.fps;
         }
         var axis = vec3<f32>(0.0);
         var book = k.book;

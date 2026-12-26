@@ -17,6 +17,9 @@
 // jumps at every texel: a speckle, or lines broken into steps, rather than a shimmer.
 const VFX_DISTORT_REACH: f32 = 2.5;
 const VFX_DISTORT_BLUR: f32 = 3.0;
+// The most the air and anything at all bends what is behind it, as shares of the screen's height.
+const VFX_AIR_BENDS: f32 = 0.025;
+const VFX_MOST_BENT: f32 = 0.06;
 
 // The view depth of a depth read back (the projection's own: no depth convention assumed).
 fn vfx_view_depth(depth: f32) -> f32 {
@@ -28,13 +31,20 @@ fn vfx_view_depth(depth: f32) -> f32 {
 // over a metre, towards where it rises (a positive strength magnifies like a lens, a negative one
 // shrinks). `slope` is its height's rise a pixel across and down the screen, `fade` how much of
 // its push is let through (soft where it meets what stands behind it). Nothing where the scene
-// stands in front of it, nor where its push would pull in what stands in front of it.
-fn vfx_push(clip: vec4<f32>, slope: vec2<f32>, strength: f32, depth: f32, fade: f32) -> vec4<f32> {
+// stands in front of it, nor where its push would pull in what stands in front of it. A body light is
+// seen through (a `lens`: water, a whole shape) bends as far as it is thick. Air only shimmers (a haze,
+// a blast's broken front): ever less of its push past a share of the screen, so that it never shreds
+// what is behind it, and none of it right by the lens, where a front going by would tear the picture.
+fn vfx_push(clip: vec4<f32>, slope: vec2<f32>, strength: f32, depth: f32, fade: f32, lens: bool) -> vec4<f32> {
     let d = max(depth, 0.05);
     // Pixels a metre at its depth: its slope a metre is its slope a pixel times this, and a metre
     // is this many pixels.
     let ppm = view.viewport.y / (2.0 * view.viewport.w * d);
     var push = slope * (strength * ppm * ppm * fade);
+    if (!lens) {
+        let most = view.viewport.y * VFX_AIR_BENDS;
+        push = push * (smoothstep(0.8, 3.5, d) * most / (most + length(push)));
+    }
     let pixel = clip.xy;
     let size = view.viewport.xy;
     // Hidden where the scene stands in front of it; and what it would pull in fades out of the
@@ -95,7 +105,7 @@ fn fs_distort_sprite(in: SpriteOut) -> @location(0) vec4<f32> {
         slope = slope * smoothstep(erosion, min(erosion + 0.25, 1.0) + 1e-3, opacity);
     }
     let fade = vfx_distort_fade(in.clip.xy, in.local_way.w, in.local_light.w);
-    return vfx_push(in.clip, slope * in.look.w, in.look.y, in.local_way.w, fade);
+    return vfx_push(in.clip, slope * in.look.w, in.look.y, in.local_way.w, fade, f.liquid);
 }
 
 // A material's slope (`vfx_push`): its texture read on either side of the pixel, its shape's own
@@ -127,7 +137,7 @@ fn fs_distort_ribbon(in: RibbonOut) -> @location(0) vec4<f32> {
     let m = vfx_tables.materials[min(in.material, VFX_MATERIALS - 1u)];
     let slope = vfx_slope(in.material, in.uv.xy, 0.0, 1.0, in.color.a, 0.0);
     let fade = vfx_distort_fade(in.clip.xy, in.uv.z, in.uv.w);
-    return vfx_push(in.clip, slope, m.look.y, in.uv.z, fade);
+    return vfx_push(in.clip, slope, m.look.y, in.uv.z, fade, false);
 }
 
 @fragment
@@ -136,11 +146,12 @@ fn fs_distort_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let to_eye = normalize(in.to_eye.xyz);
     let facing = dot(n, to_eye);
     let m = vfx_tables.materials[min(in.material, VFX_MATERIALS - 1u)];
-    let slope = vfx_slope(in.material, in.uv.xy, in.uv.z, 1.0 - abs(facing), in.color.a, in.uv.w);
+    let there = in.color.a * vfx_torn(in.uv.x, in.uv.y, in.torn);
+    let slope = vfx_slope(in.material, in.uv.xy, in.uv.z, 1.0 - abs(facing), there, in.uv.w);
     // A one-sided material bends only through the side turned towards the eye.
     let hidden = (vfx_flags(m) & VFX_ONE_SIDED) != 0u && facing < 0.0;
     let fade = select(vfx_distort_fade(in.clip.xy, in.normal.w, in.to_eye.w), 0.0, hidden);
-    return vfx_push(in.clip, slope, m.look.y, in.normal.w, fade);
+    return vfx_push(in.clip, slope, m.look.y, in.normal.w, fade, in.torn.x <= 0.0);
 }
 
 // ---- the pushes laid over the scene -------------------------------------------------------------
@@ -163,7 +174,7 @@ fn vs_distort_apply(@builtin(vertex_index) index: u32) -> DistortOut {
 fn fs_distort_apply(in: DistortOut) -> @location(0) vec4<f32> {
     let pixel = in.clip.xy;
     var push = textureLoad(distort_pushes, vec2<i32>(pixel), 0).xy;
-    let most = view.viewport.y * 0.06;
+    let most = view.viewport.y * VFX_MOST_BENT;
     let reach = length(push);
     if (reach > most) {
         push = push * (most / reach);

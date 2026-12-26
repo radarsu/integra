@@ -517,12 +517,23 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
     (
         crate::distortion::MODULE,
         &[Tier::High],
-        scene![EFFECTS_FULL, EFFECTS_LOW, wgsl!("vfx.wgsl"), wgsl!("vfx_distort.wgsl"), wgsl!("vfx_distort_depth.wgsl")]
+        scene![EFFECTS_FULL, EFFECTS_LOW, wgsl!("vfx.wgsl"), wgsl!("vfx_distort.wgsl"), wgsl!("vfx_distort_depth.wgsl"), wgsl!("trails.wgsl"), wgsl!("trails_distort.wgsl")]
     ),
     (
         crate::distortion::MODULE_MSAA,
         &[Tier::High],
-        scene![EFFECTS_FULL, EFFECTS_LOW, wgsl!("vfx.wgsl"), wgsl!("vfx_distort.wgsl"), wgsl!("vfx_distort_depth_msaa.wgsl")]
+        scene![EFFECTS_FULL, EFFECTS_LOW, wgsl!("vfx.wgsl"), wgsl!("vfx_distort.wgsl"), wgsl!("vfx_distort_depth_msaa.wgsl"), wgsl!("trails.wgsl"), wgsl!("trails_distort.wgsl")]
+    ),
+    // What blades leave in the air (trails.rs), drawn among the VFX and sharing their light.
+    (
+        "trails",
+        BOTH,
+        scene![@sources [INDIRECT_HIGH, INDIRECT_FALLBACK, LIGHTS_HIGH, LIGHTS_FALLBACK, NOISE_BAKED],
+            EFFECTS_FULL,
+            EFFECTS_LOW,
+            wgsl!("vfx.wgsl"),
+            wgsl!("trails.wgsl"),
+        ],
     ),
     // Volumes marched per pixel (`High`, with `Settings::vfx_volumes`: volume.rs), at half
     // resolution, reading that target's depth.
@@ -927,6 +938,7 @@ mod tests {
             "vfx",
             "vfx distortion",
             "vfx distortion msaa",
+            "trails",
             "vfx volumes",
             "vfx volumes msaa",
             "weather",

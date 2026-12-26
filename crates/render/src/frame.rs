@@ -281,13 +281,10 @@ pub struct ModelInstance {
     /// [`Shared::stamp`] is not the one this draw slot holds already: cloth simulated less often
     /// than it is drawn, or held still, is not written again.
     pub cloth: Shared<ModelVertex>,
-    /// A hit flash over the whole instance (hair included): linear RGB, then how much, 0..1
-    /// ([`ModelInstance::NO_FLASH`]: none). The struck surface is pushed towards the colour, most at
-    /// its rim and least in its core (a darker heart, so a white flash still reads on a bright
-    /// scene), lit by itself so it shows in shade, never all the way to flat colour (at most
-    /// `FLASH_MOST_PUSH` in `model.wgsl`, held below full by a test). The game
-    /// animates it frame by frame.
-    pub flash: [f32; 4],
+    /// The light it carries of its own ([`crate::balance`]; [`ModelInstance::NO_FLASH`]: none):
+    /// where blows land on it, and how far it stands out from its ground. The game animates it
+    /// frame by frame; every piece of one figure is given the same.
+    pub flash: Accent,
     /// The share of it dissolved, 0..1 (0: solid, [`ModelInstance::SOLID`]; 1: gone), pixel by
     /// pixel through the ordered dither a static mesh dissolves through
     /// ([`crate::MeshInstance::dissolved`]), in every pass it is drawn in (its shadow and hair
@@ -296,8 +293,8 @@ pub struct ModelInstance {
 }
 
 impl ModelInstance {
-    /// No hit flash.
-    pub const NO_FLASH: [f32; 4] = [1.0, 1.0, 1.0, 0.0];
+    /// No light of its own.
+    pub const NO_FLASH: Accent = Accent::NONE;
     /// None of it dissolved.
     pub const SOLID: f32 = 0.0;
 }

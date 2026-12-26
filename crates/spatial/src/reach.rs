@@ -28,6 +28,11 @@
 use integra_kernel::math::{self, Aabb, Vec3};
 
 use crate::BodyIndex;
+use crate::compound::Compound;
+
+mod parts;
+
+pub use parts::{Held, gap as gap_to_parts};
 
 /// How far over the ground a flat shape measures a body to be (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,9 +354,12 @@ impl Reach {
 }
 
 /// Bodies that may be struck, indexed for [`Targets::reach`]. Made once for a set of bodies as
-/// they stand (a tick's), it answers every shape asked of them.
+/// they stand (a tick's), it answers every shape asked of them. A body of parts ([`Targets::of`]) is
+/// struck where its parts are ([`Reach::holds_parts`]), any other by its box.
 pub struct Targets<K> {
     items: Vec<Candidate<K>>,
+    /// The bodies of parts, by the slot of who has one, ascending.
+    bodies: Vec<(u32, Compound)>,
     index: BodyIndex,
     /// How much wider one way across than the other its widest body is (`half.x` over `half.z`,
     /// or the other way): what a shape's [bounds](Reach::bounds) grow by to meet it.
@@ -363,10 +371,31 @@ impl<K: Copy + Ord> Targets<K> {
     pub const CELL: f32 = 4.0;
 
     pub fn new(items: impl IntoIterator<Item = Candidate<K>>) -> Targets<K> {
-        let items: Vec<Candidate<K>> = items.into_iter().collect();
-        let index = BodyIndex::of(Self::CELL, items.iter().map(|c| Aabb::from_center(c.centre, c.half)));
-        let slack = items.iter().fold(0.0f32, |s, c| s.max((c.half.x - c.half.z).abs()));
-        Targets { items, index, slack }
+        Targets::of(items.into_iter().map(|c| (c, None)))
+    }
+
+    /// `items`, each with its parts where it is a body of parts (as it stands in the world): then
+    /// its `centre` and `half` are only what it stands on the ground by.
+    pub fn of(items: impl IntoIterator<Item = (Candidate<K>, Option<Compound>)>) -> Targets<K> {
+        let mut index = BodyIndex::new(Self::CELL);
+        let (mut bodies, mut slack) = (Vec::new(), 0.0f32);
+        let place = |(c, body): (Candidate<K>, Option<Compound>)| {
+            match body.filter(|b| !b.is_empty()) {
+                Some(body) => bodies.push((index.push(body.bounds()), body)),
+                None => {
+                    slack = slack.max((c.half.x - c.half.z).abs());
+                    index.push(Aabb::from_center(c.centre, c.half));
+                }
+            }
+            c
+        };
+        let items = items.into_iter().map(place).collect();
+        Targets { items, bodies, index, slack }
+    }
+
+    /// The parts of the body in `slot`, if it has any.
+    fn parts(&self, slot: u32) -> Option<&Compound> {
+        self.bodies.binary_search_by_key(&slot, |(s, _)| *s).ok().map(|i| &self.bodies[i].1)
     }
 
     pub fn len(&self) -> usize {
@@ -413,7 +442,12 @@ impl<K: Copy + Ord> Targets<K> {
                     return;
                 }
                 let c = &self.items[slot as usize];
-                let Some((from, gap)) = shape.holds(c.centre, c.half) else { return };
+                // Where sight to it is traced from, how far it stands, and where of it is struck.
+                let held = match self.parts(slot) {
+                    None => shape.holds(c.centre, c.half).map(|(from, gap)| (from, gap, c.aim)),
+                    Some(body) => shape.holds_parts(c.centre, c.half, body).map(|h| (h.from, h.gap, h.at)),
+                };
+                let Some((from, gap, at)) = held else { return };
                 let seen = out.iter().position(|&(s, _)| s == slot);
                 if seen.is_some_and(|i| out[i].1 <= gap || integra_kernel::fault!("spatial.union_keeps_first_gap")) {
                     return;
@@ -426,7 +460,9 @@ impl<K: Copy + Ord> Targets<K> {
                         k
                     }
                 };
-                if !kept || !sight.clear(from, c.aim) {
+                // A body of parts is struck where the shape meets it or where it is aimed at,
+                // whichever is in the open.
+                if !kept || !(sight.clear(from, c.aim) || at != c.aim && sight.clear(from, at)) {
                     return;
                 }
                 match seen {

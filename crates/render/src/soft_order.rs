@@ -41,6 +41,8 @@ pub const VFX_VOLUMES: usize = 6;
 /// flipbook sprites, each layer's a block of slots at its centre's depth.
 pub const VFX_SIM_PARTICLES: usize = 7;
 pub const VFX_SIM_SPRITES: usize = 8;
+/// The trails blades leave (`trails.rs`), by their middles' depths.
+pub const TRAILS: usize = 9;
 
 /// The most runs (draws) a frame's soft sprites are drawn in.
 pub const MOST_RUNS: usize = 48;

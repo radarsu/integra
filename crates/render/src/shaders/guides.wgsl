@@ -250,8 +250,6 @@ fn measure(in: GuideOut, t: f32) -> vec2<f32> {
         return vec2<f32>(panel_edge(c, p), 0.0);
     } else if (look == 5u) {
         return vec2<f32>(glyph_distance(c, p), 0.0);
-    } else if (look == 6u) {
-        return c;
     } else if (look == STROKE || look == DASHES) {
         return c.yx;
     } else if (look == WASH) {
@@ -438,24 +436,6 @@ fn glyph(c: vec2<f32>, f: Field) -> Glow {
     return Glow(1.4, shape, max(shape, halo * 0.4), shape * 0.15);
 }
 
-// A blade's cut: a crescent of light from the blade out to where the blow reaches, its leading
-// edge white-hot, its outer rim a crisp line (how far it reaches), fading over what it swept,
-// filled in as much as `p.y` says.
-fn slash(p: vec4<f32>, f: Field) -> Glow {
-    let across = clamp(f.at.x, 0.0, 1.0);
-    let age = clamp(f.at.y, 0.0, 1.0);
-    let w = f.px.x * 1.5;
-    let life = (1.0 - age) * (1.0 - age);
-    // Soft where it leaves the blade, a crisp bright rim at its reach.
-    let body = smoothstep(0.0, 0.45, across);
-    let rim = smoothstep(0.9 - w, 0.97, across) * (1.0 - smoothstep(1.0 - w, 1.0, across));
-    let lead = exp(-age * age * 90.0) * p.x;
-    let fill = clamp(p.y, 0.0, 1.0);
-    let lit = clamp(max(rim, lead * body) + body * 0.35 * fill, 0.0, 1.0);
-    let cover = (0.22 * body * fill + 0.78 * max(rim, lead * body)) * life;
-    return Glow(1.6 + lead, lit, clamp(cover, 0.0, 1.0), max(rim * 0.5, lead));
-}
-
 // A ward: threads of light rising from its seals to its crown, a pulse climbing each, a faint
 // net of lozenges between them, bands rising over it, its foot burning brightest, a glow where it
 // turns away.
@@ -564,8 +544,6 @@ fn evaluate(in: GuideOut) -> Glow {
         return panel(in.params, in.world, t, f);
     } else if (look == 5u) {
         return glyph(in.coord, f);
-    } else if (look == 6u) {
-        return slash(in.params, f);
     } else if (look == STROKE) {
         return stroke(in, t, f, false);
     } else if (look == 8u) {

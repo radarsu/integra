@@ -101,7 +101,7 @@ fn vs_volume(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instan
     let depth = max(-(view.view * vec4<f32>(centre, 1.0)).z, 1e-3);
     out.sun = scene.sun_color.rgb * air_shadow_bare(centre, depth);
     let local = point_gathered(centre);
-    out.local_light = local.light * PI;
+    out.local_light = soft_lamps(local.light) * PI;
     out.local_way = local.way;
     out.sky_up = sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
     out.sky_down = sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
@@ -522,7 +522,7 @@ fn fs_volume(in: VolumeOut) -> VolumeFrag {
             let world = eye + ray * at;
             suns[k] = scene.sun_color.rgb * air_shadow_bare(world, max(at * along, 1e-3));
             let gathered = point_gathered(world);
-            locals[k] = gathered.light * PI;
+            locals[k] = soft_lamps(gathered.light) * PI;
             ways[k] = gathered.way;
             any_sun = max(any_sun, dot(suns[k], suns[k]));
         }

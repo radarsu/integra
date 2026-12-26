@@ -80,9 +80,14 @@
 //! ahead of the eye along that line rather than meeting it ([`LOOK_APART`]): a camera at its own
 //! look point has no direction, and its frame is drawn black.
 //!
+//! The open-air camera itself is the game's; for a fight, [`duel`] composes one that holds both
+//! bodies in the picture.
+//!
 //! **Deterministic.** Basic operations, `sqrt` and `integra_kernel::math`'s elementary functions
 //! only, so a rules crate may place a camera (what a shot aimed from it hits) and get the same
 //! bits on every target.
+
+pub mod duel;
 
 use integra_kernel::math;
 use integra_kernel::math::{Aabb, Vec3};
@@ -756,6 +761,10 @@ impl Rig {
         } else {
             start
         };
+        // An open camera looking lower than the figure's middle (one that does not take a whole jump
+        // with it: `duel`): its foot is down there, as far as there is room.
+        let under = foot.y - ideal_target.y;
+        let foot = if under > 0.0 { foot - Vec3::UP * space.sweep(foot, -Vec3::UP, under, r, true) } else { foot };
         // The look point: as high over its foot as in the open, if the ceiling lets it.
         let climb = (ideal_target.y - foot.y).max(0.0);
         // Watch far enough up to duck before the lip. Allow for the boom rising
@@ -1032,8 +1041,17 @@ impl Rig {
                     moving.y = moving.y.min(0.0);
                 }
                 let turning = next.turning.length() > 1e-4;
+                // A figure that falls lands on its feet: the look point goes no further down than that.
+                let fall = -moving.y * GLIDE_AHEAD[GLIDE_AHEAD.len() - 1];
+                let lands = if fall > 0.02 {
+                    let under = if up.y > 0.5 { figure.reach } else { figure.girth } - r;
+                    (space.sweep(focus, -Vec3::UP, fall + under.max(0.0), r, false) - under).max(0.0)
+                } else {
+                    f32::INFINITY
+                };
                 let predicted = |ahead: f32| {
-                    let going = moving * ahead;
+                    let mut going = moving * ahead;
+                    going.y = going.y.max(-lands);
                     let reach = going.length();
                     let soon = if reach > 0.02 {
                         let way = going * (1.0 / reach);
@@ -1049,7 +1067,10 @@ impl Rig {
                     let turned = offset + next.turning * BOOM_AHEAD;
                     let reach = turned.length();
                     if reach > 1e-3 {
-                        boom(space, soon, turned * (1.0 / reach), reach, r, head)
+                        // All of it free limits nothing, however short it is getting: the open
+                        // camera drawing in or turning is no wall.
+                        let there = boom(space, soon, turned * (1.0 / reach), reach, r, head);
+                        if there < reach - 1e-3 { there } else { length }
                     } else {
                         boom(space, soon, back, length, r, head)
                     }
@@ -1414,6 +1435,24 @@ mod tests {
         assert!((placed.target - target).length() < 1e-4, "{placed:?}");
         assert!(!placed.hide_body);
         assert_eq!(Rig::default().place(&Plain { wall: None }, focus, ideal(focus), &LENS), placed);
+    }
+
+    /// An open camera that draws in, draws back and turns quickly while the figure jumps, as one
+    /// composed for a fight does ([`duel`]): nothing is in its way, so it is placed just as it is.
+    #[test]
+    fn a_camera_moving_fast_in_open_air_is_followed_as_it_is() {
+        let mut rig = Rig::default();
+        for k in 0..240 {
+            let t = k as f32 / 60.0;
+            let focus = Vec3::new(1.5 * t, 2.5 - 1.5 * math::cos(4.0 * t), 0.0);
+            let boom = 3.0 + 1.5 * math::sin(7.0 * t);
+            let (sin, cos) = math::sin_cos(-0.5 + 0.3 * math::sin(5.0 * t));
+            let target = focus + Vec3::UP * 0.7;
+            let ideal = (target - Vec3::new(0.0, sin, -cos) * boom, target);
+            let placed = rig.update(1.0 / 60.0, &Plain { wall: None }, focus, Vec3::UP, ideal, &LENS);
+            let off = (placed.eye - ideal.0).length();
+            assert!(off < 1e-3, "{off} m from where it was placed at {t}: {placed:?}");
+        }
     }
 
     #[test]

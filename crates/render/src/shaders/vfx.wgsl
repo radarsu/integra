@@ -20,6 +20,8 @@ const VFX_FLAT: u32 = 0x10000u;
 // A material's flags (shape.w, vfx.rs `VfxMaterial::ONE_SIDED`, `VfxMaterial::DISTORT`).
 const VFX_ONE_SIDED: u32 = 1u;
 const VFX_DISTORT: u32 = 2u;
+// Its colour alone: no texture, no ramp (vfx.rs `VfxMaterial::PLAIN`).
+const VFX_PLAIN: u32 = 4u;
 const VFX_PI: f32 = 3.14159265;
 
 struct VfxMaterial {
@@ -33,7 +35,8 @@ struct VfxMaterial {
     look: vec4<f32>,
     // x: edge softness across v, y: fade along u (a power), z: rim (a power), w: flags
     shape: vec4<f32>,
-    // x: how much of it is lit by the scene (0: a glow), y: its relief; zw unused
+    // x: how much of it is lit by the scene (0: a glow), y: its relief; z: how fast it falls off from
+    // its middle line (0: not); w unused
     light: vec4<f32>,
 };
 
@@ -175,11 +178,22 @@ fn vs_sprite(in: SpriteIn) -> SpriteOut {
         }
     }
     let turn = vec2<f32>(cos(in.axis.w), sin(in.axis.w));
-    let axis_x = right * turn.x + up * turn.y;
+    var axis_x = right * turn.x + up * turn.y;
     let axis_y = up * turn.x - right * turn.y;
 
+    // No two alike: half of them mirrored, each a little wider or taller than its book's frame and
+    // leaning its own way (a stretched one keeps its line, one whose book reads one way is drawn as it
+    // is). Free: the quad's corners, not its pixels.
+    let roll = fract(in.extra.x * vec3<f32>(61.7, 97.3, 41.9)) - 0.5;
+    let one_way = (u32(b1.w + 0.5) & 4u) != 0u;
+    let own = select(0.0, 1.0, stretch <= 0.0 && !one_way);
+    let mirror = select(1.0, -1.0, roll.x > 0.0 && !one_way);
+    axis_x = axis_x * mirror;
     let width = 2.0 * size;
-    let world = center + axis_x * ((cu - pivot.x) * width) + axis_y * ((pivot.y - cv) * (width + stretch));
+    let wide = 1.0 + 0.24 * roll.y * own;
+    let x = (cu - pivot.x) * width * wide;
+    let y = (pivot.y - cv) * (width / wide + stretch);
+    let world = center + axis_x * (x + y * 0.3 * roll.z * own) + axis_y * y;
     out.clip = view.view_proj * vec4<f32>(world, 1.0);
     let depth = max(-(view.view * vec4<f32>(world, 1.0)).z, 1e-3);
     // Thinning out as the eye comes into it.
@@ -190,16 +204,19 @@ fn vs_sprite(in: SpriteIn) -> SpriteOut {
 
     let towards_eye = facing * select(1.0, -1.0, dot(facing, forward) > 0.0);
     let sun = scene.sun_dir.xyz;
-    let center_depth = max(-(view.view * vec4<f32>(center, 1.0)).z, 1e-3);
     out.sun = vec4<f32>(dot(sun, axis_x), dot(sun, axis_y), dot(sun, towards_eye), 1.0);
     out.local_light = vec4<f32>(0.0, 0.0, 0.0, max(in.extra.y, 0.0));
     out.local_way = vec4<f32>(0.0, 0.0, 0.0, depth);
     out.sky_up = vec3<f32>(0.0);
     out.sky_down = vec3<f32>(0.0);
     if (in.extra.z > 0.0) {
-        out.sun.w = air_shadow(center, center_depth);
-        let local = point_gathered(center);
-        out.local_light = vec4<f32>(local.light, out.local_light.w);
+        // The scene's light gathered half way in from the corner, as every soft sprite's is
+        // (particles.wgsl): a cloud's sprite is metres across, and lit at its middle alone it is
+        // one flat sheet beside a lantern.
+        let at = mix(center, world, 0.5);
+        out.sun.w = air_shadow(at, max(-(view.view * vec4<f32>(at, 1.0)).z, 1e-3));
+        let local = point_gathered(at);
+        out.local_light = vec4<f32>(soft_lamps(local.light), out.local_light.w);
         out.local_way = vec4<f32>(dot(local.way, axis_x), dot(local.way, axis_y), dot(local.way, towards_eye), depth);
         out.sky_up = sh_irradiance(axis_y);
         out.sky_down = sh_irradiance(-axis_y);
@@ -362,6 +379,9 @@ fn vfx_flags(m: VfxMaterial) -> u32 {
 // A material's texture at `base` (its own coordinates, tiled), read over `dx`, `dy`, at
 // `time`: (its main channel, pushed about by its second; the second).
 fn vfx_value(m: VfxMaterial, base: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, time: f32) -> vec2<f32> {
+    if ((vfx_flags(m) & VFX_PLAIN) != 0u) {
+        return vec2<f32>(1.0);
+    }
     let second = vfx_channel(vfx_texel(base + m.second.xy * time, i32(m.tiling.z), dx, dy), m.tiling.w);
     let main_uv = base + m.main.zw * time + vec2<f32>(second - 0.5) * m.second.z;
     let value = vfx_channel(vfx_texel(main_uv, i32(m.main.x), dx, dy), m.main.y);
@@ -373,6 +393,12 @@ fn vfx_shape_share(m: VfxMaterial, uv: vec2<f32>, along: f32, rim: f32) -> f32 {
     var edge = 1.0;
     if (m.shape.x > 0.0) {
         edge = smoothstep(0.0, m.shape.x, 1.0 - abs(uv.y * 2.0 - 1.0));
+    }
+    if (m.light.z > 0.0) {
+        // The light round a bright line: strong beside it, long faint skirts, nothing at the edges.
+        let x = uv.y * 2.0 - 1.0;
+        let left = max(1.0 - x * x, 0.0);
+        edge = left * left / (1.0 + m.light.z * x * x);
     }
     var fade = 1.0;
     if (m.shape.y > 0.0) {
@@ -477,7 +503,13 @@ fn vfx_material(index: u32, uv: vec2<f32>, along: f32, rim: f32, color: vec4<f32
     let n = vfx_relief(surface.n, read.y, uv * m.tiling.xy, surface.world, m.light.y);
     let lit = clamp(m.light.x, 0.0, 1.0);
     var out: Shaded;
-    out.light = vfx_ramp(m.look.x, amount) * m.look.y * color.rgb * amount;
+    var glow = vec3<f32>(0.0);
+    if ((vfx_flags(m) & VFX_PLAIN) != 0u) {
+        glow = vfx_shown(vec3<f32>(1.0));
+    } else {
+        glow = vfx_ramp(m.look.x, amount);
+    }
+    out.light = glow * m.look.y * color.rgb * amount;
     if (lit > 0.0) {
         // Its hollows (where its channel is low) a little darker, as much as it has relief.
         let albedo = min(color.rgb, vec3<f32>(1.0)) * mix(1.0, 0.55 + 0.45 * read.y, min(m.light.y, 1.0));
@@ -552,11 +584,15 @@ fn vs_ribbon(in: RibbonIn) -> RibbonOut {
         across = cross(dir, normalize(view.eye.xyz - p));
     }
     across = select(vfx_camera_right(), normalize(across), dot(across, across) > 1e-10);
-    let world = p + across * (in.normal.w * in.position.w * 0.5);
+    // Never narrower than a pixel and a half: a finer line is drawn that wide and as much fainter, so
+    // it stays a line however far off rather than breaking up into beads.
+    let hair = 3.0 * view.viewport.w / max(view.viewport.y, 1.0) * max(-(view.view * vec4<f32>(p, 1.0)).z, 1e-3);
+    let width = max(in.position.w, hair);
+    let world = p + across * (in.normal.w * width * 0.5);
     out.clip = view.view_proj * vec4<f32>(world, 1.0);
     let depth = max(-(view.view * vec4<f32>(world, 1.0)).z, 1e-3);
     out.uv = vec4<f32>(in.tangent.w, in.normal.w * 0.5 + 0.5, depth, select(min(in.position.w, 1.0) * 0.4, 0.0, lying));
-    out.color = in.color;
+    out.color = vec4<f32>(in.color.rgb, in.color.a * in.position.w / width);
     out.material = in.material;
     out.fog_add = apply_fog(vec3<f32>(0.0), world);
     out.fog_keep = apply_fog(vec3<f32>(1.0), world) - out.fog_add;
@@ -619,6 +655,8 @@ struct MeshOut {
     // lights come from.
     @location(7) lamps: vec4<f32>,
     @location(8) lamp_way: vec3<f32>,
+    // x: how broken it is (0: whole), y: its seed, z: its shape
+    @location(9) @interpolate(flat) torn: vec3<f32>,
 };
 
 // How a mesh is lit, if its material is (`VfxSurface`): by its own normal, turned to the eye (its
@@ -681,6 +719,44 @@ fn vfx_shape(shape: u32, u: f32, v: f32, k: vec4<f32>) -> ShapePoint {
     return s;
 }
 
+// Where noise is read round shape `shape` at (`u`, `v`): whole round it, with no seam where u ends,
+// and on a sphere none at its poles.
+fn vfx_round(shape: f32, u: f32, v: f32) -> vec2<f32> {
+    let round = vec2<f32>(cos(u * 2.0 * VFX_PI), sin(u * 2.0 * VFX_PI));
+    if (shape == 0.0 || shape == 3.0) {
+        let phi = v * select(VFX_PI, VFX_PI * 0.5, shape == 3.0);
+        return sin(phi) * round + cos(phi) * vec2<f32>(1.7, -1.1);
+    }
+    return round;
+}
+
+// How much of a broken shape is left at (`u`, `v`): no blast's front is a drawn circle, nor a ball
+// of glass. A band's crest wanders in and out of it and frays, its tail is long here and gone
+// there, and stretches of it are missing; a wall (a tube) is torn along its top; a sphere is open
+// where it is thin. More the more it is `torn.x` broken (0: whole .. 1: shreds).
+fn vfx_torn(u: f32, v: f32, torn: vec3<f32>) -> f32 {
+    let broken = torn.x;
+    if (broken <= 0.0) {
+        return 1.0;
+    }
+    let round = vfx_round(torn.z, u, v);
+    let o = vec2<f32>(torn.y * 13.7, torn.y * 31.1);
+    let broad = noise(round * 1.9 + o);
+    let fine = noise(round * 5.0 + o * 1.7 + v * 0.8);
+    if (torn.z == 0.0 || torn.z == 3.0) {
+        return mix(1.0, smoothstep(-0.3, 0.4, 0.7 * broad + 0.35 * fine), broken);
+    }
+    let crest = 1.0 - broken * (0.34 + 0.3 * broad + 0.2 * fine);
+    let tail = mix(1.0, 0.25 + 0.5 * (0.5 - 0.5 * broad) + 0.2 * fine, broken);
+    let front = 1.0 - smoothstep(crest - 0.12, crest + 0.03, v);
+    let behind = smoothstep(crest - tail, crest - 0.08, v);
+    let gaps = smoothstep(-0.3, 0.4, 0.9 * (1.0 - broken) + 0.75 * broad + 0.25 * fine + 0.05);
+    if (torn.z == 1.0) {
+        return front * gaps;
+    }
+    return front * mix(1.0, behind, min(broken * 1.5, 1.0)) * gaps;
+}
+
 @vertex
 fn vs_mesh(in: MeshIn) -> MeshOut {
     var out: MeshOut;
@@ -694,7 +770,17 @@ fn vs_mesh(in: MeshIn) -> MeshOut {
     let along = i / f32(VFX_MESH_COLUMNS);
     let v = j / f32(VFX_MESH_ROWS);
     let u = mix(in.reveal.x, in.reveal.y, along);
-    let s = vfx_shape(in.shape.x, u, v, in.params);
+    var s = vfx_shape(in.shape.x, u, v, in.params);
+    // What is broken is out of round as well (inwards alone: it never passes its radius).
+    let broken = clamp(in.params.w, 0.0, 1.0);
+    if (broken > 0.0) {
+        let round = vfx_round(f32(in.shape.x), u, v);
+        let lumps = 1.0 + noise(round * 1.4 + vec2<f32>(in.reveal.z * 7.3, in.reveal.z * 3.9));
+        let wander = 1.0 - broken * select(0.12, 0.08, in.shape.x == 2u) * lumps;
+        // A wall keeps its height: its foot stays on the ground.
+        s.p = s.p * vec3<f32>(wander, select(wander, 1.0, in.shape.x == 1u), wander);
+    }
+    out.torn = vec3<f32>(broken, in.reveal.z, f32(in.shape.x));
     let transform = mat4x4<f32>(in.c0, in.c1, in.c2, in.c3);
     let world = (transform * vec4<f32>(s.p, 1.0)).xyz;
     let n = (transform * vec4<f32>(s.n, 0.0)).xyz;

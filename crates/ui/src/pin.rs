@@ -94,6 +94,85 @@ impl Eye {
         self.view.project(p)
     }
 
+    /// The rectangle of the screen the box of half extents `half` about `centre` fills as drawn,
+    /// `[left, top, right, bottom]` in fractions of it, cut at its edges: none when no corner of
+    /// it is ahead of the eye, or it is off the screen (what a moment keeps clear:
+    /// [`Moment::clear`](crate::attention::Moment::clear)).
+    pub fn frame(&self, centre: [f32; 3], half: [f32; 3]) -> Option<[f32; 4]> {
+        let [mut x0, mut y0, mut x1, mut y1] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for corner in 0..8 {
+            let at = std::array::from_fn(|i| centre[i] + if corner >> i & 1 == 0 { -half[i] } else { half[i] });
+            if let Some(([x, y], _)) = self.project(at) {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        let cut = [x0.max(0.0), y0.max(0.0), x1.min(1.0), y1.min(1.0)];
+        (cut[0] < cut[2] && cut[1] < cut[3]).then_some(cut)
+    }
+
+    /// The rectangles of the screen (as [`Eye::frame`] has them) a body fills as drawn, told by its
+    /// `bones` in the world (the two ends of each) with flesh `round` metres about each: what of it
+    /// is on the screen cut across its longer side into as many slices as `into` has, so a long body
+    /// leaves the picture beside its neck and over its back free. How many of `into` hold a slice
+    /// (the first ones).
+    pub fn outline(&self, bones: &[[[f32; 3]; 2]], round: f32, into: &mut [[f32; 4]]) -> usize {
+        const NONE: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        let hold = |held: &mut [f32; 4], [x0, y0, x1, y1]: [f32; 4]| {
+            *held = [held[0].min(x0), held[1].min(y0), held[2].max(x1), held[3].max(y1)];
+        };
+        // A joint as drawn: where, and how far its flesh reaches across and up.
+        let seen = |joint: [f32; 3]| {
+            let ([x, y], depth) = self.project(joint)?;
+            let high = round * self.focal() / depth.max(0.1) / self.height.max(1.0);
+            Some([x, y, high * self.height / self.width.max(1.0), high])
+        };
+        // Each bone as drawn; one with an end behind the eye is its other end alone.
+        let drawn = || {
+            bones.iter().filter_map(move |&[a, b]| {
+                let (a, b) = (seen(a), seen(b));
+                Some([a.or(b)?, b.or(a)?])
+            })
+        };
+        let mut all = NONE;
+        drawn().flatten().for_each(|[x, y, ..]| hold(&mut all, [x, y, x, y]));
+        let on = [all[0].max(0.0), all[1].max(0.0), all[2].min(1.0), all[3].min(1.0)];
+        let across = (on[2] - on[0]) * self.width >= (on[3] - on[1]) * self.height;
+        let axis = if across { 0 } else { 1 };
+        let slices = into.len();
+        let (from, long) = (on[axis], (on[axis + 2] - on[axis]).max(1e-6) / slices as f32);
+        into.fill(NONE);
+        for [a, b] in drawn() {
+            let [start, end] = [a, b].map(|end| (end[axis] - from) / long);
+            let reach = a[axis + 2].max(b[axis + 2]) / long;
+            for (i, slice) in into.iter_mut().enumerate() {
+                // The slice, with what flesh reaches in from past the first and the last.
+                let edges = [
+                    if i == 0 { -reach } else { i as f32 },
+                    if i + 1 == slices { slices as f32 + reach } else { i as f32 + 1.0 },
+                ];
+                if start.max(end) < edges[0] || start.min(end) > edges[1] {
+                    continue;
+                }
+                // The stretch of the bone within it (all of it, where it runs along the cut).
+                let part = |edge: f32| ((edge - start) / (end - start)).clamp(0.0, 1.0);
+                for t in if (end - start).abs() < 1e-6 { [0.0, 1.0] } else { edges.map(part) } {
+                    let [x, y, wide, high] = std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t);
+                    hold(slice, [x - wide, y - high, x + wide, y + high]);
+                }
+            }
+        }
+        let mut held = 0;
+        for i in 0..slices {
+            let [x0, y0, x1, y1] = into[i];
+            let cut = [x0.max(0.0), y0.max(0.0), x1.min(1.0), y1.min(1.0)];
+            if cut[0] < cut[2] && cut[1] < cut[3] {
+                into[held] = cut;
+                held += 1;
+            }
+        }
+        held
+    }
+
     /// How far the screen is from the eye, in pixels ([`View::focal`]): a point at an angle off
     /// the view's axis is the angle's tangent times this from the screen's middle.
     pub fn focal(&self) -> f32 {
@@ -565,5 +644,40 @@ mod tests {
         assert_eq!(stack.place([900.0, 300.0], [160.0, 36.0], 8), 0.0, "clear of them all");
         stack.clear();
         assert_eq!(stack.place([520.0, 310.0], [160.0, 36.0], 8), 0.0);
+    }
+
+    #[test]
+    fn a_body_is_outlined_in_slices_along_its_length() {
+        let eye = Eye::new([0.0, 0.0, 10.0], [0.0; 3], [0.0, 1.0, 0.0], 1.0, [1600.0, 900.0]);
+        // A long low body to the left, a neck up at its right end.
+        let joints = [[-3.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.1, 1.0, 0.0], [0.1, 2.0, 0.0]];
+        let bones = [[joints[0], joints[1]], [joints[1], joints[2]], [joints[2], joints[3]]];
+        let mut into = [[0.0; 4]; 3];
+        assert_eq!(eye.outline(&bones, 0.2, &mut into), 3);
+        let on = |p: [f32; 3]| eye.project(p).unwrap().0;
+        let holds = |r: &[f32; 4], [x, y]: [f32; 2]| x > r[0] && x < r[2] && y > r[1] && y < r[3];
+        assert!(!into.iter().any(|r| holds(r, on([-2.5, 1.5, 0.0]))), "over its back: {into:?}");
+        for along in joints.into_iter().chain([[-2.2, 0.0, 0.0], [-1.0, 0.0, 0.0]]) {
+            assert!(into.iter().any(|r| holds(r, on(along))), "{along:?} in {into:?}");
+        }
+        // A tail out of the picture past its edge: cut over what of it shows.
+        let tail = [[[-3.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [60.0, 20.0, 0.0]], [[60.0, 20.0, 0.0], [60.0, -90.0, 0.0]]];
+        let held = eye.outline(&tail, 0.2, &mut into);
+        assert!(into[..held].iter().any(|r| holds(r, on([6.0, 2.0, 0.0]))), "{into:?}");
+        assert!(!into[..held].iter().any(|r| holds(r, on([6.0, -1.5, 0.0]))), "under it is free: {into:?}");
+        assert_eq!(eye.outline(&[], 0.2, &mut into), 0);
+        assert_eq!(eye.outline(&[[[0.0, 0.0, 30.0]; 2]], 0.2, &mut into), 0, "behind the eye");
+    }
+
+    #[test]
+    fn a_box_of_the_world_is_framed_where_it_is_drawn_and_cut_at_the_screens_edges() {
+        let eye = Eye::new([0.0, 0.0, 10.0], [0.0; 3], [0.0, 1.0, 0.0], 1.0, [1600.0, 900.0]);
+        let [x0, y0, x1, y1] = eye.frame([0.0; 3], [1.0, 2.0, 0.0]).unwrap();
+        let corner = eye.project([-1.0, 2.0, 0.0]).unwrap().0;
+        assert_eq!([x0, y0], corner, "its top left corner");
+        assert!((x0 + x1 - 1.0).abs() < 1e-5 && (y0 + y1 - 1.0).abs() < 1e-5, "about the middle");
+        assert_eq!(eye.frame([0.0; 3], [1.0, 100.0, 0.0]).unwrap()[1], 0.0);
+        assert_eq!(eye.frame([100.0, 0.0, 0.0], [1.0; 3]), None, "off the screen");
+        assert_eq!(eye.frame([0.0, 0.0, 20.0], [1.0; 3]), None, "behind it");
     }
 }

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use integra_math::random::Rng;
 
 use super::*;
+use crate::attention::Moment;
 use crate::{Quad, Sound, raster};
 use crate::quads::{FULL, bounds, grown, grown_about, rect_quad};
 
@@ -958,14 +959,15 @@ const LIVELY: &str = r##"{
     },
     "root": {"style": {"flex_direction": "column", "gap": 3}, "children": [
         {"id": "title", "kind": "text", "text": "{title}", "size": 20, "shadow": {"color": "#000"}},
-        {"id": "map", "style": {"position": "absolute", "right": 10, "top": 10, "width": 120, "height": 90}, "children": [
+        {"id": "map", "attention": "background", "style": {"position": "absolute", "right": 10, "top": 10, "width": 120, "height": 90}, "children": [
             {"id": "me", "fill": "#f00", "obstacle": "names", "translate": ["$me.x", "$me.y"], "style": {"position": "absolute", "width": 8, "height": 8}},
             {"id": "town", "kind": "text", "text": "Town", "size": 10, "style": {"position": "absolute"},
              "label": {"group": "names", "around": ["$town.x", "$town.y", 6], "optional": true}},
             {"id": "gate", "kind": "text", "text": "{gate}", "size": 10, "style": {"position": "absolute"},
              "label": {"group": "names", "around": ["$gate.x", 30, 6], "first": "$gate.first"}}
         ]},
-        {"id": "plate", "at": ["$plate.x", 0.5], "pivot": [0.5, 1], "fill": "#0008", "may_cover": ["middle"], "children": [
+        {"id": "plate", "surface": true, "attention": {"urgency": "vital", "may": {"dim": 0.3, "move": ["top", [40, -90]]}},
+         "at": ["$plate.x", 0.5], "pivot": [0.5, 1], "fill": "#0008", "may_cover": ["middle"], "children": [
             {"kind": "image", "image": "face", "rotate": "$plate.turn", "style": {"width": 16, "height": 16}, "radius": "full"},
             {"kind": "icon", "src": "p.svg", "slice": [4, 4, 4, 4], "style": {"width": 60, "height": 24}}
         ]},
@@ -973,7 +975,9 @@ const LIVELY: &str = r##"{
          "enter": {"from": [9, 0], "time": 0.05}},
         {"id": "twin", "opacity": "$twin.b", "present": "$twin.there", "fill": "#0ff", "style": {"width": 9, "height": 9},
          "enter": {"from": [9, 0], "time": 0.05}},
-        {"id": "rows", "opacity": "$rows", "fade": 0.05, "children": [
+        {"id": "rows", "surface": true, "attention": {"urgency": "useful", "for": "$gate", "may": {"shrink": 0.8, "dim": 0.6, "leave": true},
+            "rest": {"watch": ["$row.0.health"], "unless": "$row.1.lit", "after": 2, "to": 0.7}},
+         "opacity": "$rows", "fade": 0.05, "children": [
             {"use": "row", "args": {"n": "@{r}"}, "repeat": {"times": 9, "as": "r"}}
         ], "style": {"flex_direction": "column", "gap": 2}}
     ]}
@@ -1053,6 +1057,7 @@ fn what_is_kept_is_what_would_be_painted_afresh() {
         (0..200).for_each(|_| stir(&mut bound, &mut r));
         let (mut stood, mut quads) = (0, 0);
         let mut screen = (900.0, 500.0);
+        let (mut moment, mut clear) = (Moment::CALM, [[0.0; 4]; 2]);
         for frame in 0..500 {
             // Bursts of change, and lulls long enough for everything to come to rest.
             let stirs = if frame / 40 % 2 == 0 { r.below(3) } else { 0 };
@@ -1062,8 +1067,20 @@ fn what_is_kept_is_what_would_be_painted_afresh() {
                 screen = [(900.0, 500.0), (640.0, 750.0), (1300.0, 700.0)][r.below(3) as usize];
             }
             (0..stirs + 20 * turned as u32).for_each(|_| stir(&mut bound, &mut r));
+            // The foe goes about, and the moment and its light change now and then.
+            if stirs > 0 {
+                let from = [r.unit(), r.unit()];
+                clear[r.below(2) as usize] = [from[0], from[1], from[0] + r.range(0.0, 0.4), from[1] + r.range(0.0, 0.4)];
+                if r.below(8) == 0 {
+                    let tension = r.below(4) as f32 / 3.0;
+                    moment = Moment { tension, light: r.unit(), about: ["", "Gate"][r.below(2) as usize], ..moment };
+                }
+            }
             let mut values = Values::new();
             bound.iter().for_each(|(name, value)| values.set(name, value.clone()));
+            for ui in [&mut kept, &mut afresh] {
+                ui.attend(&Moment { clear: &clear, ..moment }, dt, &mut values);
+            }
             let handed = (r.below(90) == 0).then(|| face(r.below(255) as u8, 8 + 8 * r.below(2)));
             for ui in [&mut kept, &mut afresh] {
                 if let Some(face) = &handed {

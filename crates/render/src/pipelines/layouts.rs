@@ -89,8 +89,12 @@ pub(crate) fn view_b_entries(tier: Tier, variant: Variant) -> Vec<wgpu::BindGrou
         // Where the grass is burnt (`Burns`): blades are placed by it, in the vertex stage alone,
         // so it takes none of the fragment stage's textures (`scan_entries`).
         Some(wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX, ..texture_entry(5, float) }),
-        // What is overhead (`weather`): the shelter map.
-        variant.shelter.then(|| texture_entry(6, wgpu::TextureSampleType::Depth)),
+        // What is overhead (`weather`): the shelter map, read in the vertex stage too, where a drop
+        // landing finds the ground (weather.wgsl).
+        variant.shelter.then(|| wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+            ..texture_entry(6, wgpu::TextureSampleType::Depth)
+        }),
         // The weathering table (dress.wgsl), the decals round the camera (decals.wgsl, `High`).
         Some(wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::FRAGMENT, ..uniform_entry(7, false) }),
         (tier >= Tier::High)
@@ -213,6 +217,7 @@ pub(crate) fn create_layouts(device: &wgpu::Device, tier: Tier) -> Layouts {
         layered: layout("layered surface maps", &scan_entries(true)),
         clouds: (tier >= Tier::High).then(|| [clouds::layout(device), clouds::march_layout(device)]),
         vfx: crate::vfx::layout(device),
+        trails: crate::trails::layout(device),
         distortion: (tier >= Tier::High).then(|| std::sync::Arc::new(crate::distortion::layouts(device))),
         soft_half: std::sync::Arc::new(crate::soft_half::layouts(device)),
         volumes: (tier >= Tier::High).then(|| std::sync::Arc::new(crate::volume::layouts(device))),

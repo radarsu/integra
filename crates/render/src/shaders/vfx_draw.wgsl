@@ -76,17 +76,26 @@ fn fs_sprite(in: SpriteOut) -> @location(0) vec4<f32> {
     // Lit from the six ways by the sun, the local lights and the sky.
     var reflected = vec3<f32>(0.0);
     if (in.tint_lit.a > 0.0) {
-        let r = pow(a.r, 2.2);
-        let tp = pow(a.g, 2.2);
-        let l = pow(a.b, 2.2);
-        let b = pow(c.r, 2.2);
-        let front = (r + tp + l + b) * 0.25;
+        let baked = pow(vec4<f32>(a.rgb, c.r), vec4<f32>(2.2));
+        let front = dot(baked, vec4<f32>(0.25));
+        // Light scatters about inside gas: some of what falls on one side of it comes out of every
+        // other, more the thinner it is. So its shaded folds are dim rather than black, and its thin
+        // edges as bright as the light round them, never a dark rim.
+        let thin = 1.0 - a.a;
+        let six = mix(baked, vec4<f32>(front * 1.08), 0.22 + 0.5 * thin);
+        let r = six.x;
+        let tp = six.y;
+        let l = six.z;
+        let b = six.w;
         // Light through it from behind: as much as it is thin, and as much as it is smoke that
         // light reaches at all (its lightmaps' mean). A flame has opacity but dark lightmaps: it
         // is not lit as smoke from behind.
         let back = (1.0 - a.a * 0.85) * front;
         let sun_way = normalize(in.sun.xyz + vec3<f32>(0.0, 0.0, 1e-5));
-        var light = scene.sun_color.rgb * in.sun.w * vfx_six(sun_way, r, tp, l, b, front, back);
+        // Towards the light, its thin parts shine: light bent only a little on its way through.
+        let past = max(-sun_way.z, 0.0);
+        let shine = front * thin * past * past * past * 1.8;
+        var light = scene.sun_color.rgb * in.sun.w * (vfx_six(sun_way, r, tp, l, b, front, back) + shine);
         let way = in.local_way.xyz;
         if (dot(way, way) > 1e-8) {
             light = light + in.local_light.rgb * PI * vfx_six(normalize(way), r, tp, l, b, front, back);
@@ -116,7 +125,8 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
     let to_eye = normalize(in.to_eye.xyz);
     let facing = dot(n, to_eye);
     let m = vfx_tables.materials[min(in.material, VFX_MATERIALS - 1u)];
-    let s = vfx_material(in.material, in.uv.xy, in.uv.z, 1.0 - abs(facing), in.color, in.uv.w, vfx_mesh_surface(in));
+    let color = vec4<f32>(in.color.rgb, in.color.a * vfx_torn(in.uv.x, in.uv.y, in.torn));
+    let s = vfx_material(in.material, in.uv.xy, in.uv.z, 1.0 - abs(facing), color, in.uv.w, vfx_mesh_surface(in));
     // A one-sided material shows only the side turned towards the eye.
     var cover = soft_fade(in.clip.xy, in.normal.w, in.to_eye.w);
     if ((vfx_flags(m) & VFX_ONE_SIDED) != 0u && facing < 0.0) {

@@ -349,6 +349,7 @@ pub fn schema() -> Value {
             "duration": { "type": "number", "exclusiveMinimum": 0, "description": "How long it plays, seconds. Absent: as long as whoever plays it keeps it (an aura)." },
             "size": { "type": "number", "exclusiveMinimum": 0, "description": "The size it is authored at, metres (a shot's half width, a burst's reach): whoever plays it scales it by the size it plays it for over this. Absent: 1." },
             "part": { "type": "boolean", "description": "Made to be used by other effects (`use`): listed as a part in the catalogue. Otherwise an effect like any other." },
+            "hides": { "type": "boolean", "description": "Meant to hide whoever stands in it: a smoke grenade, a veil, what a body goes up in. `preview` finds fault with any other effect that covers a fighter for longer than a flash (`covers-body`)." },
             "params": {
                 "type": "object",
                 "description": "What a `use` of it may set by `with`: name to default, or to { \"default\": value, \"about\": \"what it is for\" }.",

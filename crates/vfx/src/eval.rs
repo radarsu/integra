@@ -279,6 +279,7 @@ impl Output {
             sim: self.sims.frame(),
             decals: &self.decals,
             shattered: &[],
+            trails: integra_render::TrailFrame::NONE,
         }
     }
 
@@ -481,7 +482,7 @@ pub fn play(library: &Library, instance: &Instance, quality: Quality, out: &mut 
         }
         match &layer.what {
             What::Sprites(_) => {}
-            What::Ribbon(r) => ribbon(instance, effect, layer, r, &basis, &placed, out),
+            What::Ribbon(r) => ribbon(instance, effect, layer, r, quality, &basis, &placed, out),
             What::Mesh(m) => mesh(instance, effect, layer, m, &basis, &placed, out),
             What::Light(l) => light(instance, effect, layer, l, &placed, out),
             What::Fog(f) => fog(instance, effect, layer, f, &placed, out),
@@ -872,11 +873,8 @@ pub(crate) fn draw(e: &Emitter, placed: &Placed, keep: f32, h: &dyn Fn(u64) -> f
     match e.look {
         Look::Trail => {}
         Look::Book { book, frames, looped, ramp, liquid } => {
-            let frame = match e.frames {
-                Frames::Life if looped => u * frames as f32,
-                Frames::Life => u * (frames - 1) as f32,
-                Frames::Rate(fps) => h(21) * if looped { frames as f32 } else { 0.0 } + a * fps,
-            };
+            let (fps, from, span) = frames_played(e, frames, looped);
+            let frame = from + if fps < 0.0 { u * span } else { h(21) * span + a * fps };
             let mut sprite = VfxSprite::new(book, p, size)
                 .with_frame(frame)
                 .with_tint(color)
@@ -942,6 +940,24 @@ pub(crate) fn draw(e: &Emitter, placed: &Placed, keep: f32, h: &dyn Fn(u64) -> f
                 fx.kind |= EffectSprite::FLAT;
             }
             out.effects.push(fx);
+        }
+    }
+}
+
+/// How an emitter `e` plays a book of `frames`: its frames a second (negative: over a particle's life),
+/// the first one a particle may start at (over a life: `Texture::opens`), and how many a random start is
+/// spread over (over a life: how many it plays). A film (a puff, a burst) held to a slow rate is not played through but drifted
+/// in: each particle starts somewhere in its developed middle, never on its first frames, which are
+/// one small round body for all of them.
+pub(crate) fn frames_played(e: &Emitter, frames: u32, looped: bool) -> (f32, f32, f32) {
+    let n = frames as f32;
+    match e.frames {
+        Frames::Life(_) if looped => (-1.0, 0.0, n),
+        Frames::Life(opens) => (-1.0, opens * n, (1.0 - opens) * n - 1.0),
+        Frames::Rate(fps) if looped => (fps, 0.0, n),
+        Frames::Rate(fps) => {
+            let played = fps * e.life.most;
+            if played > 0.5 * n { (fps, 0.0, 0.0) } else { (fps, 0.3 * n, (0.8 * n - 0.3 * n - played).max(0.0)) }
         }
     }
 }
@@ -1095,10 +1111,7 @@ fn emitter(
     };
     let switches = [(e.surface, VfxEmitter::SURFACE), (e.attached, VfxEmitter::ATTACHED), (e.flat, VfxEmitter::FLAT)];
     let flags = switches.iter().filter(|(on, _)| *on).fold(shape | kind, |f, (_, bit)| f | bit);
-    let (fps, frame_span) = match e.frames {
-        Frames::Life => (-1.0, if look.looped { look.frames as f32 } else { (look.frames - 1) as f32 }),
-        Frames::Rate(fps) => (fps, if look.looped { look.frames as f32 } else { 0.0 }),
-    };
+    let (fps, frame_from, frame_span) = frames_played(e, look.frames, look.looped);
     let (newest, rates) = rates.unwrap_or((0, 0));
     // Its smoke's albedo at its birth and its death (a flipbook's colour is no more: the library).
     let colors = &placed.values.colors;
@@ -1147,12 +1160,13 @@ fn emitter(
         ramp: look.ramp as f32,
         fps,
         frame_span,
+        frame_from,
         curves,
         path,
         path_span,
         curl: [e.curl[0] * s, e.curl[1] * s],
         curl_evolve: e.curl[2],
-        pad: [0; 3],
+        pad: [0; 2],
     };
     // At most `most` drawn, the newest: the cut past the candidate drawing the last of them.
     if e.most > 0 {
@@ -1183,11 +1197,13 @@ fn fading(r: &Ribbon) -> f32 {
     if r.source.spans() { 0.1 } else { r.length.clamp(0.02, 0.2) }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ribbon(
     instance: &Instance,
     effect: &Effect,
     layer: &Layer,
     r: &Ribbon,
+    quality: Quality,
     basis: &[[f32; 3]; 3],
     placed: &Placed,
     out: &mut Output,
@@ -1213,7 +1229,8 @@ fn ribbon(
         None => instance.target.unwrap_or(add(instance.origin, scale(basis[2], r.length * s))),
     };
     if r.source == RibbonSource::Arc {
-        arc(instance, r, (from, to), s, u_scale, fade, (material, normal, color), out);
+        let core = r.channel.and_then(|channel| out.material(channel));
+        arc(instance, layer, r, quality, (from, to), s, fade, (material, core, color), out);
         return;
     }
     let speed = length(instance.velocity);
@@ -1222,7 +1239,7 @@ fn ribbon(
     for k in 0..=n {
         let along = k as f32 / n as f32;
         let (position, u) = match r.source {
-            RibbonSource::Line | RibbonSource::Arc => {
+            RibbonSource::Line => {
                 (integra_math::vec::lerp(from, to, along), along * integra_math::vec::distance(from, to) * u_scale)
             }
             _ => {
@@ -1267,95 +1284,206 @@ fn ribbon(
     }
 }
 
-/// Jagged noise along a line: -1..1 at `x`, straight between its kinks one apart, finer kinks
-/// half as far and half as big on top, and a slow wander under them. The same for the same
-/// `seed` and `salt`.
-fn jagged(x: f32, seed: u64, salt: u64) -> f32 {
-    let kinks = |x: f32, octave: u64| {
-        let i = x.floor();
-        let at = |i: f32| hash(seed, salt + octave, i as i64 as u64) * 2.0 - 1.0;
-        let (a, b) = (at(i), at(i + 1.0));
-        a + (b - a) * (x - i)
-    };
-    (kinks(x * 0.31 + 7.3, 0) * 1.1 + kinks(x, 1) + kinks(x * 2.03 + 3.1, 2) * 0.5 + kinks(x * 4.1 + 5.7, 3) * 0.25) / 2.0
+/// How a bolt struck `speed` times a second goes, `clock` seconds after its layer began: which
+/// stroke it is on, and how bright that has it (0..1). Each stroke flares and dies away before the next,
+/// the first the brightest; after the last of `strikes` (0: they never end) nothing strikes again and
+/// what is left is the channel's afterimage. Not struck (`speed` 0): steady.
+fn stroke(seed: u64, clock: f32, speed: f32, strikes: u32) -> (u64, f32) {
+    if speed <= 0.0 {
+        return (0, 1.0);
+    }
+    let x = (clock * speed).max(0.0);
+    let last = if strikes > 0 { strikes as f32 - 1.0 } else { f32::INFINITY };
+    let roll = x.floor().min(last);
+    let strength = if roll < 1.0 { 1.0 } else { 0.5 + 0.5 * hash(seed, 71, roll as u64) };
+    (roll as u64, strength * (AFTERIMAGE + (1.0 - AFTERIMAGE) * (-3.2 * (x - roll)).exp()))
 }
 
-/// An arc (lightning): from `from` to `to`, strayed sideways by jagged noise in two axes (the
-/// ribbon's `amplitude` metres, its kinks `wavelength` metres apart, pinned at both ends), forks
-/// leaving it at an angle. Its shape is rolled from the instance's seed, the ribbon's `phase` and
-/// which roll this is (`speed` a second: the same roll, the same bolt), and from nothing else: two
-/// arcs of an effect with one phase are one shape (a white core and the glow round it), and arcs
-/// that should differ are given phases apart.
-/// `ends` are where it runs from and to; `look` its material, the normal it lies on (none: facing
-/// the eye) and its colour.
+/// What a stroke leaves of its light once it has died away: the channel still faintly aglow.
+const AFTERIMAGE: f32 = 0.08;
+
+/// The randomness of a bolt's shape: what stays from stroke to stroke (`kept`: a return stroke runs
+/// down the channel the first one opened) and what each stroke changes of it (`rolled`).
+#[derive(Clone, Copy)]
+struct Grain {
+    kept: u64,
+    rolled: u64,
+}
+
+/// `from` to `to` as current runs, laid onto the end of `points`: broken at its middle and pushed
+/// aside, then each half likewise, and so on, so its kinks come at every size and at uneven
+/// distances and both its ends are exactly where they are said to be. It strays about
+/// `amplitude` metres over stretches longer than a few kinks of `wavelength`, as much less over
+/// shorter ones. `level`: sideways only, hardly up or down (along the ground). `salt`: which channel
+/// of the bolt. Returns how many pieces it is in.
+fn channel(
+    points: &mut Vec<RibbonPoint>,
+    (from, to): ([f32; 3], [f32; 3]),
+    (amplitude, wavelength): (f32, f32),
+    level: bool,
+    most: u32,
+    grain: Grain,
+    salt: u64,
+) -> usize {
+    let span = integra_math::vec::distance(from, to);
+    let levels = ((4.0 * span / wavelength).max(1.0).log2().ceil() as u32).clamp(2, most);
+    let n = 1usize << levels;
+    let start = points.len();
+    let blank = RibbonPoint { position: from, width: 0.0, color: [0.0; 4], u: 0.0 };
+    points.resize(start + n + 1, blank);
+    points[start + n].position = to;
+    for l in 0..levels {
+        let step = n >> l;
+        for i in (step / 2..n).step_by(step) {
+            let (a, b) = (points[start + i - step / 2].position, points[start + i + step / 2].position);
+            let way = sub(b, a);
+            let long = length(way);
+            let side = if level { normalize_or(cross([0.0, 1.0, 0.0], way), [1.0, 0.0, 0.0]) } else { integra_math::vec::perpendicular(normalize_or(way, [0.0, 1.0, 0.0])) };
+            let other = normalize_or(cross(way, side), [0.0, 1.0, 0.0]);
+            // Its broad run is the channel's own, its fine kinks each stroke's.
+            let broad = (long / wavelength - 0.8).clamp(0.0, 1.0);
+            let roll = |k: u64| {
+                let at = |seed: u64| hash(seed, salt * 4 + k, i as u64) * 2.0 - 1.0;
+                at(grain.kept) * broad * 0.9 + at(grain.rolled) * (1.0 - 0.75 * broad)
+            };
+            let reach = (amplitude * (long / (3.0 * wavelength)).min(1.0)).min(0.3 * long);
+            let up = if level { 0.12 } else { 1.0 };
+            let middle = integra_math::vec::lerp(a, b, 0.5 + 0.17 * roll(0));
+            points[start + i].position = add(middle, add(scale(side, roll(1) * reach), scale(other, roll(2) * reach * up)));
+        }
+    }
+    n
+}
+
+/// Lightning, or any current: from `from` to exactly `to`, a hair-thin white-hot channel
+/// ([`channel`]) in the light round it, `branches` forks leaving it, most of them short, some
+/// forking again, each thinning to nothing. Nothing is filled in between: the light is a strip of
+/// its own that falls off from the channel's line. Struck `speed` times a second ([`stroke`]), each
+/// stroke down the same channel but for its fine kinks. Its shape is rolled from the instance's
+/// seed and the ribbon's `phase` alone. `glow` and `core`: the materials its light and its channel
+/// are drawn with. `quality`: how fine its kinks go and how much of it forks (the channel itself is
+/// always there, from end to end).
 #[allow(clippy::too_many_arguments)]
 fn arc(
     instance: &Instance,
+    layer: &Layer,
     r: &Ribbon,
+    quality: Quality,
     (from, to): ([f32; 3], [f32; 3]),
     s: f32,
-    u_scale: f32,
     fade: f32,
-    (material, normal, color): (u32, [f32; 3], [f32; 3]),
+    (glow, core, color): (u32, Option<u32>, [f32; 3]),
     out: &mut Output,
 ) {
     let span = integra_math::vec::distance(from, to);
     if span <= 1e-4 {
         return;
     }
-    let roll = if r.speed > 0.0 { (instance.age * r.speed).floor() as u64 } else { 0 };
-    let seed = instance.seed ^ roll.wrapping_mul(0xD6E8_FEB8_6659_FD93) ^ ((r.phase.to_bits() as u64) << 20);
-    let along_line = scale(sub(to, from), 1.0 / span);
-    let side = integra_math::vec::perpendicular(along_line);
-    let other = cross(along_line, side);
-    let wavelength = r.wavelength * s;
-    let amplitude = r.amplitude * s;
-    // Where the bolt is `t` (0..1) of the way: its line, strayed, pinned at both ends.
-    let bolt = |t: f32| {
-        let pinned = (t * 6.0).min((1.0 - t) * 6.0).clamp(0.0, 1.0);
-        let x = t * span / wavelength;
-        let stray = add(scale(side, jagged(x, seed, 1)), scale(other, jagged(x, seed, 2)));
-        add(integra_math::vec::lerp(from, to, t), scale(stray, amplitude * pinned))
-    };
-    let n = r.segments as usize;
-    let start = out.points.len();
-    for k in 0..=n {
-        let t = k as f32 / n as f32;
-        out.points.push(RibbonPoint {
-            position: bolt(t),
-            width: r.width.at(t) * s,
-            color: [color[0], color[1], color[2], (r.alpha.at(t) * fade).clamp(0.0, 1.0)],
-            u: t * span * u_scale,
-        });
-    }
-    out.ribbons.push((start..out.points.len(), material, normal));
-    // Forks: each leaves the bolt somewhere along it, at an angle, for a share of its length,
-    // thinner and dimmer, tapering to its tip.
-    let pieces = (n / 3).max(4);
-    for b in 0..r.branches as u64 {
-        let h = |k: u64| hash(seed, 80 + k, b);
-        let leaves = 0.12 + 0.63 * h(0);
-        let root = bolt(leaves);
-        let angle = (20.0 + 35.0 * h(1)).to_radians();
-        let around = h(2) * std::f32::consts::TAU;
-        let out_of = add(scale(side, around.cos()), scale(other, around.sin()));
-        let heading = add(scale(along_line, angle.cos()), scale(out_of, angle.sin()));
-        let reach = span * (0.14 + 0.3 * h(3)) * (1.0 - leaves * 0.5);
-        let (fork_side, fork_other) = (integra_math::vec::perpendicular(heading), cross(heading, integra_math::vec::perpendicular(heading)));
-        let start = out.points.len();
-        for k in 0..=pieces {
-            let t = k as f32 / pieces as f32;
-            let x = t * reach / wavelength;
-            let stray = add(scale(fork_side, jagged(x, seed, 90 + b * 2)), scale(fork_other, jagged(x, seed, 91 + b * 2)));
-            let position = add(add(root, scale(heading, reach * t)), scale(stray, amplitude * 0.6 * (t * 4.0).min(1.0)));
-            out.points.push(RibbonPoint {
-                position,
-                width: r.width.at(leaves) * s * 0.55 * (1.0 - 0.8 * t),
-                color: [color[0], color[1], color[2], (r.alpha.at(leaves) * fade * 0.6 * (1.0 - t).sqrt()).clamp(0.0, 1.0)],
-                u: (leaves * span + t * reach) * u_scale,
-            });
+    let (roll, flare) = stroke(instance.seed, instance.age - layer.start, r.speed, r.strikes);
+    let kept = instance.seed ^ ((r.phase.to_bits() as u64) << 20);
+    let grain = Grain { kept, rolled: kept ^ (roll + 1).wrapping_mul(0xD6E8_FEB8_6659_FD93) };
+    let kink = (r.amplitude * s, r.wavelength * s);
+    let bright = fade * flare;
+    // White-hot while it is struck, its glow's own colour as it cools.
+    let heat = (flare * 1.4).min(1.0) * 0.88;
+    let hot = integra_math::vec::lerp(color, [1.0; 3], heat);
+    let paint = |c: [f32; 3], a: f32| [c[0], c[1], c[2], a.clamp(0.0, 1.0)];
+    // A strip's points `n` pieces from `start` on, dressed as the channel `thick` metres wide.
+    let dress = |points: &mut [RibbonPoint], salt: u64, wide: &dyn Fn(f32) -> f32, there: &dyn Fn(f32) -> f32| {
+        let n = points.len() - 1;
+        for (k, p) in points.iter_mut().enumerate() {
+            let t = k as f32 / n as f32;
+            // No part of it as thick or as bright as the next.
+            let own = hash(grain.rolled, 60 + salt, k as u64);
+            p.width = wide(t) * (0.65 + 0.7 * own);
+            p.color = paint(hot, there(t) * (0.75 + 0.25 * own));
         }
-        out.ribbons.push((start..out.points.len(), material, normal));
+    };
+    // The light round a channel at `points`: along its run with the kinks smoothed out, so its strip
+    // never folds over itself.
+    let lit = |points: &mut Vec<RibbonPoint>, start: usize, n: usize, every: usize, wide: &dyn Fn(f32) -> f32, there: &dyn Fn(f32) -> f32| {
+        let first = points.len();
+        for j in 0..=n / every {
+            let i = j * every;
+            let t = i as f32 / n as f32;
+            let reach = if i == 0 || i == n { 0 } else { (every / 2 + 1).min(i).min(n - i) };
+            let (mut sum, mut weight) = ([0.0; 3], 0.0);
+            for k in i - reach..=i + reach {
+                let w = 1.0 + reach as f32 - k.abs_diff(i) as f32;
+                (sum, weight) = (add(sum, scale(points[start + k].position, w)), weight + w);
+            }
+            points.push(RibbonPoint { position: scale(sum, 1.0 / weight), width: wide(t), color: paint(color, there(t)), u: t });
+        }
+        first..points.len()
+    };
+    // The levels its channel and its forks are broken to, how many forks, and whether they fork again.
+    let (fine, fine_forks, forks, again) = match quality {
+        Quality::Low => (4, 2, 1, false),
+        Quality::Medium => (5, 3, 2, false),
+        Quality::High | Quality::Max => (6, 4, u32::MAX, true),
+    };
+    let start = out.points.len();
+    let n = channel(&mut out.points, (from, to), kink, r.flat, fine, grain, 0);
+    if let Some([intensity, radius]) = r.light {
+        // Struck as it is (with "Reduce flashing", held that share as far from its average, as any
+        // light's bursts are), from a little short of where it strikes: what it strikes is lit from
+        // above, not from within.
+        let struck = match out.reduce_flashing {
+            None => flare,
+            Some(left) => {
+                let clock = instance.age - layer.start;
+                let lit = |k: usize| match clock + STEADY * (k as f32 / (STEADY_SAMPLES - 1) as f32 - 0.5) {
+                    before if before < 0.0 => 0.0,
+                    t => stroke(instance.seed, t, r.speed, r.strikes).1,
+                };
+                let average = (0..STEADY_SAMPLES).map(lit).sum::<f32>() / STEADY_SAMPLES as f32;
+                average + (flare - average) * left
+            }
+        };
+        let intensity = intensity * struck * fade;
+        if intensity > 0.0 {
+            let position = integra_math::vec::lerp(to, from, 0.1);
+            out.lights.push(PointLight { position, radius: radius * s, color, intensity });
+        }
+    }
+    let there = |t: f32| r.alpha.at(t) * bright;
+    let ends = |range: std::ops::Range<usize>, material: u32| (range, material, [0.0; 3]);
+    let strip = lit(&mut out.points, start, n, (n / 16).max(2), &|t| r.width.at(t) * s, &there);
+    out.ribbons.push(ends(strip, glow));
+    let Some(core) = core else { return };
+    let thick = r.core * s;
+    dress(&mut out.points[start..=start + n], 0, &|t| r.width.at(t) * thick, &there);
+    out.ribbons.push(ends(start..start + n + 1, core));
+    // Forks: what the first stroke tries on its way down, dim once the channel is open.
+    let line = scale(sub(to, from), 1.0 / span);
+    let tried = if r.strikes > 0 && roll > 0 { 0.35 } else { 0.8 };
+    for b in 0..r.branches.min(forks) as u64 {
+        let h = |k: u64| hash(kept, 80 + k, b);
+        let at = (((0.06 + 0.76 * h(0)) * n as f32) as usize).clamp(1, n - 1);
+        let leaves = at as f32 / n as f32;
+        // Most of them short, few long.
+        let reach = span * (0.05 + 0.42 * h(3) * h(3)) * (1.0 - 0.6 * leaves);
+        let (mut root, mut heading, mut reach) = (start + at, line, reach);
+        let (wide, dim) = (r.width.at(leaves), r.alpha.at(leaves) * bright * tried);
+        for again in 0..1 + (again && reach > 2.0 * kink.1) as u64 {
+            let g = |k: u64| hash(kept, 90 + k + 10 * again, b);
+            let side = if r.flat { normalize_or(cross([0.0, 1.0, 0.0], heading), [1.0, 0.0, 0.0]) } else { integra_math::vec::perpendicular(heading) };
+            let around = if r.flat { if g(1) < 0.5 { 0.0 } else { std::f32::consts::PI } } else { g(1) * std::f32::consts::TAU };
+            let off = add(scale(side, around.cos()), scale(cross(heading, side), around.sin()));
+            let angle = (16.0 + 34.0 * g(2)).to_radians();
+            heading = normalize_or(add(scale(heading, angle.cos()), scale(off, angle.sin())), line);
+            let from = out.points[root].position;
+            let end = add(from, scale(heading, reach));
+            let first = out.points.len();
+            let m = channel(&mut out.points, (from, end), (kink.0 * 0.6, kink.1 * 0.8), r.flat, fine_forks, grain, 10 + b * 2 + again);
+            let small = 0.6 / (1.0 + again as f32);
+            let strip = lit(&mut out.points, first, m, (m / 4).max(1), &|t| wide * s * small * (1.0 - 0.8 * t), &|t| dim * small * (1.0 - t));
+            out.ribbons.push(ends(strip, glow));
+            dress(&mut out.points[first..=first + m], 1 + b * 2 + again, &|t| wide * thick * small * (1.0 - 0.85 * t), &|t| dim * (1.0 - t).sqrt());
+            out.ribbons.push(ends(first..first + m + 1, core));
+            // It forks again from its middle, half as far.
+            (root, reach) = (first + m / 2, reach * 0.45);
+        }
     }
 }
 

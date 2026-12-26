@@ -193,8 +193,7 @@ fn hair_fragment(in: VertexOut) -> HairShaded {
     let depth = -(view.view * vec4<f32>(in.world, 1.0)).z;
     let ao = screen_ao(in.clip.xy, depth);
     let shadow = sun_shadow(in.world, geometric, depth);
-    let facing = abs(dot(geometric, normalize(view.eye.xyz - in.world)));
-    let color = hit_flash(shade_hair(s, in.world, ao, shadow), facing);
+    let color = shade_hair(s, in.world, ao, shadow) + own_light(s.base, geometric, in.world, s.occlusion * ao, HAIR_SHEEN);
     var out: HairShaded;
     out.color = encode_hdr(apply_fog(color, in.world));
     out.coverage = coverage;

@@ -918,6 +918,18 @@ struct Gathered {
     way: vec3<f32>,
 };
 
+// The lamps' light a soft thing scatters back (`Gathered::light`): all of it up to
+// `SOFT_LAMPS_EVEN`, then ever less, never past `SOFT_LAMPS_MOST`. A light in the midst of smoke
+// is spread through its depth, so a flash inside a cloud shows its folds and never a white blot.
+const SOFT_LAMPS_EVEN: f32 = 1.0;
+const SOFT_LAMPS_MOST: f32 = 3.0;
+fn soft_lamps(light: vec3<f32>) -> vec3<f32> {
+    let bright = max(light.r, max(light.g, light.b));
+    let over = max(bright - SOFT_LAMPS_EVEN, 0.0);
+    let room = SOFT_LAMPS_MOST - SOFT_LAMPS_EVEN;
+    return light * ((min(bright, SOFT_LAMPS_EVEN) + room * (1.0 - exp(-over / room))) / max(bright, 1e-4));
+}
+
 // One more light, `a`, gathered into `g` (its brightness summed into `total`).
 fn gather(g: Gathered, total: ptr<function, f32>, a: LightAt) -> Gathered {
     let bright = dot(a.irradiance, vec3<f32>(0.2126, 0.7152, 0.0722));

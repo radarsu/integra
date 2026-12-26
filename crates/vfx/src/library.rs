@@ -46,6 +46,8 @@ pub struct Texture {
     /// emitters' `ramp` and `glow` draw.
     pub emissive: bool,
     pub fps: f32,
+    /// How far into it a layer that plays it over its life opens it (`TextureFile::opens`).
+    pub opens: f32,
     pub channels: Vec<String>,
 }
 
@@ -82,6 +84,9 @@ pub struct Effect {
     pub layers: Vec<Layer>,
     /// Whether it is made to be used by other effects (its file's `part`).
     pub part: bool,
+    /// Whether it is meant to hide whoever stands in it (its file's `hides`: a smoke grenade, a veil,
+    /// what a body goes up in): `integra vfx preview` finds fault with any other that does.
+    pub hides: bool,
     /// What a `use` of it may set, with its defaults.
     pub params: Vec<Param>,
     /// The effects it uses, each once (those they use among them).
@@ -324,7 +329,8 @@ pub enum Look {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Frames {
-    Life,
+    /// Over a particle's life, a film from this far into it (0..1: `Texture::opens`).
+    Life(f32),
     Rate(f32),
 }
 
@@ -443,6 +449,9 @@ pub enum RibbonSource {
     Arc,
 }
 
+/// How broken a `band` is where it does not say.
+const BROKEN: f32 = 0.6;
+
 impl RibbonSource {
     /// Whether it runs from the origin to somewhere (a line, an arc) rather than along where the
     /// origin was.
@@ -470,8 +479,24 @@ pub struct Ribbon {
     pub color: Paint,
     pub u_scale: f32,
     pub flat: bool,
+    /// How many strokes of an arc there are (0: as many as its window holds).
+    pub strikes: u32,
+    /// What it shows: an arc's glow.
     pub material: VfxMaterial,
+    /// What an arc's channel is drawn with (None: a glow alone), and how wide it is, a share of its
+    /// `width`.
+    pub channel: Option<VfxMaterial>,
+    pub core: f32,
+    /// The light an arc throws: how bright at 1 m, how far (metres).
+    pub light: Option<[f32; 2]>,
 }
+
+/// An arc drawn as nothing is said of it: its channel's share of its width, how bright its glow and
+/// its channel are, and how tightly the glow falls off from the channel.
+const ARC_CORE: f32 = 0.05;
+const ARC_GLOW: f32 = 0.75;
+const ARC_HEAT: f32 = 7.0;
+const ARC_TIGHT: f32 = 45.0;
 
 #[derive(Clone, Debug)]
 pub struct MeshLayer {
@@ -667,7 +692,7 @@ pub const RIBBON_SOURCES: [Named; 5] = [
     ("wave", "that path swaying side to side (`amplitude`, `wavelength`, `speed`) and rising and dipping (`rise`): a serpent"),
     ("helix", "that path coiled round (`amplitude`, `wavelength`, `speed`)"),
     ("line", "straight from the layer's place to the target (or `to`, or `length` metres along forward): a beam"),
-    ("arc", "to the target as lightning goes: jagged (`amplitude`, `wavelength`), re-rolled `speed` times a second, with `branches` forks"),
+    ("arc", "to the target as lightning goes: jagged (`amplitude`, `wavelength`), struck `speed` times a second (`strikes` in all, then its afterimage), with `branches` forks: a white-hot channel (`core`, `heat`) in a glow as wide as its `width`; it takes no material"),
 ];
 
 /// A mesh layer's shapes (its `shape`), each with the four numbers its `params` are when the
@@ -681,7 +706,7 @@ pub const MESH_SHAPES: [(Named, VfxShape, [f32; 4]); 7] = [
         [1.0, 0.0, 0.0, 0.0],
     ),
     (
-        ("band", "a flat ring or arc round y: u round it, v across it. params: [the share of a turn it spans (1: whole), its inner radius, the angle it starts at (radians)]"),
+        ("band", "a flat ring or arc round y: u round it, v across it. params: [the share of a turn it spans (1: whole), its inner radius, the angle it starts at (radians)]. `broken` unless it says not"),
         VfxShape::Band,
         [1.0, 0.8, 0.0, 0.0],
     ),
@@ -798,6 +823,9 @@ impl Library {
                 if file.layers.len() != 2 || file.frames == 0 || file.frames > file.cols * file.rows {
                     return Err("a flipbook is two layers of cols × rows frames".into());
                 }
+                if !(0.0..1.0).contains(&file.opens) || (file.looped && file.opens > 0.0) {
+                    return Err("a film `opens` somewhere in 0..1 of itself, a loop at its start".into());
+                }
                 if books.len() >= integra_render::MAX_VFX_BOOKS {
                     return Err(format!("more than {} vfx flipbooks", integra_render::MAX_VFX_BOOKS));
                 }
@@ -810,6 +838,7 @@ impl Library {
                     pivot: file.pivot,
                     looped: file.looped,
                     liquid: file.kind == "liquid",
+                    one_way: file.one_way,
                 });
                 Some(books.len() as u32 - 1)
             }
@@ -818,7 +847,7 @@ impl Library {
         };
         // Water gives off no light of its own: a ramp and a glow draw nothing on it.
         let emissive = file.emissive && file.kind != "liquid";
-        Ok(Texture { name: name.to_string(), about: file.about, layer, files: file.layers, book, emissive, fps: file.fps, channels: file.channels })
+        Ok(Texture { name: name.to_string(), about: file.about, layer, files: file.layers, book, emissive, fps: file.fps, opens: file.opens, channels: file.channels })
     }
 
     /// The effect named `name`, if the library holds it.
@@ -1070,6 +1099,7 @@ impl Library {
             size,
             layers,
             part: expanded.part,
+            hides: expanded.hides,
             params: expanded.params,
             uses: expanded.uses,
             inputs: expanded.inputs,
@@ -1190,10 +1220,14 @@ impl Library {
             },
             Some(v) => Direction::Frame(serde_json::from_value(v.clone()).map_err(|e| format!("direction: {e}"))?),
         };
+        let opens = match &e.book {
+            Some(book) => self.texture(book)?.opens,
+            None => 0.0,
+        };
         let frames = match e.frames {
-            FramesFile::Life => Frames::Life,
+            FramesFile::Life => Frames::Life(opens),
             FramesFile::Rate(r) => Frames::Rate(r),
-            FramesFile::Named(s) if s == "life" => Frames::Life,
+            FramesFile::Named(s) if s == "life" => Frames::Life(opens),
             FramesFile::Named(s) => return Err(format!("frames `{s}`: \"life\" or a rate")),
         };
         if e.curl[0] > 0.0 && !(e.curl[1] > 0.0) {
@@ -1270,6 +1304,24 @@ impl Library {
         if r.rise.is_some() && source != RibbonSource::Wave {
             return Err("only a `wave` has a `rise`".into());
         }
+        let arc = source == RibbonSource::Arc;
+        if !arc && (r.strikes > 0 || r.core.is_some() || r.heat.is_some() || r.light.is_some()) {
+            return Err("only an `arc` has `strikes`, a `core`, a `heat` and a `light`".into());
+        }
+        let heat = r.heat.unwrap_or(1.0);
+        let core = r.core.unwrap_or(ARC_CORE);
+        if !(0.0..=1.0).contains(&core) || !(heat >= 0.0) {
+            return Err("its `core` is a share, 0..1, and its `heat` 0 or more".into());
+        }
+        let material = match (arc, &r.material) {
+            (true, None) if r.distort.is_none() => VfxMaterial::plain(ARC_GLOW * heat).falling_off(ARC_TIGHT),
+            (true, _) => {
+                return Err("an `arc` is light and nothing else: it takes no `material` and no `distort` (its `color`, `width`, `core` and `heat` are its look)".into());
+            }
+            (false, Some(material)) => self.material(material, r.distort)?,
+            (false, None) => return Err("it has no `material`: only an `arc` needs none".into()),
+        };
+        let channel = (arc && core > 0.0).then(|| VfxMaterial::plain(ARC_HEAT * heat).with_shape(1.0, 0.0, 0.0).with_opacity(0.5));
         if r.to.is_some() && !source.spans() {
             return Err("only a `line` or an `arc` runs `to` somewhere".into());
         }
@@ -1290,7 +1342,11 @@ impl Library {
             color: paint(&r.color, inputs)?,
             u_scale: r.u_scale,
             flat: r.flat,
-            material: self.material(&r.material, r.distort)?,
+            strikes: r.strikes,
+            material,
+            channel,
+            core,
+            light: r.light,
         })
     }
 
@@ -1298,9 +1354,17 @@ impl Library {
         let Some(&(_, shape, params)) = MESH_SHAPES.iter().find(|(named, ..)| named.0 == m.shape) else {
             return Err(unknown("mesh shape", &m.shape, MESH_SHAPES.iter().map(|(named, ..)| named.0)));
         };
+        let mut params = m.params.unwrap_or(params);
+        params[3] = match (shape, m.broken) {
+            (VfxShape::Band, broken) => broken.unwrap_or(BROKEN),
+            (VfxShape::Tube | VfxShape::Sphere | VfxShape::Dome, broken) => broken.unwrap_or(0.0),
+            (_, None) => 0.0,
+            (_, Some(_)) => return Err("only a `band`, a `tube`, a `sphere` and a `dome` are `broken`".into()),
+        }
+        .clamp(0.0, 1.0);
         Ok(MeshLayer {
             shape,
-            params: m.params.unwrap_or(params),
+            params,
             scale: m.scale,
             dimensions: m.dimensions,
             rotation: m.rotation.map(f32::to_radians),

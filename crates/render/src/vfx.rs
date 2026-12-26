@@ -179,6 +179,9 @@ pub struct VfxBook {
     /// foam and motion), shaded by its normal (the sky and the sun reflected, a fresnel, a body tinted by
     /// its thickness, foam lit over it) rather than by six-way lightmaps.
     pub liquid: bool,
+    /// Whether its frames read one way alone (a wave breaking to the right): its sprites are drawn as
+    /// they are, where any other book's are mirrored and leaned at random so that no two are alike.
+    pub one_way: bool,
 }
 
 /// A frame's VFX ([`Vfx::NONE`] for none).
@@ -211,6 +214,9 @@ pub struct Vfx<'a> {
     /// Objects broken into pieces of themselves, each piece flying, landing and fading as its
     /// launch says ([`Shattered`](crate::Shattered), shatter.rs): every tier, every pass.
     pub shattered: &'a [crate::Shattered],
+    /// What blades leave in the air they cut (`trails.rs`), as [`Trails::build`](crate::Trails::build)
+    /// gives it: every tier.
+    pub trails: crate::TrailFrame<'a>,
 }
 
 impl Vfx<'_> {
@@ -227,6 +233,7 @@ impl Vfx<'_> {
             sim: crate::vfx_sim::VfxSimFrame::NONE,
             decals: &[],
             shattered: &[],
+            trails: crate::TrailFrame::NONE,
         };
 
     /// Nothing to draw.
@@ -240,6 +247,7 @@ impl Vfx<'_> {
             && self.sim.layers.is_empty()
             && self.decals.is_empty()
             && self.shattered.is_empty()
+            && self.trails.is_empty()
     }
 }
 
@@ -260,7 +268,7 @@ const NO_SLOT: f32 = -1.0;
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Tables {
     /// Per book: (cols, rows, frames, motion scale), (pivot x, pivot y, A's slot, flags: 1 looped,
-    /// 2 liquid), (B's slot, unused).
+    /// 2 liquid, 4 one way), (B's slot, unused).
     books: [[f32; 4]; MAX_BOOKS * BOOK_ROWS],
     /// The frame's materials, `main.x` and `tiling.z` slots.
     materials: [VfxMaterial; MAX_MATERIALS],

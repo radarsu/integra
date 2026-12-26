@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
+use crate::attention::{self, Facing, Now, Stance};
 use crate::doc::{self, Color, Document, Kind, Leave, NodeSpec, Radius, SoundOn};
 use crate::quads::{bounds, grown};
 use crate::text::Font;
@@ -89,11 +90,54 @@ pub(super) struct Above {
     restart: bool,
     /// The keep-clear zones they may cover.
     allowed: u64,
+    fit: Fit,
+    /// One of them is a `surface`, and how bright what lies on it is drawn, of its own colours.
+    on_surface: bool,
+    bright: f32,
+}
+
+/// How what one of them shrinks (its `attention`) is drawn: `size` times as large as it is laid out,
+/// and this far on from there, where it is and where it lands.
+#[derive(Clone, Copy)]
+struct Fit {
+    size: f32,
+    by: [f32; 2],
+    landed: [f32; 2],
 }
 
 impl Default for Above {
     fn default() -> Above {
-        Above { origin: [0.0; 2], landed: [0.0; 2], opacity: 1.0, shown: 1.0, restart: false, allowed: 0 }
+        Above {
+            origin: [0.0; 2],
+            landed: [0.0; 2],
+            opacity: 1.0,
+            shown: 1.0,
+            restart: false,
+            allowed: 0,
+            fit: Fit { size: 1.0, by: [0.0; 2], landed: [0.0; 2] },
+            on_surface: false,
+            bright: 1.0,
+        }
+    }
+}
+
+impl Fit {
+    /// Within this, shrunk to `size` about the point `about` has it (and `landed`, where it lands).
+    fn shrunk(&self, size: f32, about: [f32; 2], landed: [f32; 2]) -> Fit {
+        let on = |by: [f32; 2], about: [f32; 2]| [0, 1].map(|i| by[i] + self.size * about[i] * (1.0 - size));
+        Fit { size: self.size * size, by: on(self.by, about), landed: on(self.landed, landed) }
+    }
+
+    fn of([x, y, w, h]: [f32; 4], size: f32, by: [f32; 2]) -> [f32; 4] {
+        [x * size + by[0], y * size + by[1], w * size, h * size]
+    }
+
+    fn quad(&self, quad: &mut Quad) {
+        quad.rect = Fit::of(quad.rect, self.size, self.by);
+        let [radius, border, ring, feather] = quad.shape;
+        // An edge stays a pixel soft.
+        let soft = (feather * self.size).max(feather.min(1.0));
+        quad.shape = [radius * self.size, border * self.size, ring * self.size, soft];
     }
 }
 
@@ -101,8 +145,8 @@ impl Above {
     /// Whether what is painted within the two is painted alike: to the bit, and nothing starts over.
     fn same(&self, other: &Above) -> bool {
         let bits = |a: &Above| {
-            let [ox, oy, lx, ly] = [a.origin[0], a.origin[1], a.landed[0], a.landed[1]].map(f32::to_bits);
-            [ox, oy, lx, ly, a.opacity.to_bits(), a.shown.to_bits()]
+            let ([ox, oy], [lx, ly], Fit { size, by: [bx, by], landed: [mx, my] }) = (a.origin, a.landed, a.fit);
+            [ox, oy, lx, ly, a.opacity, a.shown, size, bx, by, mx, my, a.bright].map(f32::to_bits)
         };
         !self.restart && !other.restart && bits(self) == bits(other)
     }
@@ -125,6 +169,9 @@ pub(super) struct Painter<'a> {
     /// Where this frame's labels go, placed before anything is painted (none: the document has
     /// no labels).
     pub labels: Option<&'a mut Labels>,
+    /// The moment, and how each node with an `attention` stands in it ([`attention`]).
+    pub now: Option<Now<'a>>,
+    pub stances: &'a mut [attention::State],
     pub quads: &'a mut Quads,
     /// The quads of the piece or the spine being painted.
     pub fresh: Vec<Quad>,
@@ -213,11 +260,17 @@ impl<'a> Painter<'a> {
         spine.quads = self.quads.put(last, &self.fresh);
         spine.shown = self.frame;
         let Some(under) = under else { return };
+        let (node, from) = (spine.node, spine.quads.start);
         for part in 0..spine.parts.len() {
             match kept.spines[i].parts[part] {
                 Part::Spine(under_it) => self.spine(kept, under_it, &under),
                 Part::Piece(piece) => kept.told |= self.piece(&mut kept.pieces[piece], &under),
             }
+        }
+        if let Some(tag) = &self.doc.nodes[node].spec.attention {
+            let Above { origin, opacity, fit, .. } = under;
+            let at = [0, 1].map(|i| origin[i] * fit.size + fit.by[i]);
+            self.stances[tag.ordinal].drew(at, fit.size, opacity, &self.quads.all()[from..]);
         }
     }
 
@@ -258,14 +311,18 @@ impl<'a> Painter<'a> {
     /// Paint node `at` and what is under it.
     fn tree(&mut self, at: usize, above: &Above) {
         let Some(under) = self.node(at, above) else { return };
+        let node = &self.doc.nodes[at];
+        // What is under a text is not laid out.
+        let end = if node.text.is_some() { at } else { node.end };
         let mut child = at + 1;
-        while child < self.doc.nodes[at].end {
+        while child < end {
             self.tree(child, &under);
             child = self.doc.nodes[child].end;
         }
     }
 
-    /// Paint node `at`: what is under it is painted within what is returned (none: nothing is).
+    /// Paint node `at`: what is under it is painted within what is returned (none: it is not in the
+    /// layout, nor is anything under it).
     fn node(&mut self, at: usize, above: &Above) -> Option<Above> {
         let node = &self.doc.nodes[at];
         let spec = &node.spec;
@@ -292,9 +349,21 @@ impl<'a> Painter<'a> {
         }
         let left_out = label.is_some_and(|spot| spot.out);
 
+        let state = &self.state[node.state];
+        let restart = above.restart || (state.seen && read.reset != state.reset);
+        // How it stands in the moment: moved to another place, dimmed, shrunk or gone. Hidden or
+        // starting over, it is at once as the moment has it.
+        let anew = restart || (above.shown * read.target).max(state.opacity) <= SEEN;
+        let stance = self.stance(spec, landed, anew);
+        if let Some(Stance { moved, .. }) = stance {
+            for at in [&mut rect, &mut landed] {
+                at[0] += moved[0];
+                at[1] += moved[1];
+            }
+        }
+
         let state = &mut self.state[node.state];
         state.placed = placed;
-        let restart = above.restart || (state.seen && read.reset != state.reset);
         if !state.seen || restart {
             state.start_over(&read);
         }
@@ -318,8 +387,12 @@ impl<'a> Painter<'a> {
             1.0
         };
         let filled = entrance.moved.min(1.0);
-        let opacity =
-            if left_out { 0.0 } else { above.opacity * state.opacity * pulse * entrance.faded * (1.0 - gone) };
+        let attended = stance.map_or(1.0, |stance| stance.opacity);
+        let opacity = if left_out {
+            0.0
+        } else {
+            above.opacity * state.opacity * pulse * entrance.faded * (1.0 - gone) * attended
+        };
         // Hidden and faded out: nothing it does shows, and an entrance starts over when it does.
         let hidden = above.opacity * state.opacity == 0.0;
         self.rests &= present
@@ -353,6 +426,20 @@ impl<'a> Painter<'a> {
             rect[1] += leave.to[1] * gone * gone * self.scale;
         }
 
+        // Shrunk with everything under it, about the point of it that stays put.
+        let fit = match stance {
+            Some(Stance { scale, toward, .. }) if scale < 1.0 => {
+                let about = |[x, y, w, h]: [f32; 4]| [x + w * toward[0], y + h * toward[1]];
+                above.fit.shrunk(scale, about(rect), about(landed))
+            }
+            _ => above.fit,
+        };
+        // One surface on another is the one sheet.
+        let bright = match &self.now {
+            Some(now) if spec.surface && !above.on_surface => now.bright,
+            _ => above.bright,
+        };
+
         let allowed = above.allowed | node.may_cover;
         let before = self.fresh.len();
         if opacity > SEEN {
@@ -367,18 +454,47 @@ impl<'a> Painter<'a> {
             };
             self.check_placement(&node.key, drawn, allowed);
         }
-        if let Some(name) = &spec.id {
-            self.reports.report(name, landed, opacity);
+        if fit.size != 1.0 {
+            self.fresh[before..].iter_mut().for_each(|quad| fit.quad(quad));
         }
-        // What is under a text is not laid out.
-        node.text.is_none().then_some(Above {
+        if bright != 1.0 {
+            for quad in &mut self.fresh[before..] {
+                for color in [&mut quad.color, &mut quad.color_bottom, &mut quad.border_color] {
+                    color[..3].iter_mut().for_each(|c| *c *= bright);
+                }
+            }
+        }
+        if let Some(name) = &spec.id {
+            self.reports.report(name, Fit::of(landed, fit.size, fit.landed), opacity);
+        }
+        Some(Above {
             origin: [rect[0], rect[1]],
             landed: [landed[0], landed[1]],
             opacity,
             shown,
             restart,
             allowed,
+            fit,
+            on_surface: above.on_surface || spec.surface,
+            bright,
         })
+    }
+
+    /// How a node of `spec`, laid out at `rect`, stands in the moment (none: it has no
+    /// `attention`); `anew`, with nothing of how it stood before.
+    fn stance(&mut self, spec: &NodeSpec, rect: [f32; 4], anew: bool) -> Option<Stance> {
+        let (tag, now) = (spec.attention.as_ref()?, self.now.as_ref()?);
+        let facing = Facing {
+            policy: &self.doc.attention,
+            now,
+            values: self.values,
+            viewport: self.viewport,
+            scale: self.scale,
+            frame: self.frame,
+            dt: self.dt,
+            anew,
+        };
+        Some(self.stances[tag.ordinal].stand(tag, rect, &facing))
     }
 
     fn read(&mut self, spec: &NodeSpec) -> Read {

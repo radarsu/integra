@@ -47,13 +47,16 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   and layers, each a window of its life (its curves over it read once, or with a `period` over
   that many seconds again and again), a role, and one of seven kinds: **sprites** (an emitter: a
   burst, a rate, so many a metre travelled; of flipbook frames or the renderer's procedural
-  sprites; moving in closed form: velocity, gravity, drag, orbit, attraction, turbulence; size,
-  alpha, colour, glow and erosion over each one's life; riding with the origin or left where
-  spawned; held by the effect or living out its life; a procedural sprite may draw a **trail**,
+  sprites, a film played over a life from as far in as its texture `opens`, half of a book's sprites
+  mirrored and each leaned its own way unless the texture reads `one_way`; moving in closed
+  form: velocity, gravity, drag, orbit, attraction, turbulence; size, alpha, colour, glow and
+  erosion over each one's life; riding with the origin or left where spawned; held by the effect or living out its life; a procedural sprite may draw a **trail**,
   a ribbon along its own past path), a **ribbon** (along where the origin was, swaying, coiling
-  round it, straight to its target, or an **arc**: lightning, jagged, re-rolled and forked), a
-  **mesh** (a parametric shape placed in the effect's frame), **debris** (real meshes thrown out:
-  below), a **light**, a **fog** (a body of
+  round it, straight to its target, or an **arc**: lightning between two points, below), a
+  **mesh** (a parametric shape placed in the effect's frame, a band, tube, sphere or dome as
+  `broken` as its layer says: torn open, uneven, its edge wandering inward, by the instance's seed,
+  so no front is a circle drawn with a compass; a band is 0.6 broken unless
+  told not to be), **debris** (real meshes thrown out: below), a **light**, a **fog** (a body of
   glowing or dark fog where volumetric light is on, its stand-in elsewhere), a **volume** (a ball,
   a column, a cone of breath or a ring of gas marched through per pixel:
   `integra_render::VfxVolume`; its shape, smoke, fire, noise and flow, and its form: `cool`,
@@ -67,6 +70,18 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   laid `even`ly (a golden spiral turned by the seed: a firework's stars); a record (below) holds the
   first six at random, so one through a box, along a path or laid evenly, as one on a body, is
   expanded on the CPU.
+- **An arc** (`eval.rs`, `arc`) is a whole bolt from two points and a seed: it starts at the layer's
+  `offset` and lands on exactly its `to` (or the instance's target). Its channel is broken at its middle and pushed aside, then
+  each half likewise, so its kinks come at every size (`wavelength` the broadest, `amplitude` how
+  far) and both ends stay where they were put; its forks are its own (`branches`, most of them short, each thinner than what it left; below `High` its kinks are coarser and at most two are drawn, one at `Low`), and it is struck
+  `strikes` times, `speed` a second: every stroke runs down the same channel but for its fine kinks, flares in a
+  frame and dies away (`stroke`), then a faint afterimage of the last stands for the rest of the
+  window (`AFTERIMAGE`). It is drawn as two ribbons: the `core`, white-hot and a twentieth of a
+  `width` across, and round it a glow `width` wide that falls off with the square of the
+  distance, in the layer's colour, with nothing filled in between; a ribbon is never thinner than
+  what a pixel can hold (it dims instead), so a far channel does not break into dashes. It lights the
+  scene by itself (`light`: intensity, radius) a little short of where it strikes, with every stroke. It takes no
+  material.
 - **Inputs** (`crates/vfx/src/inputs.rs`). What a player hands an instance as it plays it, for its
   file to read (`Instance::inputs`, `Inputs`: values by name, at most `MOST_INPUTS`): an effect
   declares each (`"inputs": { "tint": { "default": "#fff" }, "progress": { "default": 0, "range":
@@ -86,6 +101,14 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   `drag` carries them towards that air. Drag towards air moving at `w` is gravity of `drag * w`
   more (`eval::gravity`), so the closed form, a flipbook record and a simulation all carry it
   exactly, with no field of the record's own; with no drag it is not felt.
+- **What soft particles do with light** (`particles.wgsl`, `vfx_draw.wgsl`, `effects.wgsl`).
+  Smoke, dust and steam scatter the scene's light: it comes through where they are thin and is lost
+  in their folds, so no puff has a dark rim. A lamp in their midst is spread through their depth
+  (`soft_lamps`: all of it up to `SOFT_LAMPS_EVEN`, never past `SOFT_LAMPS_MOST`), so a flash
+  inside a cloud shows the cloud. A glow hides what is behind it only as it outshines it, so a body
+  reads through a flash and a dim one never greys sunlit ground; a spark, thinner than a pixel,
+  fills more of it the hotter it is, so sparks are seen by day. Of the air's bend, water and whole
+  lenses keep all of theirs; hazes, ribbons and torn fronts saturate softly (`VFX_AIR_BENDS`).
 - **Debris** (`crates/vfx/src/debris.rs`, `crates/render/src/vfx_mesh.rs`). Mesh particles: the
   library's scanned pieces of stone and wood (`data/vfx/debris/<name>.json`, each naming a scan GLB,
   1 m across, made by `scripts/assets/scans.py debris`), each thrown on a ballistic arc with drag,
@@ -263,7 +286,7 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   data alone, each finding with a stable code, its layer and what to change: roles (`no-gameplay`,
   `all-gameplay`, `gameplay-heavy`), fire with no light, a flash that is a ball of haze, a picket
   fence of sprites alike, sprites that pop out (`pop-out`, the measured finding's code too),
-  smoke like dirt, a flipbook past its ramp, a flight's heart left behind, lives and windows past
+  smoke like dirt, what makes an effect look stamped (`perfect-circle`: a whole ring or shell thrown outward; `beads`: sparks alike thrown abreast or strung along a line; `held-bolt`: a stroke that stands, or strikes on and on; `flood`: a light that turns the ground its colour far past the effect), a flipbook past its ramp, a flight's heart left behind, lives and windows past
   the duration, trails too many and too fine (or past a quarter of the ribbon budget spare), wind with no drag to feel it, additive ribbons adding up to peach, a volume or a fog with no
   stand-in (`volume-no-stand-in`, `fog-no-stand-in`), fields the engine never reads for what the
   layer shows (`ignored-field`), curves over a window that never ends with no `period`
@@ -411,7 +434,10 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   drop, flicker, a faint tail. These become findings beside the static ones (`source`: `static`
   or `measured`): `empty`, `whiteout`, `pink-fire`, `pop-out`, `long-tail`, `hard-edge`,
   `cut-by-frame`, `grain`, `lost-on-bright`, `lost-on-dark`, `size-mismatch`, and across qualities
-  `quality-drift`. One raised alike at several qualities is said once, as severely as the most
+  `quality-drift`; and what makes one look stamped or hides the fight: `outlined-puff` (its edge darker
+  than both what it covers and its own inside), `flood` (most of the picture pushed to one colour),
+  `covers-body` (the figure it plays on is hidden for longer than a blow takes to read; not asked of
+  an effect that says `"hides": true`, one meant to). One raised alike at several qualities is said once, as severely as the most
   severe of them (`quality`: where it is that severe; `milder`: where it is only a note). Every
   threshold is a documented constant with what it was calibrated on.
 - **The visual target, measured** (`crates/cli/src/vfx/beats.rs`, `look/beats.rs`). An effect's file

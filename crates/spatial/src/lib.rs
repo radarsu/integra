@@ -2,6 +2,7 @@
 //!
 //! Solids that stand ([`HullIndex`]: hulls, lines through them, what a region reaches), boxes
 //! that move ([`BodyIndex`]: what a region, a radius or a swept box reaches, kept as they move),
+//! creatures of a few parts ([`Compound`]: who stands in one and the way out, what strikes it)
 //! and planar candidate buckets ([`Grid`]). Every query answers in a fixed order (ascending
 //! slots or insertion order), the same on every target.
 use integra_kernel::math::{Aabb, Vec3};
@@ -9,6 +10,7 @@ use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 
 mod bodies;
+pub mod compound;
 pub mod history;
 pub mod hull;
 pub mod reach;
@@ -18,6 +20,7 @@ mod slabs;
 use slabs::{Bounds4, Slabs};
 
 pub use bodies::BodyIndex;
+pub use compound::{Compound, Extent, Frame, Part, Upright};
 pub use history::History;
 pub use hull::{Contact, Face, Hull, Plane, Probe};
 pub use reach::{Band, Candidate, Occluder, Open, Reach, Side, Targets};

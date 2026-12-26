@@ -21,6 +21,7 @@ mod skinning;
 mod steady;
 mod tags;
 mod temporal;
+mod trails;
 mod vertices;
 mod wind;
 

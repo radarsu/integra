@@ -58,10 +58,16 @@
 //! it, measured at its real laid-out size (a text's own width), else where it covers least. An
 //! `optional` label with no room is left out, and its [`NodeReport`] says so with opacity 0.
 //!
+//! **Attention.** An interface that knows when to get out of the way: each element says how much it
+//! matters and what it may do (wait, dim, shrink, move, leave), the program says how tense the
+//! moment is, how bright the scene, and what of the picture must stay clear ([`attention`],
+//! [`Ui::attend`]), and the document does the rest, eased.
+//!
 //! **Notices one at a time.** [`notices`] decides which of the notices a place of the screen may
 //! tell (a banner across the top, a slip in a corner) is up, frame by frame, from what their
 //! sources set in the frame's values and a catalogue of how each is told (takeovers, news in turn,
-//! ambient), so sources never wait on or write over one another.
+//! ambient), so sources never wait on or write over one another, and keeps back what the moment is
+//! too tense for.
 //!
 //! **Figures.** A text hole writes a number as the figure it names (`{left:clock}`,
 //! `{price:compact}`, [`Figure`]): the spellings are `integra_math::figures`, the same a program
@@ -83,6 +89,7 @@
 //! lies that way, and a gamepad read into Back, a press and steps of the focus.
 
 mod atlas;
+pub mod attention;
 pub mod doc;
 pub mod focus;
 mod frame;

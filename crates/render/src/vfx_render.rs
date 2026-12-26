@@ -59,7 +59,7 @@ pub(crate) fn library_layers() -> (Vec<Vec<u8>>, Vec<VfxBook>, Vec<[[f32; 4]; VF
         }
     }
     let noise = vec![220u8; side * side * 4];
-    let book = VfxBook { layer: 0, cols: 2, rows: 2, frames: 4, motion_scale: 0.05, pivot: [0.5, 0.5], looped: true, liquid: false };
+    let book = VfxBook { layer: 0, cols: 2, rows: 2, frames: 4, motion_scale: 0.05, pivot: [0.5, 0.5], looped: true, liquid: false, one_way: false };
     let ramp = vfx_ramp(&[(0.0, [0.0; 3]), (0.5, [3.0, 0.8, 0.1]), (1.0, [6.0, 5.0, 3.0])]);
     (vec![a, b, noise], vec![book], vec![ramp])
 }
@@ -141,7 +141,7 @@ pub(crate) fn smoke_library() -> (u32, Vec<Vec<u8>>, Vec<VfxBook>, Vec<[[f32; 4]
             n[i..i + 4].copy_from_slice(&[billows, grain, rings, streaks].map(|c| (c.clamp(0.0, 1.0) * 255.0) as u8));
         }
     }
-    let book = VfxBook { layer: 0, cols: 4, rows: 4, frames: 16, motion_scale: 0.0, pivot: [0.5, 0.5], looped: false, liquid: false };
+    let book = VfxBook { layer: 0, cols: 4, rows: 4, frames: 16, motion_scale: 0.0, pivot: [0.5, 0.5], looped: false, liquid: false, one_way: false };
     let fire = vfx_ramp(&[(0.0, [0.0; 3]), (0.3, [1.2, 0.18, 0.02]), (0.7, [5.0, 1.6, 0.25]), (1.0, [9.0, 7.0, 4.0])]);
     (SIDE as u32, vec![a, b, n], vec![book], vec![fire])
 }
@@ -313,7 +313,7 @@ fn library_of_eight() -> (Vec<Vec<u8>>, Vec<VfxBook>, Vec<[[f32; 4]; VFX_RAMP_WI
         }
         layers.extend([a, b]);
         let layer = 2 * k as u32;
-        books.push(VfxBook { layer, cols: 2, rows: 2, frames: 4, motion_scale: 0.05, pivot: [0.5, 0.5], looped: true, liquid: false });
+        books.push(VfxBook { layer, cols: 2, rows: 2, frames: 4, motion_scale: 0.05, pivot: [0.5, 0.5], looped: true, liquid: false, one_way: false });
     }
     let (mut stripes, mut gradients) = (vec![0u8; side * side * 4], vec![0u8; side * side * 4]);
     for y in 0..side {
@@ -596,7 +596,7 @@ fn a_flame_is_not_lit_as_smoke_when_the_sun_is_behind_it() {
             b[i..i + 4].copy_from_slice(&[lit, glow, 128, 128]);
         }
     }
-    let book = VfxBook { layer: 0, cols: 2, rows: 2, frames: 2, motion_scale: 0.0, pivot: [0.5, 0.5], looped: false, liquid: false };
+    let book = VfxBook { layer: 0, cols: 2, rows: 2, frames: 2, motion_scale: 0.0, pivot: [0.5, 0.5], looped: false, liquid: false, one_way: false };
     let ramp = vfx_ramp(&[(0.0, [0.0; 3]), (0.5, [3.0, 0.8, 0.1]), (1.0, [6.0, 5.0, 3.0])]);
     let layers: [&[u8]; 2] = [&a, &b];
     renderer.upload_vfx(&VfxLibrary { size: 64, layers: VfxLayers::Rgba8(&layers), books: &[book], ramps: &[ramp] });
@@ -642,7 +642,7 @@ fn water_glints_where_it_faces_the_sun_and_foam_is_lit_white() {
             b[i..i + 4].copy_from_slice(&[foam, 0, 128, 128]);
         }
     }
-    let book = VfxBook { layer: 0, cols: 2, rows: 2, frames: 2, motion_scale: 0.0, pivot: [0.5, 0.5], looped: false, liquid: true };
+    let book = VfxBook { layer: 0, cols: 2, rows: 2, frames: 2, motion_scale: 0.0, pivot: [0.5, 0.5], looped: false, liquid: true, one_way: false };
     let ramp = vfx_ramp(&[(0.0, [0.0; 3]), (0.5, [3.0, 0.8, 0.1]), (1.0, [6.0, 5.0, 3.0])]);
     let layers: [&[u8]; 2] = [&a, &b];
     renderer.upload_vfx(&VfxLibrary { size: 64, layers: VfxLayers::Rgba8(&layers), books: &[book], ramps: &[ramp] });
@@ -737,6 +737,40 @@ pub(crate) fn differing(a: &[u8], b: &[u8], size: u32, [x0, y0, x1, y1]: [f32; 4
         }
     }
     n
+}
+
+/// Of a book whose light is all on its frames' right, some sprites are drawn mirrored, so that no two are
+/// alike; of one that reads one way alone, none is.
+#[test]
+fn a_book_is_mirrored_at_random_unless_it_reads_one_way() {
+    let Some(mut renderer) = renderer(SIZE, |_| {}) else { return };
+    let side = 64;
+    let (mut a, mut b) = (vec![0u8; side * side * 4], vec![0u8; side * side * 4]);
+    for (i, (a, b)) in a.chunks_exact_mut(4).zip(b.chunks_exact_mut(4)).enumerate() {
+        let there = if i % side % 32 >= 18 && i % side % 32 < 30 { 255 } else { 0 };
+        a.copy_from_slice(&[0, 0, 0, there]);
+        b.copy_from_slice(&[0, there, 128, 128]);
+    }
+    let ramp = vfx_ramp(&[(0.0, [0.0; 3]), (1.0, [2.0; 3])]);
+    let wall = [Instance::new([0.0, 1.0, -3.0], [8.0, 8.0, 0.05], [0.05, 0.05, 0.05]).with_pattern(Pattern::Plain, 1.0)];
+    let mut mirrored = |one_way: bool| {
+        let book = VfxBook { layer: 0, cols: 2, rows: 2, frames: 4, motion_scale: 0.0, pivot: [0.5, 0.5], looped: true, liquid: false, one_way };
+        let layers: [&[u8]; 2] = [&a, &b];
+        renderer.upload_vfx(&VfxLibrary { size: side as u32, layers: VfxLayers::Rgba8(&layers), books: &[book], ramps: &[ramp] });
+        (0..12)
+            .filter(|k| {
+                let sprites = [VfxSprite::new(0, [0.0, 1.0, 0.0], 0.8).with_glow(0, 1.0).with_seed(*k as f32 * 0.083).with_soft(0.0)];
+                let image = renderer
+                    .render_image(&frame(front_camera(), Lighting::daylight([0.4, 0.7, 0.6]), &wall, Vfx { sprites: &sprites, ..Vfx::NONE }))
+                    .expect("rendered");
+                let light = |x: u32| pixel(&image, SIZE, x, SIZE / 2)[1];
+                light(SIZE / 2 - SIZE / 7) > light(SIZE / 2 + SIZE / 7) + 20.0
+            })
+            .count()
+    };
+    let (any, one) = (mirrored(false), mirrored(true));
+    assert!((3..=9).contains(&any), "about half of them: {any} of 12");
+    assert_eq!(one, 0, "a wave breaks the way it was baked");
 }
 
 /// Heat rising over a fire, a shockwave's ring on the ground and a warp of chakra bend the

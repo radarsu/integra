@@ -2,7 +2,8 @@
 //! them, and the lists the scene shaders read them from.
 //!
 //! A frame hands the renderer two kinds ([`Effects`](crate::Effects)): [`PointLight`]s, plain
-//! and taken as they are (a spark, a flash of lightning), and [`Lamp`]s, lights that stay where
+//! and taken as they are (a spark, a flash of lightning) up to what the scene bears of them all
+//! together ([`EffectLight`](crate::EffectLight)), and [`Lamp`]s, lights that stay where
 //! they are (a paper lantern, a lit window, a brazier, a hearth seen through a door). A lamp has
 //! a shape ([`LampShape`]: bare, or a paper lantern's soft cookie: dark under its base, bright
 //! through its open top, faint bands of its ribs), may be a spot ([`Cone`]), flickers by its own
@@ -165,7 +166,9 @@ pub struct GpuLight {
     pub color: [f32; 4],
     /// xyz: a spot's direction; w: the cosine of its outer half-angle (-2: no cone).
     pub axis: [f32; 4],
-    /// x: 1 / (cos inner − cos outer); y: its hero shadow's tile (-1: none); zw: unused.
+    /// x: 1 / (cos inner − cos outer); y: its hero shadow's tile (-1: none); z: 1 for an effect's
+    /// light, held back by what the scene already holds (balance.rs `EffectLight`), 0 for a lamp;
+    /// w: unused.
     pub extra: [f32; 4],
 }
 
@@ -292,9 +295,9 @@ impl GpuLight {
             Some(cone) => {
                 let d = normalize_or_zero(cone.direction);
                 let (inner, outer) = (cone.inner.min(cone.outer).cos(), cone.outer.cos());
-                ([d[0], d[1], d[2], outer], [1.0 / (inner - outer).max(1e-3), -1.0, 0.0, 0.0])
+                ([d[0], d[1], d[2], outer], [1.0 / (inner - outer).max(1e-3), -1.0, f32::from(lamp.is_none()), 0.0])
             }
-            None => ([0.0, -1.0, 0.0, -2.0], [0.0, -1.0, 0.0, 0.0]),
+            None => ([0.0, -1.0, 0.0, -2.0], [0.0, -1.0, f32::from(lamp.is_none()), 0.0]),
         };
         let shape = match lamp.map_or(LampShape::Bare, |lamp| lamp.shape) {
             LampShape::Bare => 0.0,
@@ -895,6 +898,8 @@ pub(crate) struct Local {
     pub(crate) heroes: Vec<Hero>,
     /// What the frame shades with.
     pub(crate) shaded: Vec<GpuLight>,
+    /// The light the frame's scene lays on open ground (irradiance: balance.rs).
+    pub(crate) held: f32,
     pub(crate) stats: ClusterStats,
     /// With no local lights the shader skips cluster reads. Only signal the transition.
     empty: bool,
@@ -927,6 +932,7 @@ impl Local {
             steady: Steady::default(),
             heroes: Vec::new(),
             shaded: Vec::new(),
+            held: 0.0,
             stats: ClusterStats::default(),
             empty: true,
         }

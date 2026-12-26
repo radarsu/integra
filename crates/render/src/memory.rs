@@ -232,6 +232,7 @@ impl Renderer {
         self.effects.walk(&mut walk);
         self.vfx.walk(&mut walk);
         self.volumes.walk(&mut walk);
+        self.trails.walk(&mut walk);
         self.ui.walk(&mut walk);
         self.profiler.walk(&mut walk);
         walk.finish()

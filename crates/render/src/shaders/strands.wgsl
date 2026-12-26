@@ -168,7 +168,7 @@ fn strand_shade(in: StrandOut) -> vec3<f32> {
     // it gives only what shades the hair from elsewhere (the head, a band, other locks far
     // off); the hair's own depth is hair_self_shadow's.
     let shadow = sun_shadow(in.world + volume * (0.004 + (1.0 - depth) * 0.012), volume, view_depth);
-    return shade_hair(s, in.world, ao, shadow);
+    return shade_hair(s, in.world, ao, shadow) + own_light(s.base * s.sparkle, volume, in.world, s.occlusion * ao, HAIR_SHEEN);
 }
 
 // How opaque a fragment of the strand is: a strand under a third of a pixel wide covers part of
@@ -179,12 +179,9 @@ fn strand_opacity(in: StrandOut) -> f32 {
     return clamp(in.params.y * 3.0, 0.0, 1.0);
 }
 
-// A strand is a thin cylinder: under a hit flash it shows a facing between its core and its rim.
-const STRAND_FLASH_FACING: f32 = 0.5;
-
 @fragment
 fn fs_strand(in: StrandOut) -> @location(0) vec4<f32> {
-    let color = hit_flash(strand_shade(in), STRAND_FLASH_FACING);
+    let color = strand_shade(in);
     let alpha = strand_opacity(in);
     if (alpha <= 0.0 || model_dissolved(in.clip.xy)) {
         discard;
@@ -197,7 +194,7 @@ fn fs_strand_dithered(in: StrandOut) -> @location(0) vec4<f32> {
     if (strand_opacity(in) < hair_noise(in.clip.xy) * 0.9 + 0.05 || model_dissolved(in.clip.xy)) {
         discard;
     }
-    let color = hit_flash(strand_shade(in), STRAND_FLASH_FACING);
+    let color = strand_shade(in);
     return vec4<f32>(encode_hdr(apply_fog(color, in.world)).rgb, 1.0);
 }
 

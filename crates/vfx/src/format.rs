@@ -624,7 +624,7 @@ pub enum FramesFile {
 pub struct TrailFile {
     /// Seconds of its path it trails.
     pub length: f32,
-    /// How many pieces it is drawn in.
+    /// How many pieces it is drawn in (an arc's are as many as its kinks ask).
     #[serde(default = "eight")]
     pub segments: u32,
     /// Its width from its head (0) to its tail (1), a multiple of the particle's diameter.
@@ -659,7 +659,8 @@ fn tapering() -> Curve {
 pub struct RibbonFile {
     /// path (where the origin was over the last `length` seconds), wave (that path, swaying side
     /// to side: a serpent), helix (coiling round it), line (straight from the origin to the
-    /// target), arc (to the target as lightning goes: jagged, re-rolled, forked).
+    /// target), arc (to the target as lightning goes: a jagged white-hot channel in its glow, struck
+    /// again and again, forked).
     #[serde(default = "path")]
     pub source: String,
     /// Seconds of the path it trails; a line's or an arc's length, metres, where there is no
@@ -679,17 +680,33 @@ pub struct RibbonFile {
     /// A wave's or a helix's wavelength, metres along; the metres between an arc's kinks.
     #[serde(default = "one")]
     pub wavelength: f32,
-    /// How fast a wave or a helix travels, waves a second; how many times a second an arc is
-    /// re-rolled (0: it keeps its shape).
+    /// How fast a wave or a helix travels, waves a second; how many times a second an arc is struck,
+    /// each stroke flaring and dying away down the same channel but for its fine kinks (0: it holds,
+    /// steady). 8 to 14 for lightning.
     #[serde(default)]
     pub speed: f32,
     /// A wave's or a helix's phase (0..1, so ribbons alike sway apart); what an arc's shape is
     /// rolled from (arcs alike with phases apart differ).
     #[serde(default)]
     pub phase: f32,
-    /// How many thinner, dimmer forks leave an arc.
+    /// How many thinner, dimmer forks leave an arc: most of them short, the long ones forking again.
     #[serde(default)]
     pub branches: u32,
+    /// How many strokes of an arc there are (0: as many as its window holds): after the last,
+    /// what is left is its afterimage, faint, for its `fade` to end.
+    #[serde(default)]
+    pub strikes: u32,
+    /// How wide an arc's white-hot channel is, a share of its `width`, which is its glow's (0:
+    /// a glow alone).
+    #[serde(default)]
+    pub core: Option<f32>,
+    /// How bright an arc is, a multiple.
+    #[serde(default)]
+    pub heat: Option<f32>,
+    /// The light an arc throws on the scene, struck as it is and gone when it is: how bright at 1 m,
+    /// and the metres where it has faded. It hangs a little short of where the arc strikes.
+    #[serde(default)]
+    pub light: Option<[f32; 2]>,
     /// Where a line or an arc ends, metres in the effect's frame from its origin (a bolt from the
     /// sky: `offset` above, `to` the ground). Absent: the instance's target, or `length` metres
     /// along forward. A place, as `offset` is: an instance's scale and a `use`'s fitting move it,
@@ -712,10 +729,13 @@ pub struct RibbonFile {
     /// size, as its width is, so its pattern keeps its shape.
     #[serde(default = "one")]
     pub u_scale: f32,
-    /// Lying flat (facing up) rather than facing the eye.
+    /// Lying flat (facing up) rather than facing the eye. An arc: running over the ground, its kinks
+    /// sideways and hardly up or down (it still faces the eye).
     #[serde(default)]
     pub flat: bool,
-    pub material: MaterialFile,
+    /// What it shows. Every ribbon has one but an arc, which is light and nothing else.
+    #[serde(default)]
+    pub material: Option<MaterialFile>,
     /// A distortion: its material's amount bends what is behind it, this strength (as an
     /// emitter's `distort`, sized with the layer as that is); its ramp and light are not drawn.
     #[serde(default)]
@@ -774,6 +794,13 @@ pub struct MeshFile {
     /// How much of it there is over its window.
     #[serde(default)]
     pub alpha: Curve,
+    /// How broken it is (0: whole and even .. 1: shreds), a `band`, a `tube`, a `sphere` or a `dome`:
+    /// out of round, with stretches of it missing; a band's crest frays and its tail is long here and
+    /// gone there, a wall is torn along its top. No blast's front is a drawn circle or a ball of glass:
+    /// a band is whole (0) only where someone drew it (a seal, a mark), a sphere where it is a body (a
+    /// drop, an orb). Absent: 0.6 for a band, 0 for the rest.
+    #[serde(default)]
+    pub broken: Option<f32>,
     /// The share of its u drawn over its window: from, to.
     #[serde(default)]
     pub reveal: Option<[Curve; 2]>,
@@ -1137,6 +1164,14 @@ pub struct TextureFile {
     /// without (smoke alone) has nothing for a `ramp` to colour or a `glow` to brighten.
     #[serde(default = "yes")]
     pub emissive: bool,
+    /// How far into a film (0..1) a layer that plays it over its life opens it: past the first
+    /// frames of one that begins as a small hard-edged body, where the layer's own size grows it.
+    #[serde(default)]
+    pub opens: f32,
+    /// Whether its frames read one way alone (a wave breaking to the right, air blowing to the right):
+    /// its sprites are drawn as they are, where any other book's are mirrored and leaned at random.
+    #[serde(default)]
+    pub one_way: bool,
     #[serde(default)]
     pub motion_scale: f32,
     #[serde(default)]

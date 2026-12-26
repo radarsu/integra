@@ -78,6 +78,19 @@ fn local_shadow(light: LocalLight, world: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(1.0, lit * 0.25, smoothstep(0.0, 0.08, edge));
 }
 
+// The share let through of what effects' lights throw on a point (`effects`: their irradiance there,
+// each by its brightest channel, summed), given what its lamps throw there (balance.rs
+// `EffectLight`): together they add at most so many times the light the place holds, levelling
+// off into it, so one faint light is whole and a bright one or a crowd of them a wide soft pool.
+fn effect_share(lamps: f32, effects: f32) -> f32 {
+    let room = (scene.point_info.z + lamps) * scene.point_info.w;
+    return room / max(room + effects, 1e-6);
+}
+
+fn brightest(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b));
+}
+
 // Every local light's direct light on surface `s` at `world`, seen from direction `v`.
 fn point_lights(s: Surface, world: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     if (light_grid.size.w <= 0.0) {
@@ -87,14 +100,26 @@ fn point_lights(s: Surface, world: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     let at = word >> 8u;
     let count = word & 0xffu;
     var color = vec3<f32>(0.0);
+    var given = vec3<f32>(0.0);
+    var lamps = 0.0;
+    var effects = 0.0;
     for (var k = 0u; k < count; k = k + 1u) {
         let light = lights[light_clusters[at + k]];
         let a = light_at(light, world);
-        if (max(a.irradiance.r, max(a.irradiance.g, a.irradiance.b)) > 0.0 && !unlit_from(s, a.l)) {
-            color = color + direct_light(s, v, a.l, a.irradiance, local_shadow(light, world, s.geometric));
+        let bright = brightest(a.irradiance);
+        if (bright <= 0.0) {
+            continue;
+        }
+        let effect = light.extra.z > 0.5;
+        lamps = lamps + select(bright, 0.0, effect);
+        effects = effects + select(0.0, bright, effect);
+        if (!unlit_from(s, a.l)) {
+            let c = direct_light(s, v, a.l, a.irradiance, local_shadow(light, world, s.geometric));
+            color = color + select(c, vec3<f32>(0.0), effect);
+            given = given + select(vec3<f32>(0.0), c, effect);
         }
     }
-    return color;
+    return color + given * effect_share(lamps, effects);
 }
 
 // Diffuse irradiance / π from every local light at `world` on a surface facing `n` (wrapped a
@@ -107,12 +132,21 @@ fn point_diffuse(world: vec3<f32>, n: vec3<f32>, wrap: f32) -> vec3<f32> {
     let at = word >> 8u;
     let count = word & 0xffu;
     var light = vec3<f32>(0.0);
+    var given = vec3<f32>(0.0);
+    var lamps = 0.0;
+    var effects = 0.0;
     for (var k = 0u; k < count; k = k + 1u) {
-        let a = light_at(lights[light_clusters[at + k]], world);
+        let l = lights[light_clusters[at + k]];
+        let a = light_at(l, world);
+        let effect = l.extra.z > 0.5;
         let n_l = clamp((dot(n, a.l) + wrap) / (1.0 + wrap), 0.0, 1.0);
-        light = light + a.irradiance * n_l;
+        let bright = brightest(a.irradiance);
+        lamps = lamps + select(bright, 0.0, effect);
+        effects = effects + select(0.0, bright, effect);
+        light = light + select(a.irradiance * n_l, vec3<f32>(0.0), effect);
+        given = given + select(vec3<f32>(0.0), a.irradiance * n_l, effect);
     }
-    return light / PI;
+    return (light + given * effect_share(lamps, effects)) / PI;
 }
 
 // Every local light at `world` gathered as one (`Gathered`), unshadowed: once a vertex, for soft
@@ -125,11 +159,27 @@ fn point_gathered(world: vec3<f32>) -> Gathered {
     let at = word >> 8u;
     let count = word & 0xffu;
     var g = Gathered(vec3<f32>(0.0), vec3<f32>(0.0));
+    var given = Gathered(vec3<f32>(0.0), vec3<f32>(0.0));
     var total = 0.0;
+    var given_total = 0.0;
+    var lamps = 0.0;
+    var effects = 0.0;
     for (var k = 0u; k < count; k = k + 1u) {
-        g = gather(g, &total, light_at(lights[light_clusters[at + k]], world));
+        let l = lights[light_clusters[at + k]];
+        let a = light_at(l, world);
+        if (l.extra.z > 0.5) {
+            effects = effects + brightest(a.irradiance);
+            given = gather(given, &given_total, a);
+        } else {
+            lamps = lamps + brightest(a.irradiance);
+            g = gather(g, &total, a);
+        }
     }
-    return Gathered(g.light / PI, g.way / max(total, 1e-6));
+    let share = effect_share(lamps, effects);
+    return Gathered(
+        (g.light + given.light * share) / PI,
+        (g.way + given.way * share) / max(total + given_total * share, 1e-6),
+    );
 }
 
 // The light every local light scatters at `p`, a point in the air, evenly every way
@@ -142,12 +192,23 @@ fn point_glow(p: vec3<f32>) -> vec3<f32> {
     let at = word >> 8u;
     let count = word & 0xffu;
     var light = vec3<f32>(0.0);
+    var given = vec3<f32>(0.0);
+    var lamps = 0.0;
+    var effects = 0.0;
     for (var k = 0u; k < count; k = k + 1u) {
         let l = lights[light_clusters[at + k]];
         let a = light_at(l, p);
-        if (max(a.irradiance.r, max(a.irradiance.g, a.irradiance.b)) > 0.0) {
-            light = light + a.irradiance * local_shadow(l, p, vec3<f32>(0.0));
+        let bright = brightest(a.irradiance);
+        if (bright > 0.0) {
+            let e = a.irradiance * local_shadow(l, p, vec3<f32>(0.0));
+            if (l.extra.z > 0.5) {
+                effects = effects + bright;
+                given = given + e;
+            } else {
+                lamps = lamps + bright;
+                light = light + e;
+            }
         }
     }
-    return light / (4.0 * PI);
+    return (light + given * effect_share(lamps, effects)) / (4.0 * PI);
 }

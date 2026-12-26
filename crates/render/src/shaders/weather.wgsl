@@ -1,7 +1,6 @@
 // Rain and snow falling around the camera (weather.rs), prepended with common.wgsl. No buffers:
 // each streak or flake is an instance, its place, size and fall hashed from its index. They lie in
-// three nested boxes round the camera (a quarter near, half in the middle distance, a quarter
-// far; the nearest densest), each box a
+// nested boxes round the camera (the nearest densest), each box a
 // tile of the world that repeats: a drop falls through the world at its own place and speed,
 // carried by the wind, and wraps around the camera at the box's edges, where it has faded out,
 // so nothing moves with the camera and nothing pops. Under anything overhead (the shelter map)
@@ -54,45 +53,112 @@ fn fall_out(light: vec3<f32>, a: f32, world: vec3<f32>) -> vec4<f32> {
 // ---- rain ---------------------------------------------------------------------------------------
 
 const RAIN_FALL: f32 = 8.5;
-// How long a drop's streak is, in seconds of its fall (the eye's "exposure").
-const RAIN_EXPOSURE: f32 = 0.07;
-// A streak's width, metres: a drop's, a little more (what the eye makes of one falling).
-const RAIN_WIDTH: f32 = 0.004;
-// How tall a stretch of air the drops fall through before they wrap, metres.
-const RAIN_DROP: f32 = 22.0;
+// How long a drop's streak is, in seconds of its fall: a film camera's shutter, so a forearm long; and
+// the most of its distance from the eye it may be, so that by the lens too it stays a streak in the
+// picture and never a line across it.
+const RAIN_EXPOSURE: f32 = 0.032;
+const RAIN_LONG: f32 = 0.11;
+// A streak's width, metres: a drop's.
+const RAIN_WIDTH: f32 = 0.0022;
+// One in so many of the drops is seen landing instead: the crown it throws up off whatever is under it.
+const RAIN_LANDS: u32 = 8u;
+// How far round the eye they are seen landing, and how high above and below it, metres.
+const RAIN_LANDS_REACH: f32 = 13.0;
+const RAIN_LANDS_TALL: f32 = 9.0;
+
+// Where the open sky ends under (`x`, `z`), within `RAIN_LANDS_TALL` of the eye's height: the topmost
+// surface there, sought by halves in the shelter map.
+fn rain_ground(x: f32, z: f32) -> f32 {
+    var high = view.eye.y + RAIN_LANDS_TALL;
+    var low = view.eye.y - RAIN_LANDS_TALL;
+    for (var i = 0; i < 9; i = i + 1) {
+        let mid = (high + low) * 0.5;
+        if (shelter_open(vec3<f32>(x, mid, z), 0.0) > 0.5) {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    return high;
+}
+
+// A drop landing: a crown of water a few centimetres across thrown up off what it hit and gone in a
+// tenth of a second, somewhere else each time.
+fn rain_landing(corner: vec2<f32>, instance: u32) -> FallOut {
+    var out: FallOut;
+    let eye = view.eye.xyz;
+    let cycle = scene.wind.z * (3.6 + 2.0 * fall_hash(instance, 3u)) + fall_hash(instance, 4u) * 7.0;
+    let turn = u32(floor(cycle)) + instance * 131u;
+    let age = fract(cycle) * 2.0;
+    let span = RAIN_LANDS_REACH * 2.0;
+    let x = wrap_round(fall_hash(turn, 0u) * span, eye.x, span);
+    let z = wrap_round(fall_hash(turn, 1u) * span, eye.z, span);
+    let size = 0.02 + 0.03 * fall_hash(turn, 2u);
+    var at = vec3<f32>(x, eye.y, z);
+    let far = length(at.xz - eye.xz);
+    out.shade = vec3<f32>(0.0, age, 1.0);
+    out.uv = corner;
+    out.world = at;
+    out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
+    if (age >= 1.0 || far > RAIN_LANDS_REACH || scene.weather2.y < 0.5) {
+        return out;
+    }
+    at.y = rain_ground(x, z);
+    if (abs(at.y - eye.y) > RAIN_LANDS_TALL * 0.98) {
+        return out;
+    }
+    let right = vec3<f32>(view.view[0][0], view.view[1][0], view.view[2][0]);
+    let wide = size * (0.6 + 1.4 * age);
+    let tall = size * 2.6 * age * (1.0 - age) * 2.6 + 0.004;
+    let pixel = pixel_at(max(-(view.view * vec4<f32>(at, 1.0)).z, 0.0));
+    let drawn = vec2<f32>(max(wide, pixel), max(tall, pixel));
+    let world = at + right * (corner.x * drawn.x) + vec3<f32>(0.0, (corner.y * 0.5 + 0.5) * drawn.y + 0.004, 0.0);
+    out.clip = view.view_proj * vec4<f32>(world, 1.0);
+    out.world = world;
+    let there = (wide * tall) / (drawn.x * drawn.y);
+    out.shade.x = sqrt(there) * (1.0 - age) * (1.0 - smoothstep(0.5, 1.0, far / RAIN_LANDS_REACH));
+    return out;
+}
 
 @vertex
 fn vs_rain(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> FallOut {
     var out: FallOut;
     let corner = fall_corner(vertex);
+    if (instance % RAIN_LANDS == RAIN_LANDS - 1u) {
+        return rain_landing(corner, instance);
+    }
     let t = scene.wind.z;
     let eye = view.eye.xyz;
-    // A quarter near, half in the middle distance (where a downpour reads as one), a quarter far.
-    let layer = instance % 4u;
-    let span = select(select(56.0, 24.0, layer == 1u || layer == 2u), 10.0, layer == 0u);
-    let speed = RAIN_FALL * (0.85 + 0.3 * fall_hash(instance, 3u));
+    // Four depths of it, each a box round the camera: a few drops right by the lens, most a few steps
+    // off (where a downpour is seen), the rest far, where it is a sheen in the air.
+    let layer = instance % RAIN_LANDS;
+    let span = select(select(select(48.0, 26.0, layer < 6u), 13.0, layer < 4u), 6.0, layer == 0u);
+    let tall = min(span * 1.3, 24.0);
+    let speed = RAIN_FALL * (0.8 + 0.4 * fall_hash(instance, 3u));
     // Drops fall with the air: the wind carries them, gusting a little each its own way.
-    let gust = 0.85 + 0.3 * fall_hash(instance, 4u);
+    let gust = 0.75 + 0.5 * fall_hash(instance, 4u);
     let velocity = vec3<f32>(scene.wind.x * gust, -speed, scene.wind.y * gust);
-    let start = vec3<f32>(fall_hash(instance, 0u) * span, fall_hash(instance, 1u) * RAIN_DROP, fall_hash(instance, 2u) * span);
+    let start = vec3<f32>(fall_hash(instance, 0u) * span, fall_hash(instance, 1u) * tall, fall_hash(instance, 2u) * span);
     let moved = start + vec3<f32>(scene.carried.x * gust, -speed * t, scene.carried.y * gust);
     let head = vec3<f32>(
         wrap_round(moved.x, eye.x, span),
-        wrap_round(moved.y, eye.y + RAIN_DROP * 0.12, RAIN_DROP),
+        wrap_round(moved.y, eye.y + tall * 0.1, tall),
         wrap_round(moved.z, eye.z, span),
     );
-    let tail = head - velocity * RAIN_EXPOSURE;
+    let away = length(head - eye);
+    // Its streak: short, no two as long.
+    let exposure = min(RAIN_EXPOSURE, RAIN_LONG * away / speed);
+    let tail = head - velocity * (exposure * (0.6 + 0.8 * fall_hash(instance, 6u)));
     // Fading out at the box's edges, the top and bottom of the fall, and right at the eye.
     let flat_d = length(head.xz - eye.xz);
-    let fall_y = (head.y - (eye.y + RAIN_DROP * 0.12)) / RAIN_DROP;
+    let fall_y = (head.y - (eye.y + tall * 0.1)) / tall;
     let ends = 1.0 - smoothstep(0.38, 0.5, abs(fall_y));
     let depth = max(-(view.view * vec4<f32>(head, 1.0)).z, 0.0);
-    let near = smoothstep(0.45, 1.6, length(head - eye));
-    // About a pixel wide at least; what is thinner than that shows as less of a streak.
-    let pixel = pixel_at(depth);
-    let drawn = max(RAIN_WIDTH, pixel * 1.1);
-    // (A streak thinner than a pixel still reads as a line, only fainter.)
-    let coverage = pow(RAIN_WIDTH / drawn, 0.4);
+    let near = smoothstep(0.5, 2.0, away);
+    // A big drop or a fine one, and about a pixel wide at least: thinner than that it shows as less.
+    let width = RAIN_WIDTH * (0.6 + 0.9 * fall_hash(instance, 7u));
+    let drawn = max(width, pixel_at(depth));
+    let coverage = pow(width / drawn, 0.6);
     // A ribbon from the head up to the tail, facing the eye.
     let axis = tail - head;
     let len = max(length(axis), 1e-4);
@@ -107,21 +173,24 @@ fn vs_rain(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     out.clip = view.view_proj * vec4<f32>(world, 1.0);
     out.world = world;
     out.uv = corner;
-    // Far drops are fewer streaks and more a sheen: thinned by distance as well.
-    let far = 1.0 - smoothstep(18.0, 40.0, depth) * 0.6;
-    out.shade = vec3<f32>(coverage * box_fade(flat_d, span) * ends * near * far, fall_hash(instance, 5u), 0.0);
+    out.shade = vec3<f32>(coverage * box_fade(flat_d, span) * ends * near, fall_hash(instance, 5u), 0.0);
     return out;
 }
 
 @fragment
 fn fs_rain(in: FallOut) -> @location(0) vec4<f32> {
-    // Under a roof, nothing falls.
-    let open = shelter_open(in.world, 0.0);
-    // Round across, tapering at both ends, brightest near its head.
-    let across = exp(-in.uv.x * in.uv.x * 2.2);
+    var a = in.shade.x;
     let s = in.uv.y * 0.5 + 0.5;
-    let taper = smoothstep(0.0, 0.18, s) * (1.0 - smoothstep(0.7, 1.0, s));
-    let a = 0.65 * across * taper * in.shade.x * open;
+    if (in.shade.z > 0.5) {
+        // A crown: thin walls leaning out from where the drop hit, breaking into drops at their rim.
+        let wall = abs(in.uv.x) - (0.25 + 0.55 * s);
+        a = a * 0.6 * exp(-wall * wall * 16.0) * (1.0 - s * s);
+    } else {
+        // Under a roof, nothing falls. Round across, tapering at both ends, brightest near its head.
+        let across = exp(-in.uv.x * in.uv.x * 2.2);
+        let taper = smoothstep(0.0, 0.2, s) * (1.0 - smoothstep(0.35, 1.0, s));
+        a = a * 0.95 * across * taper * shelter_open(in.world, 0.0);
+    }
     if (a <= 0.002) {
         discard;
     }
@@ -133,7 +202,7 @@ fn fs_rain(in: FallOut) -> @location(0) vec4<f32> {
     let toward_sun = phase_hg(dot(-v, scene.sun_dir.xyz), 0.75);
     let sun = scene.sun_color.rgb * toward_sun * 0.18 * cloud_shadow(in.world);
     let lights = point_diffuse(in.world, v, 1.0) * PI * 1.6;
-    let light = (sky + sun + lights) * (0.75 + 0.5 * in.shade.y);
+    let light = (sky + sun + lights) * (0.75 + 0.5 * fract(in.shade.y));
     return fall_out(light, a, in.world);
 }
 

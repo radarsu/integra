@@ -434,6 +434,27 @@ impl Stage {
         }
     }
 
+    /// The box (left, top, width, height, in pixels of a picture `size` big) whoever stands where a
+    /// still effect plays fills: a person 1.75 m tall on the ground under its origin. None round one
+    /// that flies.
+    pub fn person(&self, subject: &Subject, age: f32, size: (u32, u32)) -> Option<[u32; 4]> {
+        if self.speed > 0.0 {
+            return None;
+        }
+        let (camera, at) = (self.camera(subject, age), self.origin(subject, age));
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for (x, y) in [(-0.26, 0.0), (0.26, 0.0), (-0.26, 1.75), (0.26, 1.75)] {
+            // Its breadth lies across the picture.
+            let right = camera.axes().right;
+            let point = [at[0] + right[0] * x, y, at[2] + right[2] * x];
+            let ([u, v], _) = camera.project(point, w / h)?;
+            (lo, hi) = ([lo[0].min(u * w), lo[1].min(v * h)], [hi[0].max(u * w), hi[1].max(v * h)]);
+        }
+        let (left, top) = (lo[0].clamp(0.0, w - 1.0) as u32, lo[1].clamp(0.0, h - 1.0) as u32);
+        Some([left, top, (hi[0].clamp(0.0, w) as u32).saturating_sub(left).max(1), (hi[1].clamp(0.0, h) as u32).saturating_sub(top).max(1)])
+    }
+
     /// How far the camera is from what it looks at: the effect's depth in the picture.
     fn depth(&self) -> f32 {
         integra_math::vec::length(integra_math::vec::sub(self.eye, self.look))

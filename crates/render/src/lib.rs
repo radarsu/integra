@@ -354,10 +354,14 @@ mod temporal;
 mod textures;
 mod tier;
 mod timing;
+mod trails;
+pub use crate::trails::{MAX_TRAILS, TrailArc, TrailBlade, TrailBody, TrailEdge, TrailErosion, TrailFrame, TrailPoint, TrailSpec, Trails};
 mod ui;
 mod uploads;
 mod vfx;
 mod vfx_body;
+mod balance;
+pub use crate::balance::{Accent, Balance, EffectLight, FigureLight, HITS, Hit, SkinPlace};
 mod vfx_emit;
 mod vfx_mesh;
 pub mod vfx_sim;
@@ -664,6 +668,8 @@ pub struct Renderer {
     indirect: indirect::Indirect,
     /// The frame's local lights, their clusters and hero shadows (lights.rs).
     local: lights::Local,
+    /// How light that is not the scene's own is held against it (balance.rs).
+    balance: Balance,
     view_a: wgpu::BindGroup,
     /// The noise lattice and the leaf cards' shapes (baked.rs).
     baked: baked::Baked,
@@ -741,6 +747,8 @@ pub struct Renderer {
     vfx: vfx::VfxBuffers,
     /// This frame's volumes and the noise they read (`volume.rs`).
     volumes: volume::VolumeBuffers,
+    /// This frame's trails (`trails.rs`).
+    trails: trails::TrailBuffers,
     meshes: StaticMeshes,
     /// Shattered meshes and this frame's shattered objects (`shatter.rs`).
     shatters: shatter::gpu::Shatters,
@@ -1018,6 +1026,7 @@ impl Renderer {
             soft_order: soft_order::SoftOrder::default(),
             vfx: vfx::VfxBuffers::new(&device, &queue, layouts.vfx.clone()),
             volumes: volume::VolumeBuffers::default(),
+            trails: trails::TrailBuffers::new(&device, &layouts.trails),
             meshes: StaticMeshes::new(&device, tier, settings.packed_vertices, pipeline_cache.clone()),
             shatters: shatter::gpu::Shatters::new(&device, settings.packed_vertices),
             impostors: None,
@@ -1062,6 +1071,7 @@ impl Renderer {
             decal_buffer,
             indirect,
             local,
+            balance: Balance::default(),
             view_a,
             baked,
             ground_cache,

@@ -18,9 +18,13 @@ struct Draw {
     params: vec4<f32>,
     // Strand hair (strands.wgsl): x material; y share of the strands drawn in view; z into shadows
     strands: vec4<f32>,
-    // Per material, what its textures and strands are multiplied by (a tint over their baked colour)
+    // Per material, what its textures and strands are multiplied by (rgb: a tint over their baked
+    // colour); in their w, one number after another, the figure's own light (balance.rs
+    // `Balance::write`, model.wgsl `own_light`): three blows' (where each lands, how far it
+    // reaches, the way it drives (octahedral; 2, 2: straight in), its light), then the rim's
+    // light, the key's, and the brightest a blow may make the surface
     recolor: array<vec4<f32>, 24>,
-    // The hit flash (`ModelInstance::flash`): rgb the colour (linear), w how much 0..1
+    // The blows' light: rgb its colour (linear), w the strongest of them, 0..1 (0: none shows)
     flash: vec4<f32>,
     // x: the caller's tag for it (`Frame::tags`, 0 untagged), read by the tags pass only (tags.wgsl)
     tag: vec4<u32>,

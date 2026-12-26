@@ -4,34 +4,102 @@
 
 @group(1) @binding(0) var<uniform> draw: Draw;
 
-// The hit flash, in multiples of the scene's key light (what a sunlit white surface sends back),
-// so it reads the same by day and by night. The struck surface is pushed towards the flash colour
-// by a flat fill and further at the rim (grazing to the eye), and less in its core (facing the
-// eye), whose light is dimmer too: the shadow inside the flash that keeps a white flash readable
-// on a bright scene. The push is at most `FLASH_MOST_PUSH` (`FLASH_FILL_PUSH` at the least rim),
-// both held below full by a test (`render::feedback`), so it never blows out to flat white.
-const FLASH_FILL_LEVEL: f32 = 0.9;
-const FLASH_RIM_LEVEL: f32 = 1.7;
-const FLASH_FILL_PUSH: f32 = 0.5;
-const FLASH_MOST_PUSH: f32 = 0.88;
-const FLASH_CORE_KEEP: f32 = 0.55;
-const FLASH_RIM_POWER: f32 = 2.5;
+// ---- a figure's own light (balance.rs) ----------------------------------------------------------
+// What lights a figure besides the scene: the blows landing on it, and the rim and the soft key that
+// set it off from its ground. It is light, thrown on the figure's own surface and sent back in its own
+// colours, never a colour laid over it; what of it there is was measured against the scene's
+// light on the CPU, so it is as strong by moonlight as at noon, to the eye.
 
-// `color` (shaded, linear HDR) under the instance's hit flash; `facing` is how squarely the
-// surface faces the eye, 0 (grazing) .. 1 (straight on).
-fn hit_flash(color: vec3<f32>, facing: f32) -> vec3<f32> {
-    let amount = draw.flash.w;
-    if (amount <= 0.0) {
-        return color;
+const HITS: u32 = 3u;
+const HIT_LANES: u32 = 7u;
+const RIM_LANE: u32 = 21u;
+const KEY_LANE: u32 = 22u;
+const MOST_LANE: u32 = 23u;
+// How far a blow's light runs on the way it drives, and back against it, in reaches across.
+const HIT_ON: f32 = 1.7;
+const HIT_BACK: f32 = 0.7;
+// The heart of a blow, where it touches: how wide (a share of its reach), and how much brighter.
+const HIT_HEART: f32 = 0.3;
+const HIT_HEART_LIGHT: f32 = 1.6;
+// The least a surface sends back of this light: black fur still catches it; and at the rim, where
+// everything shines at a glancing look: skin, cloth and steel, and hair less (its strands turn
+// every way at once, so a whole mane would turn silver).
+const OWN_FLOOR: f32 = 0.07;
+const SURFACE_SHEEN: f32 = 0.2;
+const HAIR_SHEEN: f32 = 0.06;
+
+fn own_lane(i: u32) -> f32 {
+    return draw.recolor[i].w;
+}
+
+// The blows' light at `world` on a surface facing `n` (irradiance), falling from each contact out
+// over the body: x as it falls there, y as the surface, turned to it or away, takes it.
+fn hit_light(n: vec3<f32>, world: vec3<f32>) -> vec2<f32> {
+    var light = vec2<f32>(0.0);
+    for (var h = 0u; h < HITS; h = h + 1u) {
+        let i = h * HIT_LANES;
+        let strength = own_lane(i + 6u);
+        if (strength <= 0.0) {
+            continue;
+        }
+        let reach = own_lane(i + 3u);
+        // What stands off the surface (fur, hair, cloth) is lit as the surface under it.
+        let off = world - vec3<f32>(own_lane(i), own_lane(i + 1u), own_lane(i + 2u));
+        let d = off - n * clamp(dot(off, n), 0.0, reach);
+        let way = vec2<f32>(own_lane(i + 4u), own_lane(i + 5u));
+        var along = 0.0;
+        var turned = 1.0;
+        if (way.x < 1.5) {
+            let push = octahedral_decode(way);
+            let on = dot(d, push);
+            along = on * on * (1.0 - 1.0 / pow(select(HIT_BACK, HIT_ON, on > 0.0), 2.0));
+            // Squared: the picture levels bright places off, and the body must keep its round under it.
+            let facing = clamp(0.15 - 0.9 * dot(n, push), 0.0, 1.0);
+            turned = facing * facing;
+        }
+        let r2 = (dot(d, d) - along) / (reach * reach);
+        if (r2 >= 1.0) {
+            continue;
+        }
+        let fall = (1.0 - r2) * (1.0 - r2);
+        let heart = (1.0 - smoothstep(0.0, HIT_HEART * HIT_HEART, r2)) * HIT_HEART_LIGHT;
+        light = light + strength * (fall + heart) * vec2<f32>(1.0, turned);
     }
-    let f = clamp(facing, 0.0, 1.0);
-    let rim = pow(1.0 - f, FLASH_RIM_POWER);
-    let core = smoothstep(0.55, 1.0, f);
-    let sky = sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
-    let key = max(dot(scene.sun_color.rgb / PI + sky, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.05);
-    let light = draw.flash.rgb * key * mix(FLASH_FILL_LEVEL, FLASH_RIM_LEVEL, rim) * (1.0 - FLASH_CORE_KEEP * 0.5 * core);
-    let push = amount * mix(FLASH_FILL_PUSH, FLASH_MOST_PUSH, rim) * (1.0 - FLASH_CORE_KEEP * core);
-    return mix(color, light, push);
+    return light;
+}
+
+// A figure's own light sent back to the eye by a surface of `base` at `world` facing `n`, `open` of the
+// sky seen from there and `sheen` its shine at a glancing look: added to what the scene lights (`shade_surface`, `shade_hair`).
+fn own_light(base: vec3<f32>, n: vec3<f32>, world: vec3<f32>, open: f32, sheen: f32) -> vec3<f32> {
+    let rim = own_lane(RIM_LANE);
+    let key = own_lane(KEY_LANE);
+    let sent = (base + OWN_FLOOR * (1.0 - base)) / PI;
+    var color = vec3<f32>(0.0);
+    if (rim + key > 0.0) {
+        let v = normalize(view.eye.xyz - world);
+        let up = vec3<f32>(0.0, 1.0, 0.0);
+        let sun = scene.sun_dir.xyz;
+        // In the colours of the scene's own light: its key's and its sky's.
+        let sky = scene.sun_color.rgb / PI + sh_irradiance(up);
+        let tint = sky / max(dot(sky, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-6);
+        // The rim comes from behind the figure, on the side the key light stands; the key from over
+        // the eye's shoulder on that side.
+        let behind = normalize(sun - v * (dot(sun, v) + 0.6) + up * 0.5);
+        let before = normalize(sun + v * 0.9 + up * 0.5);
+        let edge = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+        let caught = edge * edge * edge * smoothstep(-0.3, 0.7, dot(n, behind));
+        let soft = clamp(dot(n, before) * 0.6 + 0.4, 0.0, 1.0);
+        let shine = (base + sheen * (1.0 - base)) / PI;
+        color = tint * (shine * (rim * caught) + sent * (key * soft * soft)) * open;
+    }
+    if (draw.flash.w > 0.0) {
+        // Levelling off short of white, by its brightness, before the surface's turn shades it: its
+        // colours and its relief stay under the hardest blow.
+        let fell = hit_light(n, world);
+        let lit = sent * draw.flash.rgb * fell.x;
+        color = color + lit / (1.0 + brightest(lit) / max(own_lane(MOST_LANE), 1e-6)) * (fell.y / max(fell.x, 1e-6));
+    }
+    return color;
 }
 
 @group(2) @binding(0) var atlas: texture_2d<f32>;
@@ -237,9 +305,8 @@ fn fs_model(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     let hidden = surface_occlusion(in.clip.xy, depth);
     let ao = hidden.x;
     let shadow = sun_shadow(in.world, geometric, depth) * hidden.y;
-    let color = shade_surface(s, in.world, ao, shadow);
-    let facing = dot(geometric, normalize(view.eye.xyz - in.world));
-    return encode_hdr(apply_fog(hit_flash(color, facing), in.world));
+    let color = shade_surface(s, in.world, ao, shadow) + own_light(s.base, n, in.world, s.occlusion * ao, SURFACE_SHEEN);
+    return encode_hdr(apply_fog(color, in.world));
 }
 
 // Prepass (view normal and depth for ambient occlusion) and shadow casting share this: only

@@ -194,7 +194,7 @@ fn vs_particle(in: ParticleIn) -> ParticleOut {
         let at = mix(p, world, 0.5);
         let at_depth = max(-(view.view * vec4<f32>(at, 1.0)).z, 1e-3);
         let local = point_gathered(at);
-        out.air = vec4<f32>(local.light, air_shadow(at, at_depth));
+        out.air = vec4<f32>(soft_lamps(local.light), air_shadow(at, at_depth));
         out.air_way = local.way;
     }
     return out;
@@ -255,9 +255,10 @@ fn shade_flame(in: ParticleOut) -> Shade {
     return out;
 }
 
-// A billow: a round mass of smoke bulging into a few soft lobes (cauliflower, not crumpled
-// paper), its rim torn into wisps, shaded as the ball it stands for: lit round its sunward
-// side, darker in its heart and underneath, glowing thin at the rim against the sun.
+// A billow: a mass of smoke out of round and turned its own way (its seed's), heaped up and torn by
+// noise that churns in place, thinning out to nothing with no outline (light passes as much of it as it
+// is thin). Lit round its sunward side, a little darker in its heart and underneath, glowing where it is
+// thin against the sun.
 fn shade_smoke(in: ParticleOut) -> Shade {
     var out: Shade;
     let r = length(in.uv);
@@ -277,8 +278,10 @@ fn shade_smoke(in: ParticleOut) -> Shade {
     // Wisps: finer noise tearing only at the rim, drifting up.
     let rim = smoothstep(0.3, 0.9, r);
     let wisps = fbm(p * 3.1 - vec2<f32>(0.0, roll * 2.5), effect_octaves(2)) * rim;
-    let shape = (1.0 - r) * 1.3 + lobes.x * 0.42 + wisps * 0.2 - 0.08;
-    let density = smoothstep(0.0, 0.5, shape);
+    let lie = vec2<f32>(cos(seed * 39.0), sin(seed * 39.0));
+    let egg = length(vec2<f32>(dot(in.uv, lie) * 1.22, dot(in.uv, vec2<f32>(-lie.y, lie.x)) * 0.92));
+    let shape = max((1.0 - egg) * 1.25 + lobes.x * 0.62 + wisps * 0.3 - 0.08, 0.0) * (1.0 - smoothstep(0.7, 1.0, r));
+    let density = 1.0 - exp(-shape * shape * 5.0);
     // The ball's surface facing the camera, bulging with the lobes (their broad slopes only).
     let thick = sqrt(max(1.0 - r * r, 0.0));
     let back = cross(in.right, in.up);
@@ -302,7 +305,7 @@ fn shade_smoke(in: ParticleOut) -> Shade {
     let below = vec3<f32>(1.0, 0.42, 0.12) * in.light.x * clamp(0.6 - normal.y * 0.6, 0.0, 1.0);
     let albedo = in.color_alpha.rgb;
     // Undersides are darker than the tops the sky lights.
-    let under = 0.72 + 0.28 * clamp(normal.y + 0.5, 0.0, 1.0);
+    let under = mix(1.0, 0.72 + 0.28 * clamp(normal.y + 0.5, 0.0, 1.0), density);
     out.light = albedo * ((sun + sky) * under + local) + below * albedo;
     out.alpha = density;
     return out;
@@ -429,7 +432,7 @@ fn shade_glow(in: ParticleOut) -> Shade {
     return out;
 }
 
-fn shade_arc(in: ParticleOut) -> Shade {
+fn shade_arc(in: ParticleOut, pixel: f32) -> Shade {
     var out: Shade;
     let t = scene.wind.z;
     let seed = in.light.y;
@@ -439,17 +442,22 @@ fn shade_arc(in: ParticleOut) -> Shade {
     let step_t = floor(t * 21.0 + seed * 9.0);
     let on = step(hash1(step_t, seed), 0.86);
     let envelope = sin(PI * s);
-    let path = fbm(vec2<f32>(s * 5.5, step_t * 1.37 + seed * 13.0), effect_octaves(4)) * 0.95 * envelope;
-    let jag = noise(vec2<f32>(s * 31.0, step_t * 2.1 + seed * 7.0)) * 0.12 * envelope;
-    let offset = path + jag;
-    let w_core = 0.035 + 0.02 * envelope;
+    // Jagged at three scales, pinned at both ends: straight between its kinks, as current runs.
+    let roll = step_t * 1.37 + seed * 13.0;
+    let offset = (kinked(s * 3.7 + 1.0, roll) * 0.5 + kinked(s * 9.0 + 7.0, roll + 0.31) * 0.26
+        + kinked(s * 23.0 + 3.0, roll + 0.57) * 0.11) * envelope;
+    // A hair thin, but never thinner than a pixel (then as much fainter).
+    let fine = 0.016 + 0.014 * envelope;
+    let w_core = max(fine, pixel * 0.75);
     let d = (a - offset);
-    let core = exp(-(d * d) / (w_core * w_core));
-    let glow = exp(-(d * d) / 0.09) * 0.55 + exp(-(d * d) / 0.5) * 0.18;
+    let core = exp(-(d * d) / (w_core * w_core)) * (fine / w_core);
+    // The light round it, dying out before the quad's sides.
+    let sides = max(1.0 - a * a, 0.0);
+    let glow = (0.5 / (1.0 + d * d * 60.0) + exp(-(d * d) / 0.4) * 0.12) * sides * sides;
     // A fork off the main bolt over part of its length.
     let fork_from = fract(seed * 7.3 + step_t * 0.37);
     let fork_on = smoothstep(fork_from, fork_from + 0.05, s) * (1.0 - smoothstep(fork_from + 0.25, fork_from + 0.45, s));
-    let fork_path = offset + fbm(vec2<f32>(s * 8.0, step_t * 2.3 + seed * 29.0), effect_octaves(3)) * 0.9 * (s - fork_from);
+    let fork_path = offset + (kinked(s * 2.0, roll + 2.3) * 1.6 + kinked(s * 19.0, roll + 3.1) * 0.5) * (s - fork_from);
     let df = a - fork_path;
     let fork = exp(-(df * df) / (w_core * w_core * 0.6)) * fork_on * 0.8;
     // Both ends fade off, so the bolt never stops at a straight edge.
@@ -493,7 +501,7 @@ fn bolt_branch(k: f32, s: f32, x: f32, seed: f32, core_w: f32) -> vec2<f32> {
     return vec2<f32>(exp(-(d * d) / (w * w)), exp(-(d * d) / 25.0) * 0.25) * fade;
 }
 
-fn shade_bolt(in: ParticleOut) -> Shade {
+fn shade_bolt(in: ParticleOut, pixel: f32) -> Shade {
     var out: Shade;
     let seed = in.light.y;
     let age = clamp(in.light.z, 0.0, 1.0);
@@ -504,10 +512,14 @@ fn shade_bolt(in: ParticleOut) -> Shade {
     let stroke = floor(age * 11.0);
     let restrike = select(step(hash1(stroke, seed + 0.7), 0.55), 1.0, age < 0.09);
     let life = (1.0 - smoothstep(0.55, 1.0, age)) * restrike * (1.0 - 0.5 * smoothstep(0.0, 0.3, age));
-    let core_w = mix(1.0, 0.6, age);
+    // (Never thinner than a pixel: a line however far off, not beads.)
+    let fine = mix(1.0, 0.6, age);
+    let core_w = max(fine, pixel * BOLT_REACH * 0.75);
     let d = x - bolt_path(s, seed);
     var core = exp(-(d * d) / (core_w * core_w));
-    var glow = exp(-(d * d) / 40.0) * 0.5 + exp(-(d * d) / 300.0) * 0.18;
+    // The light round it, dying out before the quad's sides (never cut along them).
+    let sides = max(1.0 - in.uv.x * in.uv.x, 0.0);
+    var glow = (0.6 / (1.0 + d * d * 0.12) + exp(-(d * d) / 120.0) * 0.12) * sides * sides;
     // Branches: forks off the channel that run out and fade, each its own way.
     let b0 = bolt_branch(0.0, s, x, seed, core_w) * 0.85;
     let b1 = bolt_branch(1.0, s, x, seed, core_w) * 0.55;
@@ -517,7 +529,7 @@ fn shade_bolt(in: ParticleOut) -> Shade {
     glow = glow + b0.y + b1.y + b2.y + b3.y;
     // The cloud end melts into the cloud.
     let ends = smoothstep(0.0, 0.05, s);
-    let i = core * life * ends;
+    let i = core * (fine / core_w) * life * ends;
     let white = vec3<f32>(0.96, 0.97, 1.0);
     out.light = (mix(in.color_alpha.rgb, white, clamp(i, 0.0, 1.0)) * (2.0 + 26.0 * i) + in.color_alpha.rgb * glow * 6.0)
         * in.light.x * life * ends;
@@ -597,6 +609,8 @@ fn shade_ring(in: ParticleOut) -> Shade {
 
 @fragment
 fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
+    // How much of the sprite a pixel spans across it (here, in uniform control flow).
+    let pixel = fwidth(in.uv.x);
     let kind = in.kind & 0xffu;
     let flat_sprite = (in.kind & FLAT_BIT) != 0u;
     var s: Shade;
@@ -609,7 +623,7 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     } else if (kind == GLOW) {
         s = shade_glow(in);
     } else if (kind == ARC) {
-        s = shade_arc(in);
+        s = shade_arc(in, pixel);
     } else if (kind == DROP) {
         s = shade_drop(in);
     } else if (kind == BUBBLE) {
@@ -617,7 +631,7 @@ fn fs_particle(in: ParticleOut) -> @location(0) vec4<f32> {
     } else if (kind == SHARD) {
         s = shade_shard(in);
     } else if (kind == BOLT) {
-        s = shade_bolt(in);
+        s = shade_bolt(in, pixel);
     } else if (kind == BLAZE) {
         s = shade_blaze(in);
     } else {

@@ -6,7 +6,8 @@
 //! needs round it: climbing a wall's faces ([`climb`]), getting a wedged body out
 //! ([`unstuck::Footholds`]), and not taking the step of a body at rest ([`rest`]: a memo the world
 //! keeps outside its state, the same world to the bit with it or without). What falls and turns as
-//! one piece, tips over, stacks and comes to rest is a rigid body ([`rigid`]).
+//! one piece, tips over, stacks and comes to rest is a rigid body ([`rigid`]). Whoever stands in the way
+//! of a creature bigger than a box is pressed aside by it ([`press`]).
 use integra_kernel::{
     EntityId,
     math::{Aabb, Vec3},
@@ -14,6 +15,7 @@ use integra_kernel::{
 pub use integra_spatial::{Contact, Hull, Plane, Probe};
 
 pub mod climb;
+pub mod press;
 pub mod rest;
 pub mod rigid;
 pub mod unstuck;

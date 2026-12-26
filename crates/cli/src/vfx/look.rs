@@ -112,6 +112,29 @@ const SIZE_MOST_FLYING: f32 = 6.0;
 const TAIL_SECONDS: f32 = 1.0;
 const TAIL_SHARE: f32 = 0.4;
 
+/// `outlined-puff`: this share of the body's outline darker than both what is behind it and its own
+/// inside, by this much (of the display's lightness), over an outline this many pixels long. A lit
+/// cloud's unlit side is darker than the sky behind it, on one side; a dark rim runs all round.
+const OUTLINED: f32 = 0.5;
+const RIM_DARK: f32 = 0.035;
+const RIM_LEAST: u32 = 60;
+
+/// Whether a dark rim runs round `look` far enough to be `outlined-puff`. Where it does, the picture
+/// is measured again with its soft particles alone, as for a [`cut`].
+pub fn outlined(look: &Look) -> bool {
+    look.edge.dark >= OUTLINED
+}
+/// `flood`: this share of the picture turned one hue (within this many degrees of the mean of what
+/// it adds, and as saturated as this).
+const FLOOD: f32 = 0.55;
+const FLOOD_HUE: f32 = 25.0;
+const FLOOD_SATURATION: f32 = 0.35;
+/// `covers-body`: this share of a person standing where it plays hidden (changed by this much of the
+/// display's 0..1) for this long (seconds). A blow's flash covers whom it strikes for a frame or two.
+const COVERED: f32 = 0.6;
+const COVERING: f32 = 0.25;
+const COVERED_SECONDS: f32 = 0.35;
+
 /// What sets the masks apart, over the renderer's noise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Thresholds {
@@ -210,6 +233,9 @@ pub struct Edge {
     pub line_pixels: f32,
     /// The share of the outline on the picture's border (it is cut by the frame).
     pub border: f32,
+    /// The share of the outline darker than both what is behind it and the body inside it (0 where
+    /// there is too little outline to say): a cut-out's dark rim.
+    pub dark: f32,
 }
 
 /// One picture's look: what differs from the empty stage.
@@ -253,6 +279,10 @@ pub struct Look {
     pub grain: f32,
     /// The mean luminance it adds to the whole picture (linear; under 0: it darkens it).
     pub brightness: f32,
+    /// The share of the picture it turns one saturated hue.
+    pub flood: f32,
+    /// The share of a person standing where it plays that it hides (0: round one that flies).
+    pub covers: f32,
 }
 
 impl Look {
@@ -267,9 +297,11 @@ impl Look {
             "saturation": r3(self.saturation),
             "fire": r3(self.fire),
             "contrast": r3(self.contrast),
-            "edge": { "hard": r3(self.edge.hard), "line": r3(self.edge.line), "border": r3(self.edge.border) },
+            "edge": { "hard": r3(self.edge.hard), "line": r3(self.edge.line), "border": r3(self.edge.border), "dark": r3(self.edge.dark) },
             "grain": r3(self.grain),
             "brightness": r4(self.brightness),
+            "flood": r3(self.flood),
+            "covers": r3(self.covers),
         })
     }
 }
@@ -319,8 +351,19 @@ fn span(counts: &[u32], total: u32) -> (u32, u32) {
 /// `effect` measured against the `empty` stage of the same camera and light, and the stage `lit`
 /// by its lights alone (what is behind its body). `mask`: its body ([`body`]); `footprint`:
 /// where its contrast is taken (its body, joined with its body over another backdrop);
-/// `metres`: what a pixel is across, where the effect is.
-pub fn measure(effect: &Image, empty: &Image, lit: &Image, mask: &[bool], footprint: &[bool], thresholds: &Thresholds, metres: f32) -> Look {
+/// `person`: the box whoever stands where it plays fills; `metres`: what a pixel is across, where
+/// the effect is.
+#[allow(clippy::too_many_arguments)]
+pub fn measure(
+    effect: &Image,
+    empty: &Image,
+    lit: &Image,
+    mask: &[bool],
+    footprint: &[bool],
+    person: Option<[u32; 4]>,
+    thresholds: &Thresholds,
+    metres: f32,
+) -> Look {
     let (w, h) = (effect.width as usize, effect.height as usize);
     let n = w * h;
     let table = linear();
@@ -336,6 +379,9 @@ pub fn measure(effect: &Image, empty: &Image, lit: &Image, mask: &[bool], footpr
     let mut lumas = Vec::new();
     let (mut covered, mut clipped, mut hot, mut fire) = (0u32, 0u32, 0u32, 0u32);
     let (mut added, mut contrast, mut under) = (0f64, 0f64, 0u32);
+    // What turned colour: each pixel's hue, and their sum on the colour circle.
+    let mut turned: Vec<f32> = Vec::new();
+    let (mut around, mut hidden) = ([0f32; 2], 0u32);
     let pixels = effect.pixels.chunks_exact(4).zip(empty.pixels.chunks_exact(4)).zip(lit.pixels.chunks_exact(4));
     for (i, ((p, bare), q)) in pixels.enumerate() {
         far[i] = delta(p, q);
@@ -353,6 +399,20 @@ pub fn measure(effect: &Image, empty: &Image, lit: &Image, mask: &[bool], footpr
         if delta(p, bare) > thresholds.faint {
             covered += 1;
         }
+        if delta(p, bare) > thresholds.body {
+            // The colour it has now beside what was there: grey ground under a blue light.
+            let (hue, saturation, _) = hsv([p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0]);
+            if saturation >= FLOOD_SATURATION {
+                turned.push(hue);
+                around[0] += hue.to_radians().cos();
+                around[1] += hue.to_radians().sin();
+            }
+        }
+        if let Some([x, y, wide, high]) = person {
+            let (px, py) = ((i % w) as u32, (i / w) as u32);
+            let inside = (x..x + wide).contains(&px) && (y..y + high).contains(&py);
+            hidden += (inside && delta(p, q) > COVERING) as u32;
+        }
         if mask[i] {
             columns[i % w] += 1;
             rows[i / w] += 1;
@@ -364,6 +424,12 @@ pub fn measure(effect: &Image, empty: &Image, lit: &Image, mask: &[bool], footpr
         }
     }
     let count = lumas.len() as u32;
+    if let Some([_, _, wide, high]) = person {
+        look.covers = hidden as f32 / (wide * high) as f32;
+    }
+    let mean = around[1].atan2(around[0]).to_degrees().rem_euclid(360.0);
+    let off = |hue: f32| (hue - mean + 540.0).rem_euclid(360.0) - 180.0;
+    look.flood = turned.iter().filter(|hue| off(**hue).abs() <= FLOOD_HUE).count() as f32 / n as f32;
     look.coverage = covered as f32 / n as f32;
     look.body = count as f32 / n as f32;
     look.brightness = (added / n as f64) as f32;
@@ -412,6 +478,7 @@ pub fn measure(effect: &Image, empty: &Image, lit: &Image, mask: &[bool], footpr
     // enough to have an edge. Hard where three pixels out nothing differs any more.
     let at = |x: isize, y: isize| (x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h).then(|| y as usize * w + x as usize);
     let (mut steps, mut hard, mut border) = (0u32, 0u32, 0u32);
+    let (mut rims, mut dark) = (0u32, 0u32);
     let mut cut = vec![false; n];
     for y in 0..h as isize {
         for x in 0..w as isize {
@@ -429,6 +496,15 @@ pub fn measure(effect: &Image, empty: &Image, lit: &Image, mask: &[bool], footpr
                     continue;
                 }
                 steps += 1;
+                // Its rim (the darkest of its outermost three pixels) against its inside, six to nine
+                // pixels in, where it is that thick.
+                let inward = |k: isize| at(x - k * dx, y - k * dy).filter(|inner| mask[*inner]);
+                if let (Some(a), Some(b), Some(c)) = (inward(6), inward(8), inward(9)) {
+                    rims += 1;
+                    let rim = (0..3).filter_map(inward).map(|k| change[k]).fold(f32::MAX, f32::min);
+                    let inside = (change[a] + change[b] + change[c]) / 3.0;
+                    dark += (rim < -RIM_DARK && inside - rim > RIM_DARK) as u32;
+                }
                 if at(x + 3 * dx, y + 3 * dy).is_some_and(|beyond| far[beyond] <= thresholds.body * 0.25) {
                     hard += 1;
                     cut[i] |= (dx, dy) == (0, 1);
@@ -440,6 +516,9 @@ pub fn measure(effect: &Image, empty: &Image, lit: &Image, mask: &[bool], footpr
     if outline > 0 {
         look.edge.hard = hard as f32 / outline as f32;
         look.edge.border = border as f32 / outline as f32;
+    }
+    if rims >= RIM_LEAST {
+        look.edge.dark = dark as f32 / rims as f32;
     }
     // The longest level run of cuts along its underside: within a row either side, over gaps of
     // two pixels.
@@ -599,6 +678,9 @@ pub struct Motion {
     /// The longest white-out and the longest stretch of fire reading pink.
     pub whiteout: Option<Run>,
     pub pink: Option<Run>,
+    /// The longest it turns the picture one colour, and hides whoever stands in it.
+    pub flood: Option<Run>,
+    pub covers: Option<Run>,
 }
 
 fn white(look: &Look) -> bool {
@@ -641,6 +723,8 @@ pub fn motion(series: &Series, ends: Option<f32>, until: Option<f32>) -> Motion 
     let mut motion = Motion {
         whiteout: longest(series, white, |l| l.clipped * l.body),
         pink: longest(series, pink, |l| l.body * (1.0 - l.saturation).max(l.hot)),
+        flood: longest(series, |l| l.flood >= FLOOD, |l| l.flood),
+        covers: longest(series, |l| l.covers >= COVERED, |l| l.covers),
         ..Motion::default()
     };
     // The first of its largest.
@@ -700,6 +784,8 @@ impl Motion {
             "body_until": self.body_until.map(r3),
             "whiteout": self.whiteout.as_ref().map(run),
             "pink": self.pink.as_ref().map(run),
+            "flood": self.flood.as_ref().map(run),
+            "covers": self.covers.as_ref().map(run),
         });
         if let Some(fps) = series.film {
             value["timeline"] = json!({
@@ -770,6 +856,8 @@ pub struct Context<'a> {
     pub size: f32,
     /// Whether its origin flies (its `size` is then its half width across its flight).
     pub moving: bool,
+    /// Whether its file says it is meant to hide who stands in it (`Effect::hides`).
+    pub hides: bool,
     /// The age another effect may take over from it at: where it is let go (a shot that struck),
     /// else where its `duration` ends (a cast into its release). What goes there goes by design.
     pub until: Option<f32>,
@@ -942,6 +1030,26 @@ impl Report {
                 );
                 self.finding("warn", "pink-fire", Some(backdrop), Some(*age), message);
             }
+            if let Some(run) = motion.flood.filter(|r| r.seconds >= SUSTAINED) {
+                let look = &self.series[k].samples[run.worst].1;
+                let message = format!(
+                    "Over the {backdrop} backdrop it turns {} of the picture one colour from {:.2} s for {:.2} s: a flood, in which nothing else can be read. Light reaches with the square root of its `intensity`: lower it (and `radius`) until it lights the ground a few times the effect's size round it, take its `color` towards white, and let it die within a few frames.",
+                    percent(look.flood),
+                    run.age,
+                    run.seconds
+                );
+                self.finding("warn", "flood", Some(backdrop), Some(run.age), message);
+            }
+            if let Some(run) = motion.covers.filter(|r| r.seconds >= COVERED_SECONDS && !context.hides) {
+                let look = &self.series[k].samples[run.worst].1;
+                let message = format!(
+                    "Over the {backdrop} backdrop it hides {} of whoever stands where it plays, from {:.2} s for {:.2} s: a fighter's body and what it does next must be read through every effect. Throw it outward and low (`velocity`, a `ring` shape round the feet), thin what is left at body height (`alpha` under 0.4), and have it gone in a third of a second; if hiding them is what it is for (a smoke grenade), say `\"hides\": true` in the file.",
+                    percent(look.covers),
+                    run.age,
+                    run.seconds
+                );
+                self.finding("warn", "covers-body", Some(backdrop), Some(run.age), message);
+            }
             if let Some(pop) = motion.pop.filter(|p| p.share >= POP) {
                 let message = format!(
                     "Over the {backdrop} backdrop {} of its largest body is gone from one frame to the next at {:.2} s (from {} of the picture to {}): it pops out instead of dying. End its `alpha` (and `glow`) curves at 0, give `life` a range so its parts do not all go at once, or eat it away with `erosion` late.",
@@ -988,6 +1096,13 @@ impl Report {
                     percent(look.edge.line)
                 );
                 self.finding("warn", "hard-edge", Some(backdrop), Some(age), message);
+            }
+            if let Some((age, look)) = worst(&|l| l.edge.dark).filter(|(_, l)| outlined(l)) {
+                let message = format!(
+                    "Over the {backdrop} backdrop at {age:.2} s {} of its outline is darker than both what is behind it and its own inside: a dark rim drawn round it, which reads as a cut-out. A cloud thins to nothing at its edge: lighten its `color`, lower its `alpha` (0.3 to 0.6, more of them), eat it away from its edges (`erosion`) and use a thin book (`smoke_puff`, `dust_burst`).",
+                    percent(look.edge.dark)
+                );
+                self.finding("warn", "outlined-puff", Some(backdrop), Some(age), message);
             }
             if let Some((age, look)) = worst(&|l| l.edge.border).filter(|(_, l)| l.edge.border >= FRAMED) {
                 let message = format!(

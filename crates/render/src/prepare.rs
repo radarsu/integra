@@ -501,6 +501,7 @@ impl Renderer {
             &mut scene.points,
         );
         scene.point_info = [held as f32, lighting.lamps.clamp(0.0, 1.0), 0.0, 0.0];
+        self.balance.hold(&mut scene, &mut self.local);
         for (i, hero) in self.local.heroes.iter().enumerate() {
             let tile = lights::HERO_TILE as f32 * hero.scale;
             views[HERO_SLOT + i] = ViewUniform {
@@ -747,6 +748,8 @@ impl Renderer {
             // Marched into the half-resolution target.
             (render_w / 2).max(1) as f32 * (render_h / 2).max(1) as f32,
         );
+        let (eye, forward) = (screen.eye, screen.forward);
+        self.trails.prepare(&self.device, &self.queue, &frame.vfx.trails, eye, forward, in_frustum, distortions);
         // Every kind in one back-to-front order (`soft_order.rs`), by its index there.
         self.soft_order.order(
             &[
@@ -759,6 +762,7 @@ impl Renderer {
                 self.volumes.depths(),
                 self.vfx.simulated_depths().0,
                 self.vfx.simulated_depths().1,
+                self.trails.depths(),
             ],
             soft_order::MOST_RUNS,
         );
@@ -1009,7 +1013,7 @@ impl Renderer {
         Plan {
             clouds,
             water,
-            distort: distortions && self.vfx.distorts(),
+            distort: distortions && (self.vfx.distorts() || self.trails.distorts()),
             half,
             view: views[0],
             main,
@@ -1182,7 +1186,7 @@ impl Renderer {
                 ],
                 strands: [0.0; 4],
                 recolor: [[1.0; 4]; MAX_MATERIALS],
-                flash: flash_uniform(instance.flash),
+                flash: flash_uniform(instance.flash.uniform()),
                 tag: [tags.get(slot).copied().unwrap_or(0), 0, 0, 0],
             };
             let t = &instance.transform;
@@ -1220,6 +1224,7 @@ impl Renderer {
                     *slot = [color[0] * 0.22, color[1] * 0.22, color[2] * 0.22, slot[3]];
                 }
             }
+            self.balance.write(&instance.flash, center, &self.local, &mut uniform.recolor);
             let start = slot * DRAW_STRIDE as usize;
             self.draw_bytes[start..start + size_of::<DrawUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
         }

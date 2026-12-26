@@ -148,7 +148,10 @@ pub struct VfxEmitter {
     /// a particle rides the eddy it was born in as it turns over ([`curled`]).
     pub curl: [f32; 2],
     pub curl_evolve: f32,
-    pub pad: [u32; 3],
+    /// The first frame a particle may start at (0 but for a film opened, or drifted slowly through,
+    /// somewhere in its middle: `integra_vfx`).
+    pub frame_from: f32,
+    pub pad: [u32; 2],
 }
 
 /// How far a closed-form particle `a` seconds old, born at `at` when the effect was `born`
@@ -357,7 +360,7 @@ impl VfxEmitter {
         // Standing in for those thinned away: thicker and brighter by as much.
         let keep = self.keep;
         let alpha = if keep < 1.0 { 1.0 - (1.0 - alpha).powf(1.0 / keep) } else { alpha };
-        let frame = if self.fps < 0.0 { u * self.frame_span } else { h(21) * self.frame_span + a * self.fps };
+        let frame = self.frame_from + if self.fps < 0.0 { u * self.frame_span } else { h(21) * self.frame_span + a * self.fps };
         let mut sprite = VfxSprite::new(self.book, p, size)
             .with_frame(frame)
             .with_tint(color)

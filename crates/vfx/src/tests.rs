@@ -428,6 +428,24 @@ fn params_are_put_where_the_file_names_them_and_arithmetic_is_worked_out() {
 }
 
 #[test]
+fn a_colour_param_takes_a_gain_where_it_is_named() {
+    let shaded = |default: &str| {
+        let file = format!(
+            r##"{{ "part": true, "size": 1, "duration": 1, "params": {{ "color": {default} }}, "layers": [
+                {{ "name": "it", "kind": "sprites", "sprite": "spark", "spawn": {{ "burst": 1 }}, "life": 0.5, "size": 0.1, "color": "$color*0.5" }} ] }}"##
+        );
+        parse_effects(&[("dim", file.as_str())]).map(|library| {
+            let What::Sprites(e) = &layer(&library, "dim", "it").what else { panic!() };
+            e.color.at(0.0)
+        })
+    };
+    assert_eq!(shaded("[1, 0.5, 0.25]").unwrap(), [0.5, 0.25, 0.125]);
+    assert_eq!(shaded(r##""#fff*4""##).unwrap(), [2.0; 3], "over the gain it has");
+    let error = shaded("3").err().expect("a number is no colour").to_string();
+    assert!(error.contains("only a colour takes a gain"), "{error}");
+}
+
+#[test]
 fn a_use_lays_the_used_effects_layers_in_fitted_moved_and_capped() {
     let library = parse_effects(&[("shower", SHOWER), ("host", HOST)]).unwrap();
     let host = library.effect(library.id("host").unwrap());
@@ -996,70 +1014,81 @@ const BOLT: &str = r#"{
   "size": 2,
   "layers": [
     { "name": "bolt", "role": "gameplay", "kind": "ribbon", "source": "arc", "offset": [0, 10, 0], "to": [1, 0, 2],
-      "segments": 40, "amplitude": 0.8, "wavelength": 1.5, "speed": 10, "phase": 0.2, "branches": 3, "width": 0.3,
-      "material": { "texture": "noise", "ramp": "fire" } },
-    { "name": "glow", "role": "cosmetic", "kind": "ribbon", "source": "arc", "offset": [0, 10, 0], "to": [1, 0, 2],
-      "segments": 40, "amplitude": 0.8, "wavelength": 1.5, "speed": 10, "phase": 0.2, "branches": 3, "width": 1.2,
-      "material": { "texture": "noise", "ramp": "fire", "intensity": 0.3 } },
+      "amplitude": 0.8, "wavelength": 1.5, "speed": 10, "strikes": 3, "phase": 0.2, "branches": 3, "width": 0.6, "light": [50, 9] },
     { "name": "other", "role": "cosmetic", "kind": "ribbon", "source": "arc", "offset": [0, 10, 0], "to": [1, 0, 2],
-      "segments": 40, "amplitude": 0.8, "wavelength": 1.5, "speed": 0, "phase": 0.6,
-      "material": { "texture": "noise", "ramp": "fire" } },
-    { "name": "aimed", "role": "cosmetic", "kind": "ribbon", "source": "arc", "length": 5, "segments": 10, "amplitude": 0.2,
-      "material": { "texture": "noise", "ramp": "fire" } }
+      "amplitude": 0.8, "wavelength": 1.5, "phase": 0.6 },
+    { "name": "aimed", "role": "cosmetic", "kind": "ribbon", "source": "arc", "length": 5, "amplitude": 0.2 }
   ]
 }"#;
 
 #[test]
-fn an_arc_is_pinned_at_both_ends_jagged_between_and_rolled_again_as_fast_as_it_says() {
+fn an_arc_is_pinned_at_both_ends_jagged_between_and_struck_as_often_as_it_says() {
     let library = parse_effects(&[("bolt", BOLT)]).unwrap();
-    let shape = |out: &Output, ribbon: usize| -> Vec<[f32; 3]> { out.ribbons()[ribbon].points.iter().map(|p| p.position).collect() };
     let at = |age: f32, seed: u64| play_at(&library, "bolt", age, Quality::High, |i, _| i.seed = seed);
     let out = at(0.01, 5);
-    // The bolt and its three forks, the glow and its three, the other, the aimed.
-    assert_eq!(out.ribbons().len(), 4 + 4 + 1 + 1);
-    let bolt = shape(&out, 0);
-    assert_eq!(bolt.len(), 41);
-    assert_eq!((bolt[0], bolt[40]), ([0.0, 10.0, 0.0], [1.0, 0.0, 2.0]), "pinned where it leaves and where it lands");
-    // It strays from its line, by no more than about its amplitude each way, and it is jagged.
-    let line = |k: usize| integra_math::vec::lerp(bolt[0], bolt[40], k as f32 / 40.0);
-    let strays: Vec<f32> = (0..=40).map(|k| integra_math::vec::distance(bolt[k], line(k))).collect();
-    let most = strays.iter().copied().fold(0.0, f32::max);
-    assert!(most > 0.2 && most < 0.8 * 2.0, "strays {most} m at most");
-    let turns = (1..40).filter(|k| {
-        let (a, b) = (integra_math::vec::sub(bolt[*k], bolt[k - 1]), integra_math::vec::sub(bolt[k + 1], bolt[*k]));
-        integra_math::vec::dot(integra_math::vec::normalize_or_zero(a), integra_math::vec::normalize_or_zero(b)) < 0.95
-    });
-    assert!(turns.count() >= 5, "kinks along it");
-    // Its forks leave it at points along it, thinner and dimmer, running on the same way.
     let ribbons = out.ribbons();
-    for fork in &ribbons[1..4] {
-        let root = fork.points[0];
-        assert!(bolt.iter().any(|p| near(*p, root.position, 0.6)), "a fork leaves the bolt");
-        let tip = fork.points.last().unwrap();
-        assert!(tip.position[1] < root.position[1], "and runs on downwards");
-        assert!(root.width < 0.3 && tip.width < root.width && root.color[3] < 1.0 && tip.color[3] == 0.0);
+    let places = |out: &Output, ribbon: usize| -> Vec<[f32; 3]> { out.ribbons()[ribbon].points.iter().map(|p| p.position).collect() };
+    // The first two are the bolt's glow and its channel, the last two pairs the other's and the aimed's.
+    let (glow, channel, last) = (&ribbons[0], &ribbons[1], ribbons.len());
+    let bolt = places(&out, 1);
+    let n = bolt.len() - 1;
+    assert_eq!((bolt[0], bolt[n]), ([0.0, 10.0, 0.0], [1.0, 0.0, 2.0]), "pinned where it leaves and exactly where it strikes");
+    // It strays from its line, by about its amplitude, and its kinks come at uneven distances.
+    let along = integra_math::vec::normalize_or_zero(integra_math::vec::sub(bolt[n], bolt[0]));
+    let stray = |p: &[f32; 3]| {
+        let off = integra_math::vec::sub(*p, bolt[0]);
+        integra_math::vec::length(integra_math::vec::sub(off, integra_math::vec::scale(along, integra_math::vec::dot(off, along))))
+    };
+    let most = bolt.iter().map(stray).fold(0.0, f32::max);
+    assert!(most > 0.2 && most < 0.8 * 2.5, "strays {most} m at most");
+    let pieces: Vec<[f32; 3]> = bolt.windows(2).map(|w| integra_math::vec::sub(w[1], w[0])).collect();
+    let unit = |v: [f32; 3]| integra_math::vec::normalize_or_zero(v);
+    let kinks = pieces.windows(2).filter(|w| integra_math::vec::dot(unit(w[0]), unit(w[1])) < 0.95).count();
+    assert!(kinks >= 5, "{kinks} kinks along it");
+    let long: Vec<f32> = pieces.iter().map(|p| integra_math::vec::length(*p)).collect();
+    let (shortest, longest) = (long.iter().copied().fold(f32::MAX, f32::min), long.iter().copied().fold(0.0, f32::max));
+    assert!(longest > 1.5 * shortest, "of uneven lengths: {shortest} to {longest}");
+    // Its channel is hair-thin in the middle of its light, white-hot, and nothing of the glow is as bright.
+    assert!(channel.points[n / 2].width < 0.15 * glow.points[glow.points.len() / 2].width);
+    assert_eq!((glow.points[0].position, glow.points[glow.points.len() - 1].position), (bolt[0], bolt[n]));
+    // Its forks leave it where it runs, thinner, and thin to nothing.
+    let forks: Vec<_> = ribbons[2..last - 4].chunks(2).map(|pair| &pair[1]).collect();
+    assert!(forks.len() >= 3, "{} forks", forks.len());
+    for fork in &forks {
+        let (root, tip) = (fork.points[0], fork.points[fork.points.len() - 1]);
+        assert!(ribbons[1..last - 4].iter().any(|r| r.points.iter().any(|p| p.position == root.position)), "a fork leaves a channel");
+        assert!(tip.width < root.width && root.width < channel.points[n / 2].width * 1.2 && tip.color[3] == 0.0);
     }
-    // The same instance at the same roll is the same bolt; a tenth of a second on it is rolled again.
-    assert_eq!(shape(&at(0.01, 5), 0), bolt);
-    assert_eq!(shape(&at(0.09, 5), 0), bolt, "the same roll (10 a second)");
-    assert_ne!(shape(&at(0.11, 5), 0), bolt, "the next roll");
-    assert_ne!(shape(&at(0.01, 6), 0), bolt, "another instance");
-    assert_eq!((shape(&at(0.11, 5), 0)[0], shape(&at(0.11, 5), 0)[40]), (bolt[0], bolt[40]), "still pinned");
-    // Arcs with one phase are one shape (a core and its glow); another phase is another.
-    assert_eq!(shape(&out, 4), bolt);
-    assert_ne!(shape(&out, 8), bolt);
-    // With no speed it keeps its shape.
-    assert_eq!(shape(&at(0.01, 5), 8), shape(&at(0.9, 5), 8));
+    // The same instance on the same stroke is the same bolt; the next stroke runs down the same
+    // channel with other kinks, and another instance is another bolt.
+    assert_eq!(places(&at(0.09, 5), 1), bolt, "the same stroke (10 a second)");
+    let next = places(&at(0.11, 5), 1);
+    assert_ne!(next, bolt, "the next stroke");
+    assert_eq!((next[0], next[n]), (bolt[0], bolt[n]), "still pinned");
+    let moved = |other: &[[f32; 3]]| bolt.iter().zip(other).map(|(a, b)| integra_math::vec::distance(*a, *b)).sum::<f32>() / n as f32;
+    let another = places(&at(0.01, 6), 1);
+    assert!(moved(&next) < 0.6 * moved(&another), "down the same channel: {} against {}", moved(&next), moved(&another));
+    // It flares with each stroke and dies between them, and after its last is a faint afterimage; the
+    // light it throws goes with it.
+    let bright = |age: f32| at(age, 5).ribbons()[1].points[n / 2].color[3];
+    let thrown = |age: f32| at(age, 5).lights.first().map_or(0.0, |l| l.intensity);
+    assert!(bright(0.001) > 3.0 * bright(0.09) && bright(0.101) > 2.0 * bright(0.09));
+    assert!(bright(0.7) < 0.12 * bright(0.001) && bright(0.7) > 0.0, "an afterimage: {}", bright(0.7));
+    assert!(thrown(0.001) > 45.0 && thrown(0.7) < 0.12 * thrown(0.001));
+    // Struck by nothing (no speed) it holds its shape and its light.
+    assert_eq!(places(&out, last - 3), places(&at(0.9, 5), last - 3));
     // Without `to`: to the instance's target, or its length along forward (as a line).
-    let aimed = shape(&out, 9);
-    assert_eq!((aimed[0], aimed[10]), ([0.0; 3], [0.0, 0.0, 5.0]));
+    let aimed = places(&out, last - 1);
+    assert_eq!((aimed[0], aimed[aimed.len() - 1]), ([0.0; 3], [0.0, 0.0, 5.0]));
     let targeted = play_at(&library, "bolt", 0.01, Quality::High, |i, _| i.target = Some([3.0, 1.0, 0.0]));
-    assert_eq!(shape(&targeted, 9)[10], [3.0, 1.0, 0.0]);
+    assert_eq!(*places(&targeted, targeted.ribbons().len() - 1).last().unwrap(), [3.0, 1.0, 0.0]);
     // It lasts no longer than its window: its length is metres, not seconds of path.
     assert_eq!(lasts(&library, library.id("bolt").unwrap()), 1.0);
     assert!(!library.effect(library.id("bolt").unwrap()).trails());
-    let forked = BOLT.replace(r#""source": "arc", "length": 5"#, r#""source": "line", "branches": 2, "length": 5"#);
-    assert!(parse_effects(&[("bolt", &forked)]).err().unwrap().contains("layer `aimed`: only an `arc` has `branches`"));
+    // What only one or the other has.
+    let failed = |from: &str, to: &str| parse_effects(&[("bolt", &BOLT.replace(from, to))]).err().unwrap();
+    assert!(failed(r#""source": "arc", "length": 5"#, r#""source": "line", "branches": 2, "length": 5"#).contains("layer `aimed`: only an `arc` has `branches`"));
+    assert!(failed(r#""light": [50, 9]"#, r#""material": { "texture": "noise", "ramp": "fire" }"#).contains("layer `bolt`"), "an arc is light alone");
 }
 
 #[test]
@@ -1117,7 +1146,7 @@ const SOUND: &str = r#"{
     { "name": "billows", "kind": "sprites", "without": "volumes", "book": "fire_loop", "ramp": "fire", "end": 0.05,
       "spawn": { "burst": 4 }, "life": 1.2, "size": [0.5, 1.2], "size_random": [0.8, 1.2], "alpha": [0, 0.8, 0],
       "spin": [0, 360] },
-    { "name": "light", "role": "gameplay", "kind": "light", "color": [1, 0.55, 0.2], "intensity": [20, 0], "radius": 12 }
+    { "name": "light", "role": "gameplay", "kind": "light", "color": [1, 0.55, 0.2], "intensity": [8, 0], "radius": 12 }
   ]
 }"#;
 
@@ -1160,6 +1189,35 @@ fn lint_is_silent_on_a_sound_effect_and_names_each_mistake_where_it_is_made() {
     assert_eq!(with(r#""alpha": [0, 0.6, 0], "erosion": [0, 0.2, 0.7]"#, r#""alpha": [0, 0.6, 0.5], "erosion": [0, 0.2, 0.9]"#), []);
     // A volume that is only richness needs no stand-in.
     assert_eq!(with(r#""name": "cloud", "kind": "volume""#, r#""name": "cloud", "role": "cosmetic", "kind": "volume""#).iter().filter(|f| f.0 == "volume-no-stand-in").count(), 0);
+    // What makes an effect look stamped: a circle drawn with a compass, a ball of glass, a bolt that
+    // stands there, beads, a flood of one colour. Each beside what it should be.
+    let alone = |layer: &str| {
+        found(&format!(r#"{{ "duration": 1, "size": 1, "layers": [ {{ "name": "told", "role": "gameplay", "kind": "light", "intensity": 1, "radius": 2 }}, {{ "name": "it", {layer} }} ] }}"#))
+    };
+    let ring = |shape: &str, more: &str| format!(r#""kind": "mesh", "shape": "{shape}", "scale": [0.2, 2], "end": 0.3, "material": {{ "texture": "noise", "ramp": "fire" }}{more}"#);
+    assert_eq!(alone(&ring("band", "")), [], "a band is broken unless it says not");
+    assert_eq!(alone(&ring("band", r#", "broken": 0"#)), [("perfect-circle", "it".to_string())]);
+    assert_eq!(alone(&ring("sphere", "")), [("perfect-circle", "it".to_string())]);
+    assert_eq!(alone(&ring("sphere", r#", "broken": 0.6"#)), []);
+    assert_eq!(alone(&ring("band", r#", "broken": 0"#).replace("[0.2, 2]", "1")), [], "a seal someone drew stands still");
+    assert_eq!(alone(&ring("sphere", "").replace("[0.2, 2]", r#"{ "keys": [[0, 0.3], [0.06, 1], [1, 1]] }"#)), [], "a body that has its size at once");
+    let bolt = |more: &str| format!(r#""kind": "ribbon", "source": "arc", "to": [0, 5, 0], "amplitude": 0.4, "width": 0.5, {more}"#);
+    assert_eq!(alone(&bolt(r#""speed": 12, "strikes": 3, "end": 0.4"#)), []);
+    assert_eq!(alone(&bolt(r#""end": 0.6"#)), [("held-bolt", "it".to_string())], "one stroke that stands");
+    assert_eq!(alone(&bolt(r#""speed": 12"#)), [("held-bolt", "it".to_string())], "struck again and again for a second");
+    assert_eq!(alone(&bolt(r#""speed": 12"#).replace(r#""width": 0.5"#, r#""width": 0.1"#)), [], "a crackle may go on");
+    assert_eq!(alone(&bolt(r#""speed": 12"#).replace("[0, 5, 0]", "[0, 2, 0]")), [], "so may the arcs of a shot");
+    let dots = |more: &str| format!(r#""kind": "sprites", "sprite": "spark", "end": 0.05, "size": 0.02, "glow": [5, 0], {more}"#);
+    let flung = |speed: &str| dots(&format!(r#""spawn": {{ "burst": 20 }}, "life": [0.2, 0.5], "stretch": 0.03, "velocity": {{ "speed": {speed} }}"#));
+    assert_eq!(alone(&flung("[2, 9]")), []);
+    assert_eq!(alone(&flung("9").replace("[0.2, 0.5]", "0.5")), [("beads", "it".to_string())], "abreast");
+    let laid = dots(r#""spawn": { "burst": 12 }, "life": [0.2, 0.5], "shape": { "kind": "line", "length": 2 }"#);
+    assert_eq!(alone(&laid), [("beads", "it".to_string())], "strung along a line");
+    assert_eq!(alone(&laid.replace(r#""size": 0.02"#, r#""size": 0.02, "size_random": [0.4, 1.4]"#)), []);
+    let lamp = |intensity: &str, color: &str| format!(r#""kind": "light", "color": {color}, "intensity": {intensity}, "radius": 30"#);
+    assert_eq!(alone(&lamp("[60, 0]", "[0.3, 0.4, 1]")), [("flood", "it".to_string())]);
+    assert_eq!(alone(&lamp("[4, 0]", "[0.3, 0.4, 1]")), [], "it reaches a few metres");
+    assert_eq!(alone(&lamp("[60, 0]", "[0.9, 0.95, 1]")), [], "near white");
     // Fire with no light of its own is noted, not warned of: it may play with one that has.
     let unlit = SOUND.replace(r#""name": "light", "role": "gameplay", "kind": "light""#, r#""name": "light", "role": "gameplay", "kind": "light", "start": 5"#);
     assert!(parse_effects(&[("effect", &unlit)]).is_err(), "a layer starting after the end is an error, not a finding");
@@ -1225,8 +1283,8 @@ const MATERIAL: &str = r#"{ "texture": "noise", "ramp": "fire" }"#;
 fn fitted() -> String {
     format!(
         r#"{{ "part": true, "duration": 2, "size": 1, "layers": [
-        {{ "name": "bolt", "kind": "ribbon", "source": "arc", "offset": [0, 4, 0], "to": [1, 0, 2], "segments": 8,
-          "amplitude": 0.3, "wavelength": 0.5, "branches": 1, "width": 0.2, "u_scale": 2, "material": {MATERIAL} }},
+        {{ "name": "bolt", "kind": "ribbon", "source": "arc", "offset": [0, 4, 0], "to": [1, 0, 2],
+          "amplitude": 0.3, "wavelength": 0.5, "branches": 1, "width": 0.2, "light": [8, 4] }},
         {{ "name": "beam", "kind": "ribbon", "source": "line", "offset": [0, 1, 0], "to": [0, 1, 3], "segments": 2, "width": 0.1,
           "material": {MATERIAL} }},
         {{ "name": "snake", "kind": "ribbon", "source": "wave", "length": 0.5, "segments": 8, "amplitude": 0.4,
@@ -1300,11 +1358,11 @@ fn a_part_fitted_twice_as_big_is_the_part_played_twice_as_big() {
         }
     }
     let bolt = twice[0].points;
-    assert!(near(from(bolt[0].position), [0.0, 8.0, 0.0], 1e-5) && near(from(bolt[8].position), [2.0, 0.0, 4.0], 1e-5), "its `offset` and its `to`");
+    assert!(near(from(bolt[0].position), [0.0, 8.0, 0.0], 1e-5) && near(from(bolt[bolt.len() - 1].position), [2.0, 0.0, 4.0], 1e-5), "its `offset` and its `to`");
     // The use's own `offset` moves both ends, and is this effect's own length: not fitted.
     let moved = played("moved", 1.0);
     let bolt = moved.ribbons()[0].points;
-    assert!(near(from(bolt[0].position), [0.0, 8.0, 1.0], 1e-5) && near(from(bolt[8].position), [2.0, 0.0, 5.0], 1e-5));
+    assert!(near(from(bolt[0].position), [0.0, 8.0, 1.0], 1e-5) && near(from(bolt[bolt.len() - 1].position), [2.0, 0.0, 5.0], 1e-5));
     // A flipbook softens twice as far in front of the scene, and a distortion bends twice as far
     // across a rise twice as wide (four times the strength for every whole a metre).
     assert_eq!(small.sprites.len(), 4);
@@ -1511,6 +1569,21 @@ fn a_field_that_does_nothing_as_the_layer_is_is_found_by_name() {
     assert_eq!(findings.iter().filter(|f| f.code == "ignored-field").count(), 6, "one finding a layer");
     let glint = findings.iter().find(|f| f.layer.as_deref() == Some("glint")).unwrap();
     assert!(glint.message.contains("`soft` (it says how far in front of the scene a flipbook fades in"), "{}", glint.message);
+}
+
+/// A film played over a life opens where its texture says, and still ends on its last frame.
+#[test]
+fn a_film_opens_as_far_in_as_its_texture_says() {
+    let puff = r#"{ "duration": 1, "layers": [ { "name": "smoke", "role": "gameplay", "kind": "sprites", "book": "fire_loop",
+        "end": 0.01, "spawn": { "burst": 1 }, "life": 1, "alpha": 1 } ] }"#;
+    let film = BOOK.replace(r#""loop": true,"#, r#""loop": false, "opens": 0.25,"#);
+    let parsed = |book: &str| {
+        Library::parse(&Sources { textures: vec![("fire_loop", book.as_bytes())], ramps: RAMPS.as_bytes(), effects: vec![("puff", puff.as_bytes())], debris: Vec::new() })
+    };
+    let library = parsed(&film).unwrap();
+    let frame = |age: f32| play_at(&library, "puff", age, Quality::High, |_, _| ()).sprites[0].frame;
+    assert!((frame(0.0) - 16.0).abs() < 1e-3 && (frame(0.999) - 63.0).abs() < 0.1, "{} {}", frame(0.0), frame(0.999));
+    assert!(parsed(&film.replace("false", "true")).is_err(), "a loop has no opening to skip");
 }
 
 #[test]

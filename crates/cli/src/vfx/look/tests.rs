@@ -32,7 +32,7 @@ fn blob(image: &mut Image, centre: [f32; 2], radius: f32, rgb: [u8; 3], soft: f3
 fn seen(effect: &Image, stage: &Image) -> Look {
     let thresholds = Thresholds::over(0.0);
     let mask = body(effect, stage, &thresholds);
-    measure(effect, stage, stage, &mask, &mask, &thresholds, 0.1)
+    measure(effect, stage, stage, &mask, &mask, None, &thresholds, 0.1)
 }
 
 fn near(a: f32, b: f32, within: f32) -> bool {
@@ -87,7 +87,7 @@ fn its_light_on_the_ground_is_covered_but_is_not_its_body() {
     rect(&mut effect, [40, 10, 20, 20], ORANGE);
     let thresholds = Thresholds::over(0.0);
     let mask = body(&effect, &lit, &thresholds);
-    let look = measure(&effect, &empty, &lit, &mask, &mask, &thresholds, 0.1);
+    let look = measure(&effect, &empty, &lit, &mask, &mask, None, &thresholds, 0.1);
     assert_eq!(look.bounds, Some([40, 10, 20, 20]));
     assert!(near(look.body, 400.0 / 5000.0, 1e-6));
     // The patch and the part of the square above it.
@@ -199,7 +199,7 @@ fn contrast_is_taken_over_the_footprint_it_is_given() {
     let thresholds = Thresholds::over(0.0);
     let mask = body(&effect, &stage, &thresholds);
     let footprint: Vec<bool> = (0..1600).map(|i| (10..30).contains(&(i % 40)) && (10..30).contains(&(i / 40))).collect();
-    let look = measure(&effect, &stage, &stage, &mask, &footprint, &thresholds, 0.1);
+    let look = measure(&effect, &stage, &stage, &mask, &footprint, None, &thresholds, 0.1);
     assert_eq!(look.body, 0.0);
     assert!(near(look.footprint, 0.25, 1e-6) && look.contrast > 0.0 && look.contrast < 0.03, "{}", look.contrast);
 }
@@ -388,7 +388,7 @@ fn picture(age: f32, backdrop: &'static str, look: Look) -> Picture {
 }
 
 fn context(quality: &str) -> Context<'_> {
-    Context { quality, size: 1.0, moving: false, until: None, ends: Some(1.0), span: 1.0 }
+    Context { quality, size: 1.0, moving: false, hides: false, until: None, ends: Some(1.0), span: 1.0 }
 }
 
 /// A body 20 % of the picture, 2 m across (its reach 1 m), readable, on both backdrops at 0.1 s.
@@ -500,12 +500,12 @@ fn pops_and_whiteouts_and_tails_are_found_in_the_film() {
 
 #[test]
 fn a_cut_by_the_ground_and_grain_are_found_in_the_pictures() {
-    let cut = Look { edge: Edge { hard: 0.4, line: 0.8, line_pixels: 80.0, border: 0.0 }, ..sound() };
+    let cut = Look { edge: Edge { hard: 0.4, line: 0.8, line_pixels: 80.0, dark: 0.0, border: 0.0 }, ..sound() };
     assert_eq!(codes(&judged("high", &context("high"), [sound(), cut.clone()], None)), vec![("hard-edge", Some("bright"))]);
-    let short = Look { edge: Edge { hard: 0.4, line: 0.8, line_pixels: CUT_PIXELS - 1.0, border: 0.0 }, ..sound() };
+    let short = Look { edge: Edge { hard: 0.4, line: 0.8, line_pixels: CUT_PIXELS - 1.0, dark: 0.0, border: 0.0 }, ..sound() };
     assert_eq!(codes(&judged("high", &context("high"), [sound(), short], None)), vec![]);
     // The longest cut may be too little of a wide body while a shorter one cuts a small body flat.
-    let wide = Look { edge: Edge { hard: 0.4, line: CUT_SHARE - 0.05, line_pixels: 120.0, border: 0.0 }, ..sound() };
+    let wide = Look { edge: Edge { hard: 0.4, line: CUT_SHARE - 0.05, line_pixels: 120.0, dark: 0.0, border: 0.0 }, ..sound() };
     let report = Report::new(
         &context("high"),
         Thresholds::over(0.0),
@@ -590,4 +590,62 @@ fn only_one_held_to_the_bar_fails_on_a_warning_or_on_what_is_over_budget() {
     assert!(passes(3, 2, false), "while iterating, whatever is found");
     assert!(passes(0, 0, true));
     assert!(!passes(1, 0, true) && !passes(0, 1, true));
+}
+
+#[test]
+fn a_dark_rim_all_round_is_an_outline_and_one_dark_side_is_not() {
+    let stage = flat(200, 200, STAGE);
+    // A pale puff cut out with a dark line round it.
+    let mut outlined = stage.clone();
+    blob(&mut outlined, [100.0, 100.0], 60.0, [40, 38, 34], 0.0);
+    blob(&mut outlined, [100.0, 100.0], 57.0, [190, 184, 170], 0.0);
+    let look = seen(&outlined, &stage);
+    assert!(look.edge.dark > OUTLINED, "{}", look.edge.dark);
+    // The same puff fading out, and one whose lower side is in its own shade.
+    let mut soft = stage.clone();
+    blob(&mut soft, [100.0, 100.0], 60.0, [190, 184, 170], 0.5);
+    assert!(seen(&soft, &stage).edge.dark < 0.05);
+    let mut shaded = stage.clone();
+    blob(&mut shaded, [100.0, 100.0], 60.0, [40, 38, 34], 0.0);
+    blob(&mut shaded, [100.0, 92.0], 52.0, [190, 184, 170], 0.2);
+    assert!(seen(&shaded, &stage).edge.dark < OUTLINED, "{}", seen(&shaded, &stage).edge.dark);
+}
+
+#[test]
+fn a_picture_turned_one_colour_is_a_flood() {
+    let stage = flat(100, 100, STAGE);
+    let mut blue = stage.clone();
+    rect(&mut blue, [0, 0, 100, 70], [40, 60, 180]);
+    let look = seen(&blue, &stage);
+    assert!(near(look.flood, 0.7, 0.01), "{}", look.flood);
+    // As much of it, half one hue and half another; and brighter, but of no colour.
+    let mut two = stage.clone();
+    rect(&mut two, [0, 0, 100, 35], [40, 60, 180]);
+    rect(&mut two, [0, 35, 100, 35], [200, 60, 30]);
+    assert!(seen(&two, &stage).flood < FLOOD);
+    let mut pale = stage.clone();
+    rect(&mut pale, [0, 0, 100, 70], [190, 195, 205]);
+    assert_eq!(seen(&pale, &stage).flood, 0.0);
+}
+
+#[test]
+fn whoever_stands_in_it_must_be_seen_unless_it_is_meant_to_hide_them() {
+    let stage = flat(100, 100, STAGE);
+    let mut cloud = stage.clone();
+    rect(&mut cloud, [30, 20, 40, 60], [200, 196, 190]);
+    let thresholds = Thresholds::over(0.0);
+    let mask = body(&cloud, &stage, &thresholds);
+    let covers = |person: Option<[u32; 4]>| measure(&cloud, &stage, &stage, &mask, &mask, person, &thresholds, 0.1).covers;
+    assert!(near(covers(Some([40, 20, 12, 60])), 1.0, 1e-6) && near(covers(Some([25, 20, 10, 60])), 0.5, 1e-6));
+    assert_eq!((covers(Some([80, 20, 12, 60])), covers(None)), (0.0, 0.0));
+    // Held for half a second it is a fault, for a blow's flash it is not, and a smoke grenade's never.
+    let series = |held: f32| {
+        let samples = (0..15).map(|k| (k as f32 / 15.0, Look { covers: if k as f32 / 15.0 < held { 0.9 } else { 0.1 }, ..sound() })).collect();
+        Series { backdrop: "dark", film: Some(15), samples, pops: Vec::new() }
+    };
+    let codes = |held: f32, hides: bool| {
+        let report = judged("high", &Context { hides, ..context("high") }, [sound(), sound()], Some(series(held)));
+        report.findings.iter().filter(|f| f.code == "covers-body").count()
+    };
+    assert_eq!((codes(0.5, false), codes(0.1, false), codes(0.5, true)), (1, 0, 0));
 }

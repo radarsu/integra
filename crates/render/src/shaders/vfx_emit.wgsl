@@ -54,9 +54,9 @@ struct Emitter {
     path_span: f32,
     curl: vec2<f32>,
     curl_evolve: f32,
+    frame_from: f32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
 }
 
 struct Chunk {
@@ -279,9 +279,9 @@ fn particle(e: Emitter, j: u32) -> Made {
     if (e.keep < 1.0) {
         alpha = 1.0 - pow(1.0 - alpha, 1.0 / e.keep);
     }
-    var frame = u * e.frame_span;
+    var frame = e.frame_from + u * e.frame_span;
     if (e.fps >= 0.0) {
-        frame = emit_hash(e.seed, 21u, id) * e.frame_span + a * e.fps;
+        frame = e.frame_from + emit_hash(e.seed, 21u, id) * e.frame_span + a * e.fps;
     }
     let soft = select(min(size, 1.5) * 0.6, e.soft, e.soft >= 0.0);
     var axis = vec3<f32>(0.0);

@@ -1052,10 +1052,7 @@ pub(crate) fn hand_over(effect: &Effect, instance: &Instance, quality: Quality, 
             crate::library::Look::Particle(kind) => look.sprite = kind as u32,
             crate::library::Look::Book { book, frames, looped, ramp, liquid: _ } => {
                 (look.kind, look.book, look.ramp, look.lit) = (VfxSimLook::SPRITES, book, ramp as f32, e.lit);
-                (look.fps, look.frame_span) = match e.frames {
-                    crate::library::Frames::Life => (-1.0, if looped { frames as f32 } else { (frames - 1) as f32 }),
-                    crate::library::Frames::Rate(fps) => (fps, if looped { frames as f32 } else { 0.0 }),
-                };
+                (look.fps, look.frame_from, look.frame_span) = crate::eval::frames_played(e, frames, looped);
                 look.soft = e.soft.map_or(-1.0, |soft| soft * p.scale);
             }
             _ => {}
@@ -1072,11 +1069,12 @@ pub(crate) fn hand_over(effect: &Effect, instance: &Instance, quality: Quality, 
             book: look.book,
             fps: look.fps,
             frame_span: look.frame_span,
+            frame_from: look.frame_from,
             ramp: look.ramp,
             lit: look.lit,
             soft: look.soft,
             count: alive,
-            pad: [0.0; 2],
+            pad: 0.0,
             centre: add(instance.origin, p.offset),
             size_mean,
             age,

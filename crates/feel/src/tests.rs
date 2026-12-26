@@ -287,3 +287,75 @@ fn profile_parses_and_escalates() {
     let back: Profile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
     assert_eq!(back, p);
 }
+
+#[test]
+fn a_flash_runs_out_from_where_it_landed_and_further_the_harder_the_blow() {
+    let light = Flash::default();
+    let heavy = light.scaled(3.0);
+    assert!(light.at(0.0) > light.at(light.hold + light.fade * 0.5), "brightest as it lands");
+    assert_eq!(light.at(light.hold + light.fade), 0.0, "and gone");
+    assert!(light.front(0.0) > 0.0 && light.front(0.0) < light.front(light.run), "it runs out");
+    assert!((light.front(10.0) - light.reach).abs() < EPS, "no further than its reach");
+    assert!((heavy.front(10.0) - 3.0 * light.reach).abs() < EPS);
+    assert!(heavy.amount <= 1.0 && heavy.amount > light.amount && heavy.fade > light.fade);
+}
+
+#[test]
+fn a_figure_keeps_its_last_few_flashes_and_no_storage_grows() {
+    let flash = |amount: f32| Flash { amount, hold: 0.1, fade: 0.1, ..Flash::default() };
+    let mut flashes: Flashes<u32, u8> = Flashes::new(4);
+    for (at, amount) in [(0, 0.9), (1, 0.2), (2, 0.6)] {
+        flashes.flash(7, at, flash(amount));
+    }
+    flashes.flash(7, 3, flash(0.5));
+    let mut kept: Vec<u8> = flashes.on(7).map(|f| f.at).collect();
+    kept.sort_unstable();
+    assert_eq!(kept, [0, 2, 3], "the faintest gave its place");
+    // Another figure's, then one past the capacity: the faintest of all makes room.
+    flashes.flash(8, 4, flash(0.3));
+    flashes.flash(9, 5, flash(0.8));
+    assert_eq!((flashes.len(), flashes.on(8).count(), flashes.on(9).count()), (4, 0, 1));
+    flashes.flash(9, 6, Flash { amount: 0.0, ..Flash::default() });
+    assert_eq!(flashes.on(9).count(), 1, "a flash of nothing is none");
+    flashes.forget(7);
+    assert_eq!(flashes.len(), 1);
+    flashes.update(0.3);
+    assert!(flashes.is_empty());
+}
+
+#[test]
+fn the_strongest_has_the_screen_and_the_rest_give_way() {
+    let spec = ScreenSpec::default();
+    let at = |at: [f32; 2], radius: f32, amount: f32| Spot { at, radius, amount };
+    let aside = [0.05, 0.5];
+    // Alone, each is shown as asked, up to the most of its kind.
+    let lines = Claims { lines: 0.3, ..Claims::default() };
+    assert!((spec.grant(&lines, None, 1.8).lines - 0.3).abs() < EPS);
+    let wash = Claims { wash: 1.0, ..Claims::default() };
+    assert!((spec.grant(&wash, None, 1.8).wash - spec.wash.most).abs() < EPS);
+    // A blow while running: the blow, the lines all but gone.
+    let both = Claims { pulses: [at(aside, 0.1, 0.5), Spot::default()], lines: 0.4, wash: 0.6, ..Claims::default() };
+    let shown = spec.grant(&both, None, 1.8);
+    assert!(shown.pulses[0].amount > 0.4 && shown.lines < 0.03 && shown.wash < 0.01, "{shown:?}");
+    // Never more in all than the strongest asked.
+    let all = Claims { pulses: [at(aside, 0.1, 0.5), at(aside, 0.1, 0.5)], edge: 0.5, lines: 0.4, wash: 0.2, rush: 0.5 };
+    let shown = spec.grant(&all, None, 1.8);
+    let sum = shown.pulses[0].amount + shown.pulses[1].amount + shown.edge + shown.lines + shown.wash + shown.rush;
+    assert!(sum <= 0.5 + EPS, "{sum}");
+    assert_eq!(spec.grant(&Claims::default(), None, 1.8), Claims::default());
+}
+
+#[test]
+fn nothing_wide_is_laid_over_the_middle_or_the_foe() {
+    let spec = ScreenSpec::default();
+    let pulse = |at: [f32; 2], radius: f32| Claims {
+        pulses: [Spot { at, radius, amount: 0.6 }, Spot::default()],
+        ..Claims::default()
+    };
+    let amount = |at, radius, foe| spec.grant(&pulse(at, radius), foe, 1.8).pulses[0].amount;
+    let (middle, corner) = ([0.5, 0.5], [0.02, 0.02]);
+    assert!((amount(middle, 0.05, None) - 0.6).abs() < EPS, "a small one is shown whole");
+    assert!(amount(middle, 0.3, None) < 0.1, "a wide one thinned");
+    assert!((amount(corner, 0.3, None) - 0.6).abs() < EPS, "out of the way, whole");
+    assert!(amount(corner, 0.3, Some([0.1, 0.1])) < 0.1, "but not over the foe");
+}

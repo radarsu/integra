@@ -21,10 +21,14 @@
 //! - **Ambient** (`ambient`): shown while nothing else is up or waiting, stepping aside for news
 //!   and coming back after.
 //!
-//! While the catalogue's `hold` value is true (a fight, a card over everything) no news goes up:
-//! it waits, and is told once the hold ends (unless it `expires` first). A takeover still goes up,
-//! what is up is told to its end, and an ambient notice keeps its place while the news it would
-//! step aside for is held.
+//! **Calm.** A notice bears as much tension as its `urgency` says ([`attention`](crate::attention):
+//! the frame's [`Moment`](crate::attention::Moment), told before the notices are), news and
+//! ambient ones being `useful` and takeovers `vital` where they do not say. A moment tenser than
+//! that keeps it waiting: news is told once it is calm (unless it `expires` first: news of a fight
+//! is no news after it), what is up leaves at once and is told again in the calm, and an ambient
+//! notice keeps out until then. What is `for` the very thing the moment is about is told however
+//! tense it is, and an ambient one that has gone up so stays its `least`, long enough to be read
+//! though the moment has passed.
 //!
 //! Between one and the next the place is empty for the outgoing one's `leave` (its fade, as the
 //! document has it) and the catalogue's `breath`, so no two are ever seen together. What a notice
@@ -40,6 +44,7 @@
 
 use serde::Deserialize;
 
+use crate::attention::{self, Bears, Urgency};
 use crate::value::{Value, Values};
 
 /// What a place tells and how: the catalogue's JSON ([`Catalogue::parse`]).
@@ -48,9 +53,9 @@ use crate::value::{Value, Values};
 pub struct Catalogue {
     /// Seconds the place stays empty after one has left, before the next comes.
     pub breath: f32,
-    /// The value that, while true, holds news back.
+    /// How much tension each urgency bears (as the document's `attention` has it).
     #[serde(default)]
-    pub hold: Option<String>,
+    pub bears: Bears,
     /// Each notice, in the order they go first within their kind.
     pub notices: Vec<Notice>,
 }
@@ -65,6 +70,13 @@ pub struct Notice {
     pub shown: String,
     /// The start of the names of every value it shows (`"tally."`).
     pub values: String,
+    /// How much it matters: how tense a moment it is told in. By its kind where it does not say.
+    #[serde(default)]
+    urgency: Option<Urgency>,
+    /// What it is for, a topic of the moment's ([`Moment::about`](crate::attention::Moment::about)):
+    /// a word, or the value that says it (`"$lesson.topic"`).
+    #[serde(default, rename = "for")]
+    topic: String,
     /// The notice (its `id`) whose node it is told in; none: its own.
     #[serde(default)]
     pub told_in: Option<String>,
@@ -73,7 +85,8 @@ pub struct Notice {
     /// News: seconds it is told for.
     #[serde(default)]
     pub dwell: f32,
-    /// News: seconds it is told for while more waits.
+    /// News: seconds it is told for while more waits. Ambient: seconds it stays once up, though
+    /// the moment has turned too tense for it.
     #[serde(default)]
     pub least: f32,
     /// News: seconds it may wait before it is no longer worth telling (none: it always is).
@@ -111,6 +124,27 @@ pub struct Sting {
     /// `.great`: `found.great`).
     #[serde(default)]
     pub by: Option<String>,
+}
+
+impl Notice {
+    /// How much it matters.
+    pub fn urgency(&self) -> Urgency {
+        self.urgency.unwrap_or(match self.kind {
+            Kind::Takeover => Urgency::Vital,
+            Kind::Event | Kind::Ambient => Urgency::Useful,
+        })
+    }
+
+    /// Whether the moment `values` hold is one to tell it in.
+    fn borne(&self, bears: &Bears, values: &Values) -> bool {
+        let tension = values.get(attention::TENSION).map_or(0.0, |t| t.number() as f32);
+        let text = |name: &str| match values.get(name) {
+            Some(Value::Text(text)) => text.as_str(),
+            _ => "",
+        };
+        tension <= bears.of(self.urgency())
+            || attention::names(text(attention::ABOUT), self.topic.strip_prefix('$').map_or(&self.topic, text))
+    }
 }
 
 impl Catalogue {
@@ -180,8 +214,8 @@ pub struct Notices {
     node: Vec<usize>,
     /// Whether each notice's source showed it last frame.
     live: Vec<bool>,
-    /// The catalogue's `hold` this frame.
-    held: bool,
+    /// Whether the moment is one to tell each notice in, this frame.
+    borne: Vec<bool>,
     /// News waiting, in the order it came.
     waiting: Vec<Telling>,
     slot: Slot,
@@ -208,8 +242,8 @@ impl Notices {
         Notices {
             catalogue,
             node,
+            borne: vec![true; live.len()],
             live,
-            held: false,
             waiting: Vec::new(),
             slot: Slot::Free,
             clock: 0.0,
@@ -286,8 +320,8 @@ impl Notices {
     /// What each source shows now: news that came is kept and waits; what a source still shows is
     /// kept as it is now; one no longer shown is kept as it was.
     fn take_in(&mut self, values: &Values) {
-        self.held = self.catalogue.hold.as_ref().is_some_and(|hold| values.get(hold).is_some_and(Value::truthy));
         for (i, notice) in self.catalogue.notices.iter().enumerate() {
+            self.borne[i] = notice.borne(&self.catalogue.bears, values);
             let live = values.get(&notice.shown).is_some_and(Value::truthy);
             let was = std::mem::replace(&mut self.live[i], live);
             if !live {
@@ -321,23 +355,29 @@ impl Notices {
     /// The place `dt` seconds on.
     fn step(&mut self, dt: f32) {
         let notices = &self.catalogue.notices;
-        let takeover = (0..notices.len()).find(|&i| notices[i].kind == Kind::Takeover && self.live[i]);
+        let takeover =
+            (0..notices.len()).find(|&i| notices[i].kind == Kind::Takeover && self.live[i] && self.borne[i]);
+        // News that could go up now.
+        let next = self.waiting.iter().any(|t| self.borne[t.notice]);
         if let Slot::Up { telling, for_s } = &mut self.slot {
             *for_s += dt;
-            let notice = &notices[telling.notice];
+            let (notice, borne) = (&notices[telling.notice], self.borne[telling.notice]);
             let leaves = match notice.kind {
-                Kind::Takeover => !self.live[telling.notice] || takeover.is_some_and(|t| t < telling.notice),
+                Kind::Takeover => {
+                    !(self.live[telling.notice] && borne) || takeover.is_some_and(|t| t < telling.notice)
+                }
                 Kind::Ambient => {
-                    !self.live[telling.notice] || takeover.is_some() || (!self.waiting.is_empty() && !self.held)
+                    !self.live[telling.notice] || takeover.is_some() || next || (!borne && *for_s >= notice.least)
                 }
                 Kind::Event => {
-                    let dwell = if telling.cut || !self.waiting.is_empty() { notice.least } else { notice.dwell };
-                    takeover.is_some() || *for_s >= dwell
+                    let dwell = if telling.cut || next { notice.least } else { notice.dwell };
+                    takeover.is_some() || !borne || *for_s >= dwell
                 }
             };
             if leaves {
-                // News a takeover cuts short is told again, in full, as soon as the place is its again.
-                let told = notice.kind != Kind::Event || takeover.is_none();
+                // News cut short (a takeover, a moment too tense for it) is told again as soon as the
+                // place is its again.
+                let told = notice.kind != Kind::Event || (takeover.is_none() && borne);
                 let (telling, for_s) = (telling.clone(), *for_s);
                 if !told {
                     self.waiting.push(Telling { cut: true, ..telling.clone() });
@@ -359,17 +399,19 @@ impl Notices {
         }
         let fresh =
             |notice| Telling { notice, kept: Kept::new(), attached: true, came: self.clock, heard: true, cut: false };
-        let first = (0..self.waiting.len()).min_by(|&a, &b| {
+        let first = (0..self.waiting.len()).filter(|&at| self.borne[self.waiting[at].notice]).min_by(|&a, &b| {
             let (a, b) = (&self.waiting[a], &self.waiting[b]);
             a.notice.cmp(&b.notice).then(a.came.total_cmp(&b.came))
         });
-        // A takeover first; then the news that goes first, unless held; then what is ambient. A
+        // A takeover first; then the news that goes first; then what is ambient. A
         // takeover's or an ambient's values are its source's the frame it goes up, and kept from
         // the next on.
-        let next = match (takeover, first.filter(|_| !self.held)) {
+        let next = match (takeover, first) {
             (Some(i), _) => Some(fresh(i)),
             (None, Some(at)) => Some(self.waiting.remove(at)),
-            (None, None) => (0..notices.len()).find(|&i| notices[i].kind == Kind::Ambient && self.live[i]).map(fresh),
+            (None, None) => (0..notices.len())
+                .find(|&i| notices[i].kind == Kind::Ambient && self.live[i] && self.borne[i])
+                .map(fresh),
         };
         if let Some(telling) = next {
             self.slot = Slot::Up { telling, for_s: 0.0 };
@@ -440,14 +482,15 @@ mod tests {
     fn catalogue() -> Catalogue {
         Catalogue::parse(
             br#"{
-                "breath": 0.2, "hold": "busy",
+                "breath": 0.2,
                 "notices": [
                     { "id": "card", "kind": "takeover", "shown": "card.shown", "values": "card.", "leave": 0.3 },
                     { "id": "news", "kind": "event", "shown": "news.shown", "values": "news.", "leave": 0.3,
                       "dwell": 2.0, "least": 1.0, "sting": { "event": "news", "at": 0.0, "by": "news.loud" } },
                     { "id": "quake", "kind": "event", "shown": "quake.on", "values": "quake.", "told_in": "news",
                       "leave": 0.3, "dwell": 2.0, "least": 1.0 },
-                    { "id": "tip", "kind": "ambient", "shown": "tip.shown", "values": "tip.", "leave": 0.3 }
+                    { "id": "tip", "kind": "ambient", "shown": "tip.shown", "values": "tip.", "leave": 0.3,
+                      "for": "$tip.topic", "least": 0.5 }
                 ]
             }"#,
         )
@@ -513,17 +556,53 @@ mod tests {
     }
 
     #[test]
-    fn held_news_waits_an_ambient_one_steps_aside_and_a_withdrawn_one_is_gone() {
+    fn a_tense_moment_keeps_news_and_tips_waiting_but_for_a_tip_about_it() {
         let mut n = Notices::new(catalogue());
-        let mut v = values(serde_json::json!({ "tip": { "shown": true }, "busy": false }));
-        n.update(DT, false, &mut v);
+        let tip = |topic: &str| serde_json::json!({ "shown": true, "topic": topic });
+        let moment = |tension: f32, about: &str| serde_json::json!({ "tension": tension, "about": about });
+        let tell = |n: &mut Notices, json: serde_json::Value| {
+            let mut v = values(json);
+            n.update(DT, false, &mut v);
+            (n.up().map(str::to_owned), n.waiting().join(" "))
+        };
+        let up = |id: &str, waiting: &str| (Some(id.to_owned()), waiting.to_owned());
+        assert_eq!(tell(&mut n, serde_json::json!({ "news": { "shown": true } })), up("news", ""));
+        // A fight begins: what is up goes, and waits; so does the tip.
+        let fight = serde_json::json!({ "news": { "shown": false }, "tip": tip("parry"), "attention": moment(1.0, "") });
+        for _ in 0..20 {
+            tell(&mut n, fight.clone());
+        }
+        assert_eq!((n.up(), n.waiting()), (None, vec!["news"]), "told again in the calm");
+        // The moment is the tip's: up, and there long enough to be read.
+        let parry = serde_json::json!({ "news": { "shown": false }, "tip": tip("parry"), "attention": moment(1.0, "dodge parry") });
+        assert_eq!(tell(&mut n, parry), up("tip", "news"));
+        for _ in 0..4 {
+            assert_eq!(tell(&mut n, fight.clone()), up("tip", "news"), "its least");
+            assert!(matches!(n.slot, Slot::Up { .. }));
+        }
+        tell(&mut n, fight.clone());
+        assert!(matches!(n.slot, Slot::Leaving { .. }), "then it leaves");
+        // Calm: the news in its turn, the tip after it.
+        let calm = serde_json::json!({ "news": { "shown": false }, "tip": tip("parry"), "attention": moment(0.2, "") });
+        for _ in 0..8 {
+            tell(&mut n, calm.clone());
+        }
+        assert_eq!((n.up(), n.waiting()), (Some("news"), vec![]));
+        for _ in 0..20 {
+            tell(&mut n, calm.clone());
+        }
         assert_eq!(n.up(), Some("tip"));
-        // News while busy: held, the tip stays.
-        let mut v = values(serde_json::json!({ "tip": { "shown": true }, "news": { "shown": true }, "busy": true }));
+    }
+
+    #[test]
+    fn a_withdrawn_notice_is_gone_and_nothing_is_told_while_paused() {
+        let mut n = Notices::new(catalogue());
+        let fight = serde_json::json!({ "tension": 1.0 });
+        let mut v = values(serde_json::json!({ "news": { "shown": true }, "attention": fight }));
         n.update(DT, false, &mut v);
-        assert_eq!((n.up(), n.waiting()), (Some("tip"), vec!["news"]));
+        assert_eq!((n.up(), n.waiting()), (None, vec!["news"]));
         n.withdraw("news");
-        let mut v = values(serde_json::json!({ "tip": { "shown": true }, "busy": false }));
+        let mut v = values(serde_json::json!({ "tip": { "shown": true } }));
         n.update(DT, false, &mut v);
         assert_eq!((n.up(), n.waiting()), (Some("tip"), Vec::<&str>::new()));
         // Paused: nothing shows, nothing runs.

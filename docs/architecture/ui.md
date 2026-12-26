@@ -62,11 +62,15 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   top, a slip in a corner) is `integra_ui::notices`: a catalogue (JSON) lists what may hang there
   as takeovers (owning it while their source shows them), news (kept from the frame its source
   shows it, told once each in turn, for its `dwell`, or its `least` while more waits, dropped
-  past `expires`) and ambient notices (shown while nothing else is), with a `hold` value that
-  keeps news back (a fight), a `breath` between two, beats and stings timed from when one goes
-  up; a notice may be told in another's node (`told_in`), so several sources share one banner
-  without writing over each other. Each frame it takes in the values the sources set and leaves
-  them showing only what is up.
+  past `expires`) and ambient notices (shown while nothing else is), a `breath` between two,
+  beats and stings timed from when one goes up; a notice may be told in another's node
+  (`told_in`), so several sources share one banner without writing over each other. Each frame it
+  takes in the values the sources set and leaves them showing only what is up. A notice has an
+  `urgency` and is `for` a topic, as an element is (below): in a moment more tense than it bears
+  it waits its turn, and news still waiting past its `expires` is never told.
+- **Attention: quiet when it counts.** What matters now is there, what does not has left, and
+  nothing covers what is being looked at ([Attention](#attention)): elements say how much they
+  matter, the program how the moment stands, the engine does the rest.
 - **Motion is in the engine.** Bars ease, a trail holds then drains after a drop (and only after
   one: a rise never leaves one ahead of the fill), a `rise` climbs at a steady pace with what a
   jump up promises shown ahead and a light on the fill's end while it climbs, opacity fades,
@@ -103,3 +107,55 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   laid out and painted, and only the changed range of quads is written, so an eased value comes to
   rest exactly (within a ten-thousandth of where it is going it is there).
 - **Presentation only.** Like models, UI never enters the simulation.
+
+## Attention
+
+A screen full of true things is in the way in a fight. `integra_ui::attention` is one policy for
+every element: the document tags what is on it, the program tells the moment each frame, and
+nothing else in the game has to know what is hidden, moved or dimmed.
+
+```json
+{ "id": "map", "attention": "background" }
+{ "id": "health", "attention": "vital" }
+{ "id": "foe-bar", "attention": { "urgency": "vital", "may": { "move": ["left", "right"], "dim": 0.3 } } }
+{ "id": "mana", "attention": { "urgency": "useful", "for": "magic", "rest": { "watch": ["$mana"], "after": 4 } } }
+{ "id": "menu-key", "use": "sheet", "surface": true }
+```
+
+```rust
+let clear = [eye.frame(foe.centre, foe.half).unwrap_or_default()];
+ui.attend(&Moment { tension: 0.8, light: scene_light, about: "parry", clear: &clear }, dt, &mut values);
+let paint = ui.frame(width, height, &values, dt);
+```
+
+- **The moment** (`Moment`) is four things: how tense it is (0 to 1), how bright the picture
+  behind the interface is (0 to 1), what it is about (topics, a word each) and the rectangles of
+  the picture that must stay clear. `Ui::attend` writes them into the values (`attention.*`), so a
+  condition may ask them too, and a still is drawn in any moment. `Eye::frame` gives a box of the
+  world as such a rectangle; `Eye::outline` cuts the outline of a posed body's bones into several,
+  which leaves free what a box round a long creature only seems to cover.
+- **Tension.** Each `urgency` bears so much (`bears`): `background` leaves first, `useful` and
+  `wanted` dim, `vital` stays. Whatever is `for` what the moment is about counts as wanted however
+  tense it is. Tension rises at once and falls only after a lull (`calm`, `fall`), so nothing
+  comes back between two blows.
+- **What must stay clear.** An element with anything it draws over a clear rectangle (the room it
+  is laid out in may reach over one) takes the first thing its `may` allows that works: `move` to
+  a free place (`left`, `right`, `top`, `bottom`: the edges; or an offset), `shrink`, `leave`,
+  else `dim`. It moves by fading out here and in there, and once on its way it goes, so what passes
+  back and forth never has it flicker; a place counts as free once it has been so for a moment
+  (`free`). It comes back once its place has been free a while (`settle`), and home from another
+  place only much later (`home`), so it changes places seldom and not with every step of a fight.
+  Without a `may`, an urgency has its own: background leaves, useful and wanted dim or leave,
+  vital only dims.
+- **Rest.** A `rest` fades what nobody uses: `unless` a condition holds, or until a number it
+  `watch`es changes.
+- **Light.** A `surface` (paper, a panel) and all in it is drawn as bright as the scene behind
+  allows, down to `dark` at night, following it as an eye does (`adapt`). What is no surface (a
+  mark, a bar over the world) keeps its own brightness.
+- **Tuning** is the document's own `attention` section (`bears`, `calm`, `fall`, `ease`, `quick`,
+  `free`, `settle`, `home`, `margin`, `inset`, `dark`, `adapt`), every field with a default that
+  suits a game played over a full-screen picture.
+- **The report** gives where each element stands and how opaque it is after all this, so a test
+  can lay a document out in a moment and check that nothing stands on a clear rectangle. Nothing is
+  allocated a frame. An element with a tag is painted every frame, what is in it only when how it
+  stands changes; one without costs nothing.

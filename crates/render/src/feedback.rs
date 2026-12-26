@@ -1,4 +1,4 @@
-//! Headless checks of what makes a blow land: the hit flash on a model, blows landing and being
+//! Headless checks of what makes a blow land: its light on the figure it strikes, blows landing and being
 //! struck from one side in the composite, and the camera's roll; and a model dissolving in.
 
 use super::*;
@@ -90,21 +90,6 @@ fn luma(c: [f32; 3]) -> f32 {
     0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
 }
 
-/// A `const NAME: f32 = value;` of a shader.
-fn shader_const(source: &str, name: &str) -> f32 {
-    let line = source.lines().find(|l| l.starts_with(&format!("const {name}: f32 = "))).expect(name);
-    line.rsplit("= ").next().unwrap().trim_end_matches(';').parse().expect(name)
-}
-
-#[test]
-fn a_hit_flash_never_pushes_all_the_way_to_flat_colour() {
-    let source = include_str!("shaders/model.wgsl");
-    for name in ["FLASH_FILL_PUSH", "FLASH_MOST_PUSH"] {
-        let push = shader_const(source, name);
-        assert!((0.0..1.0).contains(&push), "{name} = {push}");
-    }
-}
-
 #[test]
 fn the_axes_are_the_drawn_view_s_and_survive_an_unusable_up() {
     let camera =
@@ -134,51 +119,128 @@ fn the_axes_are_the_drawn_view_s_and_survive_an_unusable_up() {
     }
 }
 
-#[test]
-fn a_hit_flash_pushes_the_rim_furthest_and_keeps_a_darker_core() {
-    let Some(mut renderer) = renderer() else { return };
-    let renderer = &mut renderer;
-    let recipe = r##"{ "name": "ball", "resolution": 0.02,
-        "bones": [ { "name": "hips", "at": [0, 1, 0] } ],
-        "materials": { "skin": { "color": "#9a9a9a", "roughness": 0.7 } },
-        "parts": [ { "name": "ball", "bone": "hips", "material": "skin",
-                     "shape": { "sphere": { "c": [0, 0, 0], "r": 0.5 } } } ] }"##;
+/// A ball half a metre round, of `color`, its middle a metre up.
+fn ball(renderer: &mut Renderer, color: &str) -> crate::ModelId {
+    let recipe = format!(
+        r##"{{ "name": "ball", "resolution": 0.02,
+        "bones": [ {{ "name": "hips", "at": [0, 1, 0] }} ],
+        "materials": {{ "skin": {{ "color": "{color}", "roughness": 0.7 }} }},
+        "parts": [ {{ "name": "ball", "bone": "hips", "material": "skin",
+                     "shape": {{ "sphere": {{ "c": [0, 0, 0], "r": 0.5 }} }} }} ] }}"##
+    );
     let read = |p: &str| (p == "ball.json").then(|| recipe.to_string());
     let baked = integra_model::bake(&integra_model::load("ball.json", &read).expect("recipe")).expect("bakes");
-    let model = renderer.upload_model(&baked);
-    let draw = |renderer: &mut Renderer, flash: [f32; 4]| {
-        let instance = ModelInstance {
-            model,
-            transform: IDENTITY,
-            bones: Shared::EMPTY,
-            tints: Tints::NONE,
-            cloth: Shared::EMPTY,
-            flash,
-            dissolve: ModelInstance::SOLID,
-        };
-        renderer.render_image(&frame(&[], &[instance])).expect("draws")
+    renderer.upload_model(&baked)
+}
+
+fn drawn(renderer: &mut Renderer, model: crate::ModelId, flash: crate::Accent) -> Vec<u8> {
+    let instance = ModelInstance {
+        model,
+        transform: IDENTITY,
+        bones: Shared::EMPTY,
+        tints: Tints::NONE,
+        cloth: Shared::EMPTY,
+        flash,
+        dissolve: ModelInstance::SOLID,
     };
-    let off = draw(renderer, ModelInstance::NO_FLASH);
-    let red = draw(renderer, [1.0, 0.1, 0.05, 1.0]);
-    let white = draw(renderer, [1.0, 1.0, 1.0, 1.0]);
-    let none = draw(renderer, [1.0, 0.1, 0.05, 0.0]);
-    assert_eq!(off, none, "no amount, no flash");
-    // A point just inside the ball's silhouette, on the middle row (the ball's radius at this
-    // camera and `SIZE`).
-    let (c, edge) = (SIZE as i32 / 2, SIZE as i32 / 2 + 23);
-    let (core_off, rim_off) = (mean(&off, c, c, 2), mean(&off, edge, c, 0));
-    let (core_red, rim_red) = (mean(&red, c, c, 2), mean(&red, edge, c, 0));
-    let redder = |on: [f32; 3], off: [f32; 3]| (on[0] - off[0]) - (on[1] - off[1]);
-    assert!(redder(core_red, core_off) > 10.0, "the core takes the flash too: {core_off:?} → {core_red:?}");
-    assert!(
-        redder(rim_red, rim_off) > redder(core_red, core_off),
-        "the rim more than the core: rim {rim_off:?} → {rim_red:?}, core {core_off:?} → {core_red:?}"
-    );
-    let (core_white, rim_white) = (mean(&white, c, c, 2), mean(&white, edge, c, 0));
-    assert!(luma(core_white) > luma(core_off) + 10.0, "a white flash brightens: {core_off:?} → {core_white:?}");
-    assert!(luma(core_white) < luma(rim_white), "a darker core: {core_white:?} against {rim_white:?}");
-    assert!(core_white.iter().all(|v| *v < 250.0), "never flat white: {core_white:?}");
-    assert!(change(mean(&red, 4, 4, 2), mean(&off, 4, 4, 2)) <= 1.0, "only the model flashes");
+    renderer.render_image(&frame(&[], &[instance])).expect("draws")
+}
+
+/// A blow lights the body where it lands, that far and no further, on the side it came from; the
+/// hardest one leaves the body its colour and its shading.
+#[test]
+fn a_blow_lights_the_body_where_it_lands_and_never_whites_it_out() {
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
+    let model = ball(renderer, "#a05030");
+    let hit = |at: [f32; 3], push: [f32; 3], reach: f32, amount: f32| crate::Hit { at, push, reach, amount };
+    let white = [1.0, 1.0, 1.0];
+    let into = [0.0, 0.0, -1.0];
+    let off = drawn(renderer, model, ModelInstance::NO_FLASH);
+    assert_eq!(off, drawn(renderer, model, crate::Accent::hit(white, hit([0.0, 1.0, 0.5], into, 0.2, 0.0))), "none");
+    let nan = hit([f32::NAN, 1.0, 0.5], into, 0.2, 1.0);
+    assert_eq!(off, drawn(renderer, model, crate::Accent::hit(white, nan)), "nor of one that is nowhere");
+
+    // Light, on the middle of its front; the ball's edge on the middle row is 24 pixels out.
+    let c = SIZE as i32 / 2;
+    let light = drawn(renderer, model, crate::Accent::hit(white, hit([0.0, 1.0, 0.5], into, 0.15, 1.0)));
+    let (at_off, at_lit) = (mean(&off, c, c, 1), mean(&light, c, c, 1));
+    assert!(luma(at_lit) > luma(at_off) + 25.0, "lit where it lands: {at_off:?} → {at_lit:?}");
+    for (x, y) in [(c + 14, c), (c - 14, c), (c, c - 14), (4, 4)] {
+        let (a, b) = (mean(&off, x, y, 1), mean(&light, x, y, 1));
+        assert!(change(a, b) <= 1.5, "and not {:?} away: {a:?} → {b:?}", (x - c, y - c));
+    }
+
+    // The hardest there is, over the whole near side.
+    let heavy = drawn(renderer, model, crate::Accent::hit(white, hit([0.0, 1.0, 0.5], into, 1.5, 1.0)));
+    let (front, side) = (mean(&heavy, c, c, 3), mean(&heavy, c - 20, c, 1));
+    assert!(luma(front) > luma(at_off) + 25.0, "{front:?}");
+    assert!(luma(front) > luma(side) + 15.0, "it keeps its shape: {front:?} against {side:?}");
+    for (what, lit) in [("light", at_lit), ("heavy", front)] {
+        assert!(lit[0] < 252.0 && lit[0] > lit[2] + 25.0, "{what}: still its own colour: {lit:?}");
+    }
+
+    // From behind it, its near side stays as it was; and two blows show at once.
+    let behind = drawn(renderer, model, crate::Accent::hit(white, hit([0.0, 1.0, -0.5], [0.0, 0.0, 1.0], 0.6, 1.0)));
+    assert!(change(mean(&off, c, c, 2), mean(&behind, c, c, 2)) <= 1.5, "a blow in its back");
+    let mut two = crate::Accent::hit(white, hit([-0.3, 1.0, 0.4], into, 0.15, 1.0));
+    two.hits[1] = hit([0.3, 1.0, 0.4], into, 0.15, 1.0);
+    let two = drawn(renderer, model, two);
+    for x in [c - 14, c + 14] {
+        assert!(luma(mean(&two, x, c, 1)) > luma(mean(&off, x, c, 1)) + 15.0, "each where it lands");
+    }
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// A figure that stands out is brighter along the side the key light stands on, and hardly changed
+/// anywhere else.
+#[test]
+fn a_figure_that_stands_out_catches_the_scene_s_light_down_one_side() {
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
+    let model = ball(renderer, "#201c1a");
+    let off = drawn(renderer, model, ModelInstance::NO_FLASH);
+    let on = drawn(renderer, model, crate::Accent { stands_out: 1.0, ..crate::Accent::NONE });
+    let c = SIZE as i32 / 2;
+    let gain = |x: i32, y: i32| luma(mean(&on, x, y, 0)) - luma(mean(&off, x, y, 0));
+    // The studio's key stands to the right of the eye.
+    let (near, middle, far) = (gain(c + 22, c - 4), gain(c, c), gain(c - 22, c + 4));
+    assert!(near > 4.0 && near > middle * 1.5 && near > far * 1.5, "{near} against {middle} and {far}");
+    assert!(middle >= 0.0 && far >= 0.0);
+    assert!(change(mean(&off, 4, 4, 2), mean(&on, 4, 4, 2)) <= 1.0, "nothing round it");
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// Effects' lights add so much to what a place holds and no more, however bright they are and
+/// however many, falling off as widely; a lamp lights as it is.
+#[test]
+fn effects_lights_never_bleach_what_they_fall_on() {
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
+    let boxes = wall();
+    let light = |intensity: f32| crate::PointLight {
+        position: [0.0, 1.0, -0.5],
+        radius: 4.0,
+        color: [1.0, 1.0, 1.0],
+        intensity,
+    };
+    let c = SIZE as i32 / 2;
+    let draw = |renderer: &mut Renderer, lights: &[crate::PointLight], lamps: &[crate::Lamp]| {
+        let effects = Effects { lights, lamps, ..Effects::NONE };
+        let image = renderer.render_image(&Frame { effects, ..frame(&boxes, &[]) }).expect("draws");
+        (luma(mean(&image, c, c, 2)), luma(mean(&image, 8, c, 2)))
+    };
+    let (off, off_far) = draw(renderer, &[], &[]);
+    let (faint, _) = draw(renderer, &[light(0.4)], &[]);
+    let (strong, _) = draw(renderer, &[light(40.0)], &[]);
+    let (blinding, blinding_far) = draw(renderer, &[light(4000.0)], &[]);
+    let (crowd, _) = draw(renderer, &[light(4000.0); 6], &[]);
+    let (lamp, _) = draw(renderer, &[], &[crate::Lamp::bare(light(40.0))]);
+    assert!(faint > off + 3.0, "a faint one shows: {off} → {faint}");
+    assert!(strong > faint && blinding < 250.0, "{faint} {strong} {blinding}");
+    assert!(blinding - strong < 25.0 && crowd - blinding < 4.0, "it levels off: {strong} {blinding} {crowd}");
+    assert!(blinding_far > off_far + 3.0 && blinding_far <= blinding, "into a wide pool: {off_far} → {blinding_far}");
+    assert!(lamp > strong + 10.0, "a lamp is the scene's own: {lamp} against {strong}");
     assert!(renderer.take_errors().is_empty());
 }
 
