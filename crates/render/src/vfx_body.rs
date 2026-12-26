@@ -315,7 +315,7 @@ mod tests {
         [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 
     /// What a crowd's auras cost the main thread a frame: 20 bodies of 6000 kept triangles over three
-    /// bones, each spawning the ~130 particles alive of `eight-gates-aura` at `high` (half on its
+    /// bones, each spawning the ~130 particles alive of a chakra aura at `high` (half on its
     /// whole skin, half on named bones). Prints the time; run by name with `--ignored --nocapture`.
     #[test]
     #[ignore]

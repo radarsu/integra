@@ -20,12 +20,12 @@ const HEAVIEST: [&str; 10] = [
     "firework-yae-shin",
     "fire-dragon-flight",
     "nue-reprisal-front",
-    "water-release-flight",
     "lightning-strike",
     "nue-drum-shock",
     "nue-charge-run",
     "thunder-spear-impact",
     "nue-landing-wet",
+    "nue-storm-breaks",
 ];
 const FRAMES: u32 = 240;
 const TIMES: u32 = 9;
