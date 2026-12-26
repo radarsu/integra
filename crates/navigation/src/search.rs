@@ -151,7 +151,7 @@ impl Search {
         let Some(start) = land.locate(asked, from, limits.snap) else { return search };
         let Some(goal) = land.locate(asked, to, limits.snap) else { return search };
         (search.start, search.goal) = (start, goal);
-        if start == goal || land.walkable(asked, start, goal) {
+        if start == goal || land.walkable(asked, start, goal, 0) {
             let corners = vec![Corner { at: land.end(asked, goal, to), link: Link::Walk }];
             search.ready = Some(Path { corners, whole: true, expanded: 0 });
             return search;

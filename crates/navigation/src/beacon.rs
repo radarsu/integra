@@ -168,7 +168,7 @@ impl Query<'_> {
         let Desk { land, walk, cells, .. } = &mut *desk;
         let Some(goal) = beacon.goal else { return Path::default() };
         let Some(start) = land.locate(asked, from, limits.snap) else { return Path::default() };
-        if start == goal || land.walkable(asked, start, goal) {
+        if start == goal || land.walkable(asked, start, goal, 0) {
             let corners = vec![Corner { at: land.end(asked, goal, beacon.to), link: Link::Walk }];
             return Path { corners, whole: true, expanded: 0 };
         }

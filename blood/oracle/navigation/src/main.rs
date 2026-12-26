@@ -67,11 +67,11 @@ impl Source for Town {
         }
     }
 }
-pub const WALKER: Profile = Profile { radius: 0.4, height: 1.8, step: 0.5, slope: 1.0, drop: 3.0, climb: 0.0, cling: false, jump: 0.0 };
+pub const WALKER: Profile = Profile { radius: 0.4, berth: 0.0, height: 1.8, step: 0.5, slope: 1.0, drop: 3.0, climb: 0.0, cling: false, jump: 0.0 };
 pub const PROFILES: [Profile; 5] = [
     WALKER,
     Profile { radius: 0.95, height: 2.5, step: 1.1, climb: 10.0, ..WALKER },
-    Profile { jump: 1.5, drop: 0.0, ..WALKER },
+    Profile { jump: 1.5, drop: 0.0, berth: 0.65, ..WALKER },
     Profile { radius: 0.2, height: 1.2, slope: f32::INFINITY, cling: true, drop: 8.0, ..WALKER },
     Profile { radius: 1.25, height: 3.0, step: 0.4, slope: 0.5, drop: 1.5, ..WALKER },
 ];

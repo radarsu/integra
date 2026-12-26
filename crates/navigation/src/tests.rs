@@ -4,8 +4,17 @@ use integra_kernel::math::Aabb;
 use integra_spatial::{Hull, Segment};
 
 /// A person-sized walker: steps half a metre, walks any land, drops three metres.
-const WALKER: Profile =
-    Profile { radius: 0.4, height: 1.8, step: 0.5, slope: 1.0, drop: 3.0, climb: 0.0, cling: false, jump: 0.0 };
+const WALKER: Profile = Profile {
+    radius: 0.4,
+    berth: 0.0,
+    height: 1.8,
+    step: 0.5,
+    slope: 1.0,
+    drop: 3.0,
+    climb: 0.0,
+    cling: false,
+    jump: 0.0,
+};
 
 fn wall(x0: f32, z0: f32, x1: f32, z1: f32, h: f32) -> Hull {
     Hull::boxed(Aabb { min: Vec3::new(x0, 0.0, z0), max: Vec3::new(x1, h, z1) })
@@ -129,6 +138,118 @@ fn a_climber_takes_a_climb_link_up_a_wall_and_a_walker_does_not() {
     // And down again: a drop for whoever drops that far.
     let down = mesh.query(&src, Profile { drop: 5.0, ..WALKER }).path(to, from, Limits::default());
     assert!(down.whole && down.corners.iter().any(|c| c.link == Link::Drop), "{down:?}");
+}
+
+/// A climber counts a wall it climbs as a wall: between two too close for its body it goes over or round
+/// them, never through, and it climbs them from where its body stands beside them.
+#[test]
+fn a_climber_goes_through_no_gap_its_body_does_not_fit() {
+    let mesh = Mesh::new(DEFAULT);
+    // Two houses 4 m high, a crack between them: none at all, then up to under half its width.
+    for gap in [0.0, 0.1, 0.2, 0.3, 0.4] {
+        let houses = vec![wall(-12.0, 10.0, 0.0, 18.0, 4.0), wall(gap, 10.0, 12.0, 18.0, 4.0)];
+        let src = flat(houses.clone(), 1);
+        let (from, to) = (Vec3::new(0.2, 0.0, 4.0), Vec3::new(0.2, 0.0, 24.0));
+        for climber in [Profile { cling: true, ..WALKER }, Profile { climb: 10.0, ..WALKER }] {
+            let q = mesh.query(&src, climber);
+            let path = q.path(from, to, Limits::default());
+            assert!(path.whole, "{gap}: {path:?}");
+            assert!(!q.raycast(from, to).clear, "{gap}: straight through");
+            let mut at = from;
+            for c in &path.corners {
+                let walked = c.link == Link::Walk && at.y < 1.0 && c.at.y < 1.0;
+                assert!(!walked || !crosses(at, &[*c], &[wall(-12.0, 10.0, 12.0, 18.0, 4.0)]), "{gap}: {path:?}");
+                if c.link == Link::Climb && at.y < c.at.y {
+                    let off = (10.0 - at.z).max(at.z - 18.0).max(at.x.abs() - 12.0);
+                    assert!(off >= 0.25, "{gap}: climbed from {off} m off the wall: {path:?}");
+                }
+                at = c.at;
+            }
+        }
+    }
+}
+
+/// Wherever a wall stands across the tiles, whoever climbs it does, up it and down the other side, and
+/// whoever drops off it does.
+#[test]
+fn a_wall_is_climbed_and_dropped_off_wherever_it_lies_across_the_tiles() {
+    let mesh = Mesh::new(DEFAULT);
+    for (epoch, step) in (0..34).enumerate() {
+        let x = 4.0 + step as f32 * 0.25;
+        // A bank across the whole land, 4 m high and 5 m deep.
+        let src = flat(vec![wall(x, -60.0, x + 5.0, 60.0, 4.0)], 1 + epoch as u64);
+        let (west, top, east) =
+            (Vec3::new(x - 3.0, 0.0, 3.0), Vec3::new(x + 2.5, 4.0, 3.0), Vec3::new(x + 8.0, 0.0, 3.0));
+        for radius in [0.2, 0.4, 0.95] {
+            let climber = Profile { radius, cling: true, ..WALKER };
+            for (from, to) in [(west, east), (east, west)] {
+                let path = mesh.query(&src, climber).path(from, to, Limits::default());
+                assert!(path.whole, "{x} {radius}: {path:?}");
+                let over = length(from, &path.corners);
+                assert!(over < 14.0, "{x} {radius}: straight over it, {over} m: {path:?}");
+            }
+            let dropper = Profile { radius, drop: 5.0, ..WALKER };
+            for to in [west, east] {
+                let path = mesh.query(&src, dropper).path(top, to, Limits::default());
+                assert!(path.whole, "{x} {radius}: {path:?}");
+            }
+        }
+    }
+}
+
+/// A porch under its house's eave: whoever drops that far drops off its edge, the eave over it no ground.
+#[test]
+fn a_porch_is_dropped_off_under_its_eave() {
+    let mesh = Mesh::new(DEFAULT);
+    let porch = Hull::boxed(Aabb { min: Vec3::new(0.0, 0.0, 4.0), max: Vec3::new(8.0, 1.6, 8.0) });
+    let eave = Hull::boxed(Aabb { min: Vec3::new(0.0, 4.4, 2.5), max: Vec3::new(8.0, 4.6, 8.0) });
+    let src = flat(vec![porch, eave], 1);
+    let (from, to) = (Vec3::new(4.0, 1.6, 6.0), Vec3::new(4.0, 0.0, 1.0));
+    let path = mesh.query(&src, WALKER).path(from, to, Limits::default());
+    assert!(path.whole && path.corners.iter().any(|c| c.link == Link::Drop), "{path:?}");
+    assert!(length(from, &path.corners) < 5.5, "straight off its edge: {path:?}");
+}
+
+/// A profile with a berth: a gap its body fits but its berth does not is gone round by one further off,
+/// the line pulled straight does not cut back through it, and it is gone through where there is no other.
+#[test]
+fn a_berth_keeps_a_way_out_of_a_squeeze_it_can_go_round() {
+    let mesh = Mesh::new(DEFAULT);
+    let easy = Profile { berth: 0.65, ..WALKER };
+    let (from, to) = (Vec3::new(0.0, 0.0, 4.0), Vec3::new(0.0, 0.0, 16.0));
+    // A wall across the land, a slit at the middle of it (at 0) and a gate 12 m off.
+    for slit in [0.85, 1.0] {
+        let half = slit * 0.5;
+        let (left, right) = (wall(-60.0, 10.0, -half, 10.3, 3.0), wall(half, 10.0, 12.0, 10.3, 3.0));
+        let both = flat(vec![left, right, wall(15.0, 10.0, 60.0, 10.3, 3.0)], (slit * 100.0) as u64);
+        let straight = mesh.query(&both, WALKER).path(from, to, Limits::default());
+        assert_eq!(straight.corners.len(), 1, "whoever fits goes straight through: {straight:?}");
+        let q = mesh.query(&both, easy);
+        let round = q.path(from, to, Limits::default());
+        assert!(round.whole && round.corners.iter().any(|c| c.at.x > 12.0), "round by the gate: {round:?}");
+        assert!(!q.raycast(from, to).clear, "no straight line through the slit");
+        // Beside a wall is no squeeze: a line along one is walked.
+        assert!(q.raycast(Vec3::new(-30.0, 0.0, 9.6), Vec3::new(-5.0, 0.0, 9.6)).clear);
+        let only = flat(vec![left, wall(half, 10.0, 60.0, 10.3, 3.0)], (slit * 100.0) as u64 + 1);
+        let through = mesh.query(&only, easy).path(from, to, Limits::default());
+        assert!(through.whole && length(from, &through.corners) < 14.0, "the only way there is: {through:?}");
+    }
+    // Wherever the slit lies, no line of the way pulled straight goes back through it.
+    for k in 0..48 {
+        let (slit, gate) = (-8.0 + k as f32 * 0.25, 5.0);
+        let walls = [wall(-60.0, 10.0, slit - 0.45, 10.3, 3.0), wall(slit + 0.45, 10.0, gate, 10.3, 3.0)];
+        let src = flat([&walls[..], &[wall(gate + 3.0, 10.0, 60.0, 10.3, 3.0)]].concat(), 1000 + k);
+        let path = mesh.query(&src, easy).path(from, to, Limits::default());
+        let mut at = from;
+        for c in &path.corners {
+            if at.z < 10.15 && c.at.z >= 10.15 {
+                let x = at.x + (c.at.x - at.x) * (10.15 - at.z) / (c.at.z - at.z);
+                assert!(x > gate, "through the slit at {slit}: {path:?}");
+            }
+            at = c.at;
+        }
+        assert!(path.whole, "{path:?}");
+    }
 }
 
 #[test]

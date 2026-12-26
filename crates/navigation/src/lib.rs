@@ -208,7 +208,7 @@ struct Cache {
     count: usize,
     /// The tiles found for recent epochs.
     epochs: Vec<(u64, Found)>,
-    layers: Map<(u64, [u32; 8]), Used<Layer>>,
+    layers: Map<(u64, [u32; 9]), Used<Layer>>,
     clock: u64,
     /// How many tiles and layers were built.
     built: (u64, u64),
@@ -423,7 +423,7 @@ struct Asked<'a> {
 #[derive(Default)]
 struct Land {
     epoch: u64,
-    key: [u32; 8],
+    key: [u32; 9],
     tiles: Vec<Arc<Tile>>,
     tile_at: Grid,
     layers: Vec<Arc<Layer>>,
@@ -434,7 +434,7 @@ struct Land {
 }
 
 impl Land {
-    fn open(&mut self, epoch: u64, key: [u32; 8]) {
+    fn open(&mut self, epoch: u64, key: [u32; 9]) {
         (self.epoch, self.key) = (epoch, key);
         self.tiles.clear();
         self.tile_at.clear();

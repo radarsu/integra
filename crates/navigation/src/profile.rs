@@ -2,16 +2,19 @@
 //! it gets from one floor to the next ([`Link`]).
 
 /// What an agent can do, which decides where it goes: a box `radius` either way across and
-/// `height` tall, stepping up ledges of solid no higher than `step`, walking up the land no
-/// steeper than `slope` (rise over run; `f32::INFINITY`: any), dropping down no further than
-/// `drop`, climbing walls no higher than `climb` (0: it climbs none) or any wall at all
-/// (`cling`), and jumping gaps no wider than `jump` metres (0: none).
+/// `height` tall, going between two walls with less than its `berth` either way only where every
+/// other way is far longer (0, or no wider than its `radius`: wherever it fits), stepping up ledges
+/// of solid no higher than `step`, walking up the land no steeper than `slope` (rise over run;
+/// `f32::INFINITY`: any), dropping down no further than `drop`, climbing walls no higher than
+/// `climb` (0: it climbs none) or any wall at all (`cling`) from where its box stands beside them,
+/// and jumping gaps no wider than `jump` metres (0: none).
 ///
 /// Every number is part of what the navigation keeps per profile, so a game uses a few fixed
 /// profiles (one per kind of walker), not one made up per agent.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Profile {
     pub radius: f32,
+    pub berth: f32,
     pub height: f32,
     pub step: f32,
     pub slope: f32,
@@ -23,9 +26,10 @@ pub struct Profile {
 
 impl Profile {
     /// The profile to the bit: what what is kept for it is kept under.
-    pub fn key(&self) -> [u32; 8] {
+    pub fn key(&self) -> [u32; 9] {
         [
             self.radius.to_bits(),
+            self.berth.to_bits(),
             self.height.to_bits(),
             self.step.to_bits(),
             self.slope.to_bits(),

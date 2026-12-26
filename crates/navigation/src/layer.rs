@@ -6,11 +6,20 @@
 //! **Clearance** (Harabor and Botea's annotated grids). A floor's clearance is how many columns
 //! out, counted in rings (Chebyshev), the nearest column is that would stop a body standing on it:
 //! one with no floor near its feet with the room over it for the profile's height (a wall, a low
-//! ceiling). A void or a drop stops nothing. A box `radius` either way stands where the clearance
-//! is at least `radius / cell`, rounded up. Clearance is counted no further than `Config::reach`
-//! rings, and only from columns within the tile's window, which reaches that far and two columns
-//! more past the core: so the clearance of a column of the core, and of the columns just outside
-//! it, is the same whichever tile's window it is counted in.
+//! ceiling). A void or a drop stops nothing, and neither does the land's own slope for whoever
+//! climbs it; a wall stops everyone, those who climb it too: it is climbed from beside it
+//! ([`Layer::beyond`]), and two of them too close together are passed by nobody. A box `radius`
+//! either way stands where the clearance is at least `radius / cell`, rounded up. Clearance is
+//! counted no further than `Config::reach` rings, and only from columns within the tile's window,
+//! which reaches that far and two columns more past the core: so the clearance of a column of the
+//! core, and of the columns just outside it, is the same whichever tile's window it is counted in.
+//!
+//! **Squeezes.** The rounding of a grid lets a body through a gap up to a column and a bit narrower
+//! than it is, and a gap just as wide is a poor way to be led by. A profile with a berth wider than
+//! its radius ([`Profile::berth`]) goes through what is narrower than the berth (a floor it stands
+//! on with less room than that, and no more a step aside: between two walls, never beside one) only
+//! where every other way is far longer ([`SQUEEZE`] a column), and no straight line it walks cuts
+//! through one its way went round.
 //!
 //! **Moves found once.** Every move from each floor stood on in the core and the ring of columns
 //! round it (where it gets to the eight ways, how, and what it costs) is found as the layer is made
@@ -37,8 +46,9 @@ use std::sync::{Arc, OnceLock};
 /// What a column's width costs to walk straight across, and diagonally. No move costs less than the first.
 pub(crate) const STRAIGHT: u32 = 100;
 pub(crate) const DIAGONAL: u32 = 141;
-/// What walking along a wall a climber could climb onto costs on top, per column.
-const HUG: u32 = 60;
+/// What going through a squeeze (see the module docs) costs on top, per column: as much as twenty
+/// metres of open ground.
+const SQUEEZE: u32 = 8000;
 
 /// The eight neighbours of a column: the four straight ones first, each beside its opposite.
 const AROUND: [Coord; 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)];
@@ -149,9 +159,9 @@ pub(crate) struct Layer {
     need: u8,
     /// Every floor of the window's clearance (0: no room to stand there at all).
     clear: Vec<u8>,
-    /// For a profile that climbs (whose clearance does not count the walls it climbs onto): the
-    /// clearance counting them, so a way that keeps off them costs less than one along them.
-    tight: Vec<u8>,
+    /// For a profile with a berth, whether each floor of the window is a squeeze (see the module
+    /// docs); empty for one without.
+    squeeze: Vec<bool>,
     /// The core's first and one-past-last column along each axis, in the window.
     core: [i32; 2],
     /// Every window floor's place in `rows` ([`NOWHERE`]: not stood on, or outside the core and its
@@ -172,17 +182,17 @@ pub(crate) struct Layer {
 
 impl Layer {
     pub fn new(config: &Config, tile: Arc<Tile>, profile: Profile) -> Layer {
-        let need = ((profile.radius / config.cell).ceil() as i32).clamp(1, config.reach as i32) as u8;
+        let rings = |width: f32| ((width / config.cell).ceil() as i32).clamp(1, config.reach as i32) as u8;
+        let (need, wide) = (rings(profile.radius), rings(profile.berth));
         let (t, m) = (config.tile as i32, config.margin() as i32);
-        let climbs = profile.cling || profile.climb > 0.0;
-        let clear = clearance(&profile, &tile, config.reach as u8, climbs);
-        let tight = if climbs { clearance(&profile, &tile, config.reach as u8, false) } else { Vec::new() };
+        let clear = clearance(&profile, &tile, config.reach as u8);
+        let squeeze = if wide > need { squeezes(&profile, &tile, &clear, need, wide) } else { Vec::new() };
         let mut layer = Layer {
             tile,
             profile,
             need,
             clear,
-            tight,
+            squeeze,
             core: [m, m + t],
             row: Vec::new(),
             rows: Vec::new(),
@@ -202,6 +212,12 @@ impl Layer {
     #[inline]
     pub fn passable(&self, f: usize) -> bool {
         self.clear[f] >= self.need
+    }
+
+    /// Whether window floor `f` is a squeeze (see the module docs).
+    #[inline]
+    pub fn squeezes(&self, f: usize) -> bool {
+        self.squeeze.get(f).is_some_and(|&s| s)
     }
 
     /// Whether window column `(u, v)` is in the core.
@@ -328,10 +344,13 @@ impl Layer {
             }
         }
         best.map(|(g, link, _)| {
-            let along = self.tight.get(g).is_some_and(|&t| t < self.need);
-            let cost = price(a, &tile.floors[g], link, straight, tile.cell);
-            Move::new(g, link, cost + if along { HUG } else { 0 })
+            Move::new(g, link, price(a, &tile.floors[g], link, straight, tile.cell) + self.squeezing(g))
         })
+    }
+
+    /// What going onto window floor `g` costs on top for its being a squeeze.
+    fn squeezing(&self, g: usize) -> u32 {
+        if self.squeezes(g) { SQUEEZE } else { 0 }
     }
 
     /// Where the profile on window floor `f` gets to the way `d` of [`AROUND`], if it does, found now. A
@@ -344,45 +363,60 @@ impl Layer {
             return None;
         }
         if d < 4 {
-            return self.best(f, u, v, true).or_else(|| self.landing(f, AROUND[d]));
+            return self.best(f, u, v, true).or_else(|| self.beyond(f, AROUND[d]));
         }
         let (x, z) = BESIDE[d - 4];
         let walks = |d: usize| self.find_move(f, d).is_some_and(Move::walks);
         if walks(x) && walks(z) { self.best(f, u, v, false) } else { None }
     }
 
-    /// Where the profile on window floor `f` lands dropping off a ledge the straight way `way`
-    /// when the column below the ledge is too near its wall to stand in: the first floor it stands
-    /// on further out, within its clearance's need and a column, lower than `f` by more than a step
-    /// and no more than its drop, with nothing between rising over that floor by more than a step.
-    fn landing(&self, f: usize, way: Coord) -> Option<Move> {
+    /// Where the profile on window floor `f` gets to up or down a wall the straight way `way`, when
+    /// the column beside is too near the wall to stand in: the first floor it stands on further out,
+    /// within its clearance's need and a column, more than a step lower or higher than `f`.
+    /// - **Down** off a ledge (dropping, or climbing down what is too deep to drop), landing clear of
+    ///   the wall under it.
+    /// - **Up** a wall that rises from about its feet, for whoever climbs it, from as near it as its
+    ///   body stands.
+    ///
+    /// Nothing between the two may be in the way: rising over the lower of them by more than a step,
+    /// but high enough over the upper.
+    fn beyond(&self, f: usize, way: Coord) -> Option<Move> {
         let (tile, p) = (&*self.tile, &self.profile);
-        if !(p.drop > p.step) {
+        if !(p.drop > p.step || p.climbs(p.step)) {
             return None;
         }
         let a = &tile.floors[f];
         let beside = |k: i32| {
             let (u, v) = (i32::from(a.u) + way.0 * k, i32::from(a.v) + way.1 * k);
-            tile.in_window(u, v).then(|| tile.column(tile.column_of(u, v)))
+            tile.in_window(u, v).then(|| &tile.floors[tile.column(tile.column_of(u, v))])
         };
-        // Over a ledge: the column beside has nothing as high as a step under its feet.
-        if beside(1)?.any(|g| tile.floors[g].y >= a.y - p.step) {
-            return None;
-        }
-        let open = |b: &Floor, k: i32| {
-            (1..k).all(|j| {
-                beside(j).is_some_and(|floors| {
-                    tile.floors[floors].iter().all(|h| h.y <= b.y + p.step || h.base >= a.y + p.height)
-                })
-            })
+        // Over a ledge: the column beside has nothing from a step under its feet up to its head (an eave
+        // over it is no ground).
+        let ledge = beside(1)?.iter().all(|h| h.y < a.y - p.step || h.base >= a.y + p.height);
+        let open = |k: i32, foot: f32, head: f32| {
+            (1..k).all(|j| beside(j).is_some_and(|fs| fs.iter().all(|h| h.y <= foot + p.step || h.base >= head)))
         };
         for k in 2..=i32::from(self.need) + 1 {
-            for g in beside(k)? {
+            let (u, v) = (i32::from(a.u) + way.0 * k, i32::from(a.v) + way.1 * k);
+            if !tile.in_window(u, v) {
+                return None;
+            }
+            for g in tile.column(tile.column_of(u, v)).filter(|&g| self.passable(g)) {
                 let b = &tile.floors[g];
-                let down = a.y - b.y;
-                if self.passable(g) && down > p.step && down <= p.drop && b.y + b.room >= a.y + p.height && open(b, k) {
-                    let cost = price(a, b, Link::Drop, true, tile.cell) + (k as u32 - 1) * STRAIGHT;
-                    return Some(Move::new(g, Link::Drop, cost));
+                let (up, down) = (b.y - a.y, a.y - b.y);
+                let link = if down > p.step {
+                    let head = a.y + p.height;
+                    let clear = ledge && b.y + b.room >= head && open(k, b.y, head);
+                    let by = if down <= p.drop { Some(Link::Drop) } else { p.climbs(down).then_some(Link::Climb) };
+                    by.filter(|_| clear)
+                } else {
+                    let head = b.y + p.height * 0.5;
+                    let clear = up > p.step && b.base <= a.y + p.step && a.y + a.room >= head && open(k, a.y, head);
+                    (clear && p.climbs(up)).then_some(Link::Climb)
+                };
+                if let Some(link) = link {
+                    let cost = price(a, b, link, true, tile.cell) + (k as u32 - 1) * STRAIGHT;
+                    return Some(Move::new(g, link, cost + self.squeezing(g)));
                 }
             }
         }
@@ -438,7 +472,7 @@ impl Layer {
     }
 
     /// What leads to each floor stood on in the core and its ring: every move of its rows turned round, the
-    /// jumps, and the drops over a ledge from further out than the ring that land in the core.
+    /// jumps, and the ways up and down walls ([`Layer::beyond`]) from further out than the ring into the core.
     fn turned_round(&self) -> Into {
         let tile = &*self.tile;
         // The place in `rows` a move leads to, and the move.
@@ -457,7 +491,7 @@ impl Layer {
                 self.jumps(from).for_each(|j| lead(from, leap(j), outside));
             }
         }
-        if self.profile.drop > self.profile.step {
+        if self.profile.drop > self.profile.step || self.profile.climbs(self.profile.step) {
             let [lo, hi] = self.core;
             for (d, (du, dv)) in AROUND.into_iter().enumerate().take(4) {
                 for out in 2..=i32::from(self.need) + 1 {
@@ -550,22 +584,31 @@ impl Layer {
     }
 
     /// The floors the profile crosses between, either way, at column `(u, v)` of a side whose way out is
-    /// `d`, ascending.
+    /// `d`, ascending: from the columns beside the side, and up and down a wall ([`Layer::beyond`]) from as
+    /// far behind them as that reaches over it.
     fn pairs_across(&self, u: i32, v: i32, d: usize) -> Vec<(u32, u32)> {
         let tile = &*self.tile;
+        let (du, dv) = AROUND[d];
+        let floors = |k: i32| tile.column(tile.column_of(u + du * k, v + dv * k)).filter(|&f| self.passable(f));
         let mut pairs = Vec::new();
-        for f in tile.column(tile.column_of(u, v)).filter(|&f| self.passable(f)) {
-            let m = self.moves(f).to[d];
-            if m != Move::NONE {
-                pairs.push((f as u32, m.floor() as u32));
+        for back in 0..=i32::from(self.need) {
+            for f in floors(-back) {
+                let m = self.moves(f).to[d];
+                if m != Move::NONE && !self.on_core(m.floor()) {
+                    pairs.push((f as u32, m.floor() as u32));
+                }
             }
-        }
-        for f in tile.column(tile.column_of(u + AROUND[d].0, v + AROUND[d].1)).filter(|&f| self.passable(f)) {
-            // The way back: the ways come in pairs, each beside its opposite.
-            let m = self.moves(f).to[d ^ 1];
-            let pair = (m.floor() as u32, f as u32);
-            if m != Move::NONE && !pairs.contains(&pair) {
-                pairs.push(pair);
+            for f in floors(1 + back) {
+                // The way back: the ways come in pairs, each beside its opposite. (Past the ring, found now.)
+                let m =
+                    if back == 0 { self.moves(f).to[d ^ 1] } else { self.find_move(f, d ^ 1).unwrap_or(Move::NONE) };
+                if m == Move::NONE || !self.on_core(m.floor()) {
+                    continue;
+                }
+                let pair = (m.floor() as u32, f as u32);
+                if !pairs.contains(&pair) {
+                    pairs.push(pair);
+                }
             }
         }
         pairs.sort_unstable();
@@ -643,10 +686,10 @@ fn leap(j: &Jump) -> Move {
 }
 
 /// Whether a body of `p` on `a` is not stopped by column `c` beside it, `dist` metres off: the column is
-/// empty, or some floor of it is no higher than it steps (or drops away) with the room over it, or
-/// (`lenient`) is one it climbs onto. A barrier stops a body beside it as a wall does, whatever its
-/// height, unless it lies lower than a step.
-fn unstopped(p: &Profile, tile: &Tile, a: &Floor, c: usize, dist: f32, lenient: bool) -> bool {
+/// empty, or some floor of it is no higher than it steps (or drops away), or is the land's own slope and
+/// one it walks or climbs, with the room over it. A barrier stops a body beside it as a wall does,
+/// whatever its height, unless it lies lower than a step.
+fn unstopped(p: &Profile, tile: &Tile, a: &Floor, c: usize, dist: f32) -> bool {
     let floors = &tile.floors[tile.column(c)];
     floors.is_empty()
         || floors.iter().any(|b| {
@@ -655,27 +698,22 @@ fn unstopped(p: &Profile, tile: &Tile, a: &Floor, c: usize, dist: f32, lenient: 
             }
             let land = a.surface & b.surface & surface::LAND != 0;
             let rise = b.y - a.y;
-            let beside =
-                (rise <= p.step || (land && rise <= p.slope * dist)) && b.y + b.room >= a.y.max(b.y) + p.height;
-            beside || (lenient && rise > 0.0 && p.climbs(rise) && b.base <= a.y + p.step)
+            (rise <= p.step || (land && (rise <= p.slope * dist || p.climbs(rise))))
+                && b.y + b.room >= a.y.max(b.y) + p.height
         })
 }
 
 /// Every floor's clearance (see the module docs): what stops a body is a column it could not stand
-/// beside, unless (`lenient`) it climbs onto it. Counted out from every stopped floor at once.
-fn clearance(p: &Profile, tile: &Tile, reach: u8, lenient: bool) -> Vec<u8> {
+/// beside. Counted out from every stopped floor at once.
+fn clearance(p: &Profile, tile: &Tile, reach: u8) -> Vec<u8> {
     let mut clear = vec![0u8; tile.floors.len()];
     let mut queue: Vec<u32> = Vec::new();
-    let beside = |a: &Floor, d: usize| {
-        let (u, v) = (i32::from(a.u) + AROUND[d].0, i32::from(a.v) + AROUND[d].1);
-        tile.in_window(u, v).then(|| tile.column_of(u, v))
-    };
     for (f, a) in tile.floors.iter().enumerate() {
         if a.room < p.height || barrier(a) {
             continue;
         }
         let stopped =
-            (0..8).any(|d| beside(a, d).is_some_and(|c| !unstopped(p, tile, a, c, across(d < 4, tile.cell), lenient)));
+            (0..8).any(|d| beside(tile, a, d).is_some_and(|c| !unstopped(p, tile, a, c, across(d < 4, tile.cell))));
         clear[f] = if stopped { 1 } else { reach };
         if stopped {
             queue.push(f as u32);
@@ -691,7 +729,7 @@ fn clearance(p: &Profile, tile: &Tile, reach: u8, lenient: bool) -> Vec<u8> {
         }
         let a = &tile.floors[f as usize];
         for d in 0..8 {
-            let Some(c) = beside(a, d) else { continue };
+            let Some(c) = beside(tile, a, d) else { continue };
             for g in tile.column(c) {
                 if clear[g] > next && classify(p, a, &tile.floors[g], across(d < 4, tile.cell)) == Some(Link::Walk) {
                     clear[g] = next;
@@ -701,4 +739,24 @@ fn clearance(p: &Profile, tile: &Tile, reach: u8, lenient: bool) -> Vec<u8> {
         }
     }
     clear
+}
+
+/// The window column the way `d` of [`AROUND`] from floor `a`, if there is one.
+fn beside(tile: &Tile, a: &Floor, d: usize) -> Option<usize> {
+    let (u, v) = (i32::from(a.u) + AROUND[d].0, i32::from(a.v) + AROUND[d].1);
+    tile.in_window(u, v).then(|| tile.column_of(u, v))
+}
+
+/// Which floors are squeezes (see the module docs), of clearances `clear`: stood on (`need`), with less
+/// room than the berth (`wide`), and none with as much a step away.
+fn squeezes(p: &Profile, tile: &Tile, clear: &[u8], need: u8, wide: u8) -> Vec<bool> {
+    let roomy = |a: &Floor, d: usize| {
+        beside(tile, a, d).is_some_and(|c| {
+            tile.column(c).any(|g| {
+                clear[g] >= wide && classify(p, a, &tile.floors[g], across(d < 4, tile.cell)) == Some(Link::Walk)
+            })
+        })
+    };
+    let close = |(a, &c): (&Floor, &u8)| (need..wide).contains(&c) && !(0..8).any(|d| roomy(a, d));
+    tile.floors.iter().zip(clear).map(close).collect()
 }

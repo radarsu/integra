@@ -38,8 +38,19 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
 - **Links.** Between neighbouring columns a profile walks (a step of solid no higher than its
   `step`, the land no steeper than its `slope`), drops (no further than its `drop`, landing clear
   of the wall it dropped from) or climbs (a wall rising from its feet: `climb`, or any for
-  `cling`); across a gap it jumps (found when the tile is built). A path's corners say how each is
-  reached (`Link`), so a monster turns onto a wall where its way climbs one.
+  `cling`, from as near it as its body stands); across a gap it jumps (found when the tile is
+  built). A path's corners say how each is reached (`Link`), so a monster turns onto a wall where
+  its way climbs one.
+- **A wall is a wall to whoever climbs it, too.** Clearance counts every wall, climbed or not: a
+  climber gets over a house, never through the crack between two. Only the land's own slope stops
+  no climber (a heightfield has no cracks).
+- **Berth.** A grid rounds: a gap up to a column and a bit narrower than a body is let through, and
+  one it only just fits is a poor way to lead anybody by. A profile may ask for more room than its
+  body needs (`Profile::berth`): between two walls closer than that (a *squeeze*: no more room a
+  step aside; beside one wall is none) every column costs as much as twenty metres of open ground,
+  so it is gone through only where there is hardly another way, and no straight line, pulled or
+  asked for (`raycast`), cuts through one the way went round. It costs nothing to a profile without
+  one (Shinobi Society's monsters and bots); its guide leads with one.
 - **Barriers.** A run of the ground whose surface is `surface::BARRIER` (a wall of force: the
   game's seals, `hazards`, from the ground they stand on to their top) is a wall to every profile,
   however low it is: its top is no floor, nobody climbs it, and no straight line is walked through

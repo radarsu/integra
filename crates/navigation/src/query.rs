@@ -77,12 +77,12 @@ impl<'a> Query<'a> {
     /// How far the profile walks in a straight line from `from` (an agent's feet) towards `to`:
     /// all the way (`clear`: onto a floor within a step, or a metre, of `to`'s height), or as far as
     /// `reached` (where the first step it does not walk begins: a wall, a ledge, a drop, too
-    /// narrow). A start on no floor it stands on reaches nothing.
+    /// narrow, or narrower than its berth: [`Profile::berth`]). A start on no floor it stands on reaches nothing.
     pub fn raycast(&self, from: Vec3, to: Vec3) -> Ray {
         let (asked, mut desk) = self.work();
         let land = &mut desk.land;
         let Some(start) = land.locate(asked, from, 0.0) else { return Ray { clear: false, reached: from } };
-        let (end, all) = land.walk_line(asked, start, column_at(to.x, self.cell()), column_at(to.z, self.cell()));
+        let (end, all) = land.walk_line(asked, start, column_at(to.x, self.cell()), column_at(to.z, self.cell()), 0);
         let reached = land.point(asked, end);
         let clear = all && (reached.y - to.y).abs() <= self.profile.step.max(1.0);
         Ray { clear, reached: if clear { Vec3::new(to.x, reached.y, to.z) } else { reached } }

@@ -11,6 +11,12 @@ use integra_kernel::math::Vec3;
 /// The furthest a corner's line is tried ahead, in columns.
 const AHEAD: usize = 160;
 
+/// How many squeezes cells lead through after the one at `a` up to the one at `b`, of how many up to each
+/// ([`Land::squeezed`]).
+fn between(squeezed: &[u32], a: usize, b: usize) -> u32 {
+    squeezed.get(b).map_or(0, |so_far| so_far - squeezed[a])
+}
+
 /// Where a straight walk is: the window floor and column it stands on, how many columns are left along each
 /// axis, and the line's two sides of the comparison that says which way it goes next.
 struct Line {
@@ -24,10 +30,13 @@ struct Line {
     /// Which way it goes along each axis, and how much a step along each adds to its side.
     step: (i32, i32),
     adds: (i64, i64),
+    /// How many more squeezes it may go through ([`Layer::squeezes`]).
+    spare: u32,
 }
 
 impl Line {
-    /// Walk on for as long as it stays in `layer`'s core and each step is walked: false once one is not.
+    /// Walk on for as long as it stays in `layer`'s core and each step is walked (and no squeeze more than it
+    /// may go through): false once one is not.
     fn stride(&mut self, layer: &Layer) -> bool {
         let (sx, sz) = self.step;
         let (x, z, both) = (direction(sx, 0), direction(0, sz), direction(sx, sz));
@@ -42,6 +51,12 @@ impl Line {
             let m = layer.moves(self.f).to[d];
             if !m.walks() {
                 return false;
+            }
+            if layer.squeezes(m.floor()) {
+                if self.spare == 0 {
+                    return false;
+                }
+                self.spare -= 1;
             }
             self.f = m.floor();
             if d != z {
@@ -127,9 +142,9 @@ impl Land {
 
     /// Walk the straight line from `a`'s column to `(bi, bk)`, column by column (an integer line: where
     /// it passes exactly through a corner it steps diagonally, and the step checks both columns
-    /// beside), as long as each step is walked: the spot it ended on, and whether that was all the
-    /// way.
-    pub fn walk_line(&mut self, asked: Asked, a: Spot, bi: i32, bk: i32) -> (Spot, bool) {
+    /// beside), as long as each step is walked and it goes through no more than `spare` squeezes: the spot
+    /// it ended on, and whether that was all the way.
+    pub fn walk_line(&mut self, asked: Asked, a: Spot, bi: i32, bk: i32, spare: u32) -> (Spot, bool) {
         let (dx, dz) = (bi - a.i, bk - a.k);
         let (nx, nz) = (dx.unsigned_abs(), dz.unsigned_abs());
         let mut line = Line {
@@ -142,6 +157,7 @@ impl Land {
             rhs: i64::from(nx),
             step: (if dx > 0 { 1 } else { -1 }, if dz > 0 { 1 } else { -1 }),
             adds: (2 * i64::from(nz), 2 * i64::from(nx)),
+            spare,
         };
         let mut at = a;
         while line.along > 0 || line.across > 0 {
@@ -158,18 +174,35 @@ impl Land {
         (at, true)
     }
 
-    /// Whether the straight line from `a` to `b` is walked, ending on `b`'s floor.
-    pub fn walkable(&mut self, asked: Asked, a: Spot, b: Spot) -> bool {
-        self.walk_line(asked, a, b.i, b.k) == (b, true)
+    /// Whether the straight line from `a` to `b` is walked, ending on `b`'s floor, through no more than
+    /// `spare` squeezes.
+    pub fn walkable(&mut self, asked: Asked, a: Spot, b: Spot, spare: u32) -> bool {
+        self.walk_line(asked, a, b.i, b.k, spare) == (b, true)
+    }
+
+    /// How many squeezes `cells` go through up to each of them (empty: the profile knows none).
+    fn squeezed(&mut self, asked: Asked, cells: &[(Spot, Link)]) -> Vec<u32> {
+        if asked.profile.berth <= asked.profile.radius {
+            return Vec::new();
+        }
+        let mut so_far = 0;
+        let mut count = |&(spot, _): &(Spot, Link)| {
+            let at = self.at(asked, spot.i, spot.k);
+            let layer = &self.layers[at];
+            so_far += u32::from(layer.tile.floor_of(spot).is_some_and(|f| layer.squeezes(f)));
+            so_far
+        };
+        cells.iter().map(&mut count).collect()
     }
 
     /// `cells` (each spot after the first with how it is reached) pulled straight, into `out`: a corner
     /// where the line bends round what is not walked straight, and at both ends of every link
-    /// that is not a walk; at most `want` corners. The first so many corners are the same however many are
-    /// wanted.
+    /// that is not a walk; at most `want` corners. No line goes through more squeezes than the cells it
+    /// stands for. The first so many corners are the same however many are wanted.
     pub fn pull(&mut self, asked: Asked, cells: &[(Spot, Link)], want: usize, out: &mut Vec<Corner>) {
         out.clear();
         let n = cells.len();
+        let squeezed = self.squeezed(asked, cells);
         let (mut anchor, mut i) = (0, 1);
         while i < n && out.len() < want {
             let (spot, link) = cells[i];
@@ -180,8 +213,9 @@ impl Land {
                 self.corner(asked, spot, link, out);
                 anchor = i;
                 i += 1;
-            } else if i - anchor <= AHEAD && self.walkable(asked, cells[anchor].0, spot) {
-                i = self.furthest(asked, cells, anchor, i) + 1;
+            } else if i - anchor <= AHEAD && self.walkable(asked, cells[anchor].0, spot, between(&squeezed, anchor, i))
+            {
+                i = self.furthest(asked, cells, &squeezed, anchor, i) + 1;
             } else if anchor == i - 1 {
                 self.corner(asked, spot, Link::Walk, out);
                 anchor = i;
@@ -204,13 +238,14 @@ impl Land {
     /// The furthest cell on from `i` still walked straight from `anchor`, before the next link that is not a
     /// walk and within the furthest tried: galloping out (one, two, four... cells on) and halving
     /// back, not every cell's line walked in turn.
-    fn furthest(&mut self, asked: Asked, cells: &[(Spot, Link)], anchor: usize, i: usize) -> usize {
+    fn furthest(&mut self, asked: Asked, cells: &[(Spot, Link)], squeezed: &[u32], anchor: usize, i: usize) -> usize {
         let end = cells.len().min(anchor + AHEAD + 1);
         let stop = (i + 1..end).find(|&j| cells[j].1 != Link::Walk).unwrap_or(end);
         let from = cells[anchor].0;
+        let mut walked = |j: usize| self.walkable(asked, from, cells[j].0, between(squeezed, anchor, j));
         let (mut ok, mut bad, mut step) = (i, stop, 1);
         while ok + step < stop {
-            if !self.walkable(asked, from, cells[ok + step].0) {
+            if !walked(ok + step) {
                 bad = ok + step;
                 break;
             }
@@ -219,7 +254,7 @@ impl Land {
         }
         while bad - ok > 1 {
             let mid = (ok + bad) / 2;
-            if self.walkable(asked, from, cells[mid].0) {
+            if walked(mid) {
                 ok = mid;
             } else {
                 bad = mid;
