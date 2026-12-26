@@ -395,6 +395,27 @@ pub struct RenderVertex {
 }
 
 impl Cloth {
+    /// Cloth nothing here moves, from `first_vertex` and `first_index` on: whoever draws the model
+    /// writes its vertices each frame ([`crate::rope`]). One pin stands for it.
+    pub fn unsimulated(first_vertex: u32, first_index: u32) -> Cloth {
+        let pin = Particle {
+            rest: V3::ZERO,
+            joints: [0; 4],
+            weights: [255, 0, 0, 0],
+            centre: V3::ZERO,
+            inv_mass: 0.0,
+            reach: 0.0,
+            anchor: 0,
+            anchor_length: 0.0,
+            frame: 0,
+            frame_sign: 1.0,
+            piece: 0,
+            colliders: [NONE; SLOTS],
+            sides: 0,
+        };
+        Cloth { first_vertex, first_index, particles: vec![pin], ..Cloth::default() }
+    }
+
     /// The simulated surface (outer side, outward winding).
     pub fn triangles(&self) -> &[[u32; 3]] {
         &self.triangles

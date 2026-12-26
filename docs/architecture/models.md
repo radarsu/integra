@@ -242,6 +242,15 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   per-draw vertex buffer and draws unskinned in every pass (shadows, AO prepass, outlines);
   without a state the same vertices are skinned like the body. It runs on the CPU in Rust (in the
   browser as WebAssembly) for the figures near the viewer; nothing of it reaches the simulation.
+- **A rope is a model laid along a path** (`integra_model::rope`): a tube of 144 rings with maps of a
+  three-strand hemp cord computed from the shape of a laid cord, every vertex a cloth vertex of a piece
+  nothing simulates (`Cloth::unsimulated`). Whoever draws one says where it runs this frame, a point
+  and a radius a ring, and `rope::lay` writes its vertices where a garment's `ClothState` would write
+  its own: carried along the path without twisting (so no ring turns against the last), the lay kept to
+  the cord's own length and tied to the path's first end, inside a unit sphere the instance's transform
+  scales back out. So a rope whips, sags and parts by the rule its game gives it, and is lit, shadowed
+  and occluded as anything solid; it costs a cloth instance's upload (1296 vertices), a draw, and no
+  simulation.
 - **Skinning keeps volume.** Linear blending pinches shoulders and elbows and dual quaternions
   bulge them; every vertex instead turns by its bones' blended rotation about its own *centre of
   rotation* (Le & Hodgins 2016), baked as a vertex attribute from the weights of the surface

@@ -302,6 +302,7 @@ mod imported;
 pub mod math;
 pub mod pose;
 pub mod recipe;
+pub mod rope;
 pub mod scan;
 pub mod sdf;
 pub mod skin;
