@@ -62,7 +62,7 @@ pub const VOLUME: [u32; 3] = [96, 24, 96];
 /// How far the camera may move from the volume's centre before it is moved, metres.
 const RECENTRE: f32 = 16.0;
 /// Probes lit again a frame while the light changes little by little, at least a set.
-const RELIT: usize = 1024;
+const RELIT: usize = 512;
 /// What a ray that meets the sky holds instead of a surfel's index.
 pub const SKY: u16 = u16::MAX;
 
@@ -655,6 +655,14 @@ impl Indirect {
     }
 }
 
+/// The diffuse light the open sky of harmonics `sky` gives a surface facing `n` (common.wgsl
+/// `sh_irradiance`, without lightning).
+pub(crate) fn open_sky(sky: &[[f32; 4]; 9], n: [f32; 3]) -> [f32; 3] {
+    let [x, y, z] = n;
+    let basis = [1.0, y, z, x, x * y, y * z, 3.0 * z * z - 1.0, x * z, x * x - y * y];
+    std::array::from_fn(|k| (0..9).map(|i| sky[i][k] * basis[i]).sum::<f32>().max(0.0))
+}
+
 /// What relighting probes for one lighting needs, worked out once.
 struct Relight {
     sun: [f32; 3],
@@ -692,12 +700,9 @@ impl Relight {
         Relight { sun, sun_light, sky: *sky, bins, falls, sky_rays, lamps: lighting.lamps.clamp(0.0, 1.0) }
     }
 
-    /// The open sky's diffuse light on a surface facing `n` (common.wgsl `sh_irradiance`).
+    /// The open sky's diffuse light on a surface facing `n`.
     fn sky_on(&self, n: [f32; 3]) -> [f32; 3] {
-        let c = &self.sky;
-        let [x, y, z] = n;
-        let basis = [1.0, y, z, x, x * y, y * z, 3.0 * z * z - 1.0, x * z, x * x - y * y];
-        std::array::from_fn(|k| (0..9).map(|i| c[i][k] * basis[i]).sum::<f32>().max(0.0))
+        open_sky(&self.sky, n)
     }
 
     /// The light a surfel sends out (radiance, linear RGB and nothing).
@@ -754,23 +759,42 @@ impl Relight {
 /// falls in rather than met or missed by one ray.
 const SKY_SAMPLES: usize = 2048;
 
+/// Precomputed directions of [`SKY_SAMPLES`] over the sphere, each paired with its nearest probe
+/// ray index, and the sample count per ray (computed once).
+pub(crate) fn sky_sample_assignments() -> (&'static [([f32; 3], usize)], &'static [u32; RAYS]) {
+    static ASSIGNED: std::sync::OnceLock<(Vec<([f32; 3], usize)>, [u32; RAYS])> = std::sync::OnceLock::new();
+    let (samples, counts) = ASSIGNED.get_or_init(|| {
+        let rays = ray_directions();
+        let mut counts = [0u32; RAYS];
+        let mut samples = Vec::with_capacity(SKY_SAMPLES);
+        for d in spiral::<SKY_SAMPLES>(false) {
+            let nearest = (0..RAYS)
+                .max_by(|&a, &b| integra_math::vec::dot(rays[a], d).total_cmp(&integra_math::vec::dot(rays[b], d)))
+                .expect("rays");
+            counts[nearest] += 1;
+            samples.push((d, nearest));
+        }
+        (samples, counts)
+    });
+    (samples, counts)
+}
+
 /// The open sky's mean radiance over each of `rays`' shares of the sphere (the directions nearer
 /// it than any other ray). What a probe loses where a surface hides a ray's share of the sky: a
 /// single sample along the ray would make the share as bright as the sky is just there, and the
 /// glow round the sun, many times the rest of the sky, would be lost whole with one ray and
 /// darken every surface the probe lights far below what the sky gives.
-fn sky_shares(lighting: &Lighting, rays: &[[f32; 3]; RAYS]) -> [[f32; 3]; RAYS] {
+fn sky_shares(lighting: &Lighting, _rays: &[[f32; 3]; RAYS]) -> [[f32; 3]; RAYS] {
+    if let Some(shares) = crate::atmosphere::sky_shares(&lighting.sky, lighting.fog.haze) {
+        return shares;
+    }
+    let (samples, counts) = sky_sample_assignments();
     let mut sum = [[0.0f32; 3]; RAYS];
-    let mut count = [0u32; RAYS];
-    for d in spiral::<SKY_SAMPLES>(false) {
-        let nearest = (0..RAYS)
-            .max_by(|&a, &b| integra_math::vec::dot(rays[a], d).total_cmp(&integra_math::vec::dot(rays[b], d)))
-            .expect("rays");
+    for &(d, nearest) in samples {
         let l = sky_radiance(lighting, d);
         (0..3).for_each(|k| sum[nearest][k] += l[k]);
-        count[nearest] += 1;
     }
-    std::array::from_fn(|i| sum[i].map(|c| c / count[i].max(1) as f32))
+    std::array::from_fn(|i| sum[i].map(|c| c / counts[i].max(1) as f32))
 }
 
 /// IEEE half from a float in the range light takes (no NaNs; overflow saturates).

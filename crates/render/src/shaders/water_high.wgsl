@@ -97,8 +97,7 @@ fn swell(p: vec2<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let t = scene.wind.z;
-    let wind = scene.wind.xy;
-    let dir = select(vec2<f32>(0.8, 0.6), wind / max(length(wind), 1e-4), length(wind) > 1e-3);
+    let dir = select(vec2<f32>(0.8, 0.6), kept_heading(), length(scene.wind.xy) > 1e-3);
     let turns = array<f32, 3>(0.0, 0.55, -0.7);
     let lengths = array<f32, 3>(1.0, 0.63, 0.41);
     let shares = array<f32, 3>(0.6, 0.27, 0.13);

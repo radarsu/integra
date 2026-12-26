@@ -75,7 +75,7 @@ fn vs_rain(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let gust = 0.85 + 0.3 * fall_hash(instance, 4u);
     let velocity = vec3<f32>(scene.wind.x * gust, -speed, scene.wind.y * gust);
     let start = vec3<f32>(fall_hash(instance, 0u) * span, fall_hash(instance, 1u) * RAIN_DROP, fall_hash(instance, 2u) * span);
-    let moved = start + velocity * t;
+    let moved = start + vec3<f32>(scene.carried.x * gust, -speed * t, scene.carried.y * gust);
     let head = vec3<f32>(
         wrap_round(moved.x, eye.x, span),
         wrap_round(moved.y, eye.y + RAIN_DROP * 0.12, RAIN_DROP),
@@ -153,13 +153,12 @@ fn vs_snow(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let seed = fall_hash(instance, 5u);
     let speed = SNOW_FALL * (0.6 + 0.8 * fall_hash(instance, 3u));
     // Flakes ride the air: carried by the wind, and swaying and spiralling as they fall.
-    let velocity = vec3<f32>(scene.wind.x, -speed, scene.wind.y) ;
     let start = vec3<f32>(fall_hash(instance, 0u) * span, fall_hash(instance, 1u) * SNOW_DROP, fall_hash(instance, 2u) * span);
     let rate = 0.6 + 0.9 * fall_hash(instance, 4u);
     let reach = 0.25 + 0.45 * fall_hash(instance, 6u);
     let sway = vec3<f32>(sin(t * rate + seed * 6.2831), 0.0, cos(t * rate * 0.83 + seed * 4.1)) * reach
         + vec3<f32>(0.0, sin(t * rate * 1.7 + seed * 9.0) * 0.08, 0.0);
-    let moved = start + velocity * t + sway;
+    let moved = start + vec3<f32>(scene.carried.x, -speed * t, scene.carried.y) + sway;
     let centre = vec3<f32>(
         wrap_round(moved.x, eye.x, span),
         wrap_round(moved.y, eye.y + SNOW_DROP * 0.15, SNOW_DROP),

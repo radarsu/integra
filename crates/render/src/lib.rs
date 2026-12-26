@@ -271,6 +271,7 @@ mod blades;
 mod bound;
 mod box_sets;
 pub mod bursts;
+mod carried;
 mod clouds;
 #[cfg(test)]
 mod crowd;
@@ -724,6 +725,8 @@ pub struct Renderer {
     /// Reused CPU staging for model uniforms, populated only for visible models.
     draw_bytes: Vec<u8>,
     sky_harmonics: lighting::SkyHarmonics,
+    /// How far the wind has carried what drifts on it, over the live frames.
+    carried: carried::Carried,
     /// The atmosphere's tables (`High` only).
     air: Option<air::AirTables>,
     /// The water's depth pyramid and what every frame's water shares (`High` with float
@@ -1006,6 +1009,7 @@ impl Renderer {
             box_sets: box_sets::BoxSets::default(),
             draw_bytes: Vec::new(),
             sky_harmonics: lighting::SkyHarmonics::default(),
+            carried: carried::Carried::default(),
             air,
             water,
             guides: guides::GuideBuffers::new(&device),

@@ -304,7 +304,8 @@ fn what_moves_is_blurred_and_what_stands_is_not() {
             .count()
     };
     let (width, third) = (SIZE.0 as usize, SIZE.0 as usize / 4);
-    let (smeared, still) = (differ(&blurred, &sharp, third..width - third), differ(&blurred, &sharp, width - third..width));
+    let (smeared, still) =
+        (differ(&blurred, &sharp, third..width - third), differ(&blurred, &sharp, width - third..width));
     assert!(smeared > 40, "the ball's rims smear: {smeared} pixels differ");
     assert_eq!(still, 0, "what stands still is as sharp as without");
     let settled = picture(0.0, true).unwrap();
@@ -480,4 +481,77 @@ fn light_that_writes_no_depth_is_the_frames_own() {
     assert!(lit > 30, "the still shows the ring");
     assert!((0.75..1.25).contains(&(shown / truly)), "the ring shows {shown} levels of red, the still {truly}");
     assert!(left < 2.0, "the ring leaves a trail: {left} levels of red in a column");
+}
+
+/// How many levels lighter than the picture that never flashed a pixel still shows a flash by.
+const LIT: u8 = 10;
+
+/// The most of the picture that may, a frame after it: relighting the history leaves the finest lines a
+/// little crisper for some frames (a flash left in the history lights nearly half of the picture).
+const STILL_LIT: f32 = 0.05;
+
+/// Lightning is gone from the picture as soon as it is over: its light is not held in the history, on
+/// the thin lines a lock holds least of all. And the history is lit up and down by no more than the
+/// lightning is, so a faint flicker does not set the picture shimmering.
+#[test]
+fn a_flash_is_gone_with_its_light() {
+    let boxes = detail();
+    let mut lighting = Lighting::default();
+    lighting.sun.intensity *= 0.1;
+    for c in [&mut lighting.sky.zenith, &mut lighting.sky.horizon, &mut lighting.sky.ground] {
+        *c = c.map(|v| v * 0.2);
+    }
+    let lit = |flash: f32| Frame {
+        camera: camera([0.3, 1.3, 2.2]),
+        boxes: &boxes,
+        lighting,
+        weather: Weather { flash, ..Weather::NONE },
+        ..frame(&[])
+    };
+    let mut first = Vec::new();
+    for render_scale in [1.0, 0.67] {
+        // The six frames after a bolt's strokes, a frame each: the same frames of the jitter, with and
+        // without the light of them.
+        let after = |strokes: [f32; 6]| -> Option<Vec<Vec<u8>>> {
+            let mut renderer = open(on_its_own(Settings { temporal: true, render_scale, ..base() }))?;
+            for flash in [0.0; 40].into_iter().chain(strokes) {
+                draw(&mut renderer, &lit(flash));
+            }
+            Some((0..6).map(|_| draw(&mut renderer, &lit(0.0))).collect())
+        };
+        let Some(dark) = after([0.0; 6]) else { return };
+        let Some(flashed) = after([1.0, 0.45, 0.1, 0.7, 0.3, 0.05]) else { return };
+        write_images(
+            "INTEGRA_TEMPORAL_IMAGES",
+            &[("flash-never", &dark[0]), ("flash-after-1", &flashed[0]), ("flash-after-6", &flashed[5])],
+            SIZE.0,
+            SIZE.1,
+        );
+        let still_lit = |flashed: &Vec<u8>, dark: &Vec<u8>| {
+            let lit = flashed
+                .chunks(4)
+                .zip(dark.chunks(4))
+                .filter(|(p, q)| (0..3).any(|c| p[c] > q[c].saturating_add(LIT)))
+                .count();
+            lit as f32 / (SIZE.0 * SIZE.1) as f32
+        };
+        let shares: Vec<f32> = flashed.iter().zip(&dark).map(|(flashed, dark)| still_lit(flashed, dark)).collect();
+        eprintln!(
+            "at {render_scale}: the share of the picture still lit, a frame on frame after a flash: {shares:.4?}"
+        );
+        first.push(shares[0]);
+        // A flicker too faint to see: the picture holds as still as one level a frame.
+        let Some(mut renderer) = open(on_its_own(Settings { temporal: true, render_scale, ..base() })) else { return };
+        let faint: Vec<Vec<u8>> =
+            (0..40).map(|i| draw(&mut renderer, &lit(0.2 + 0.002 * (i % 2) as f32))).skip(28).collect();
+        let jump =
+            |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as f32).sum::<f32>() / a.len() as f32;
+        let jumps = faint.windows(2).map(|f| jump(&f[0], &f[1])).sum::<f32>() / (faint.len() - 1) as f32;
+        eprintln!("at {render_scale}: {jumps:.3} levels a frame in a faint flicker");
+        assert!(jumps < 1.0, "a faint flicker shimmers: {jumps} levels a frame");
+    }
+    assert!(
+        first.iter().all(|share| *share < STILL_LIT),
+        "a frame after the flash the picture still shows it: {first:?}"
+    );
 }

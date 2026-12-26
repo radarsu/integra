@@ -74,7 +74,7 @@ fn cloud_noise_d(p: vec2<f32>) -> vec3<f32> {
 }
 
 fn cloud_offset() -> vec2<f32> {
-    return scene.wind.xy * (scene.wind.z * CLOUD_DRIFT);
+    return scene.carried.xy * CLOUD_DRIFT;
 }
 
 // World point (x, z) in feature units, drifted with the wind.
@@ -239,9 +239,15 @@ fn cloud_light(d: vec3<f32>) -> CloudLight {
     // scattering orders scatter more evenly.
     out.phase = vec3<f32>(mix(phase_hg(cos_s, 0.85), phase_hg(cos_s, -0.25), 0.3),
         mix(phase_hg(cos_s, 0.4), phase_hg(cos_s, -0.2), 0.4), 1.0 / (4.0 * PI));
-    out.sky_above = sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
-    out.sky_below = sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
+    out.sky_above = sh_irradiance_steady(vec3<f32>(0.0, 1.0, 0.0));
+    out.sky_below = sh_irradiance_steady(vec3<f32>(0.0, -1.0, 0.0));
     return out;
+}
+
+// Lightning flash applied over the cloud layer at composite time (outside temporal history so a
+// lightning flash lights every pixel smoothly without invalidating cloud reuse).
+fn cloud_flash(clouds: vec4<f32>) -> vec4<f32> {
+    return vec4<f32>(clouds.rgb + flash_light() * (0.75 * clouds.a), clouds.a);
 }
 
 // Light scattered towards the eye by cloud whose sunlight has come through `optical` (optical
@@ -311,7 +317,7 @@ fn cloud_far(
     // How far the ray goes across the layer in a step, in feature units.
     let spacing = dt * length(d.xz) * scale;
     let pixel = 2.0 * view.viewport.w / max(view.viewport.y, 1.0) * scale / sqrt(max(d.y, 0.05));
-    let sky = sky_radiance(d, false);
+    let sky = sky_radiance_steady(d, false);
     var transmittance = 1.0;
     // What the ray sees of the cloud, weighted by how much it sees: height, the column's top,
     // depth under it and distance; and where (warped plan point).

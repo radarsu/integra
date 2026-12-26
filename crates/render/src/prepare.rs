@@ -339,6 +339,11 @@ impl Renderer {
         // the rest (soft leaf edges), so only the faintest are dropped.
         let cut = if self.settings.msaa && self.caps.msaa4 { 0.02 } else { 0.5 };
         scene.wind = [frame.wind[0], frame.wind[1], frame.time, cut];
+        scene.carried = if still {
+            carried::Carried::still(frame.wind, frame.time)
+        } else {
+            self.carried.frame(frame.wind, frame.time)
+        };
         scene.ground = [sky.ground[0], sky.ground[1], sky.ground[2], sky.haze.max(0.0)];
         scene.look = [lighting.eye_light.max(0.0), 0.0, frame.handover.from, frame.handover.to];
         scene.clearing = frame.clearing.uniform();
@@ -379,6 +384,8 @@ impl Renderer {
         // the history as it was.
         let reuse_clouds =
             self.pipelines.cloud_march.is_some() && self.pipelines.sky_reused.is_some() && scene.clouds[0] > 0.0;
+        // Steady cloud lighting (sun + sky ambient, without transient flashes) for temporal gain.
+        let cloud_light = [0, 1, 2].map(|k| sun_color[k] + scene.sh[0][k].max(0.0));
         let clouds = match &mut self.targets.clouds {
             Some(_) if still => None,
             Some(targets) if reuse_clouds => Some(targets.plan(
@@ -389,7 +396,7 @@ impl Renderer {
                     forward,
                     clouds: scene.clouds,
                     sun,
-                    flash: weather.flash,
+                    light: cloud_light,
                 },
             )),
             Some(targets) => {
@@ -438,12 +445,20 @@ impl Renderer {
             if contact_shadows { [dot(sun, right), dot(sun, up), -dot(sun, forward), CONTACT_LENGTH] } else { [0.0; 4] };
         let contact_fade =
             [CONTACT_FADE[0], CONTACT_FADE[1], CONTACT_THICKNESS, if ambient_occlusion { 1.0 } else { 0.0 }];
+        let seen = temporal::Seen {
+            view_proj,
+            eye: camera.eye,
+            forward,
+            flash: weather.flash,
+            sky: temporal::least_sky(&scene.sh),
+            settings: self.settings,
+        };
         // The light on screen: what bounces and what surfaces mirror, from the last picture.
         let radius = lighting.occlusion_radius.max(0.01);
         let on_screen = match &mut self.targets.screen {
             Some(targets) if depth_ready => Some(targets.plan(
                 &self.queue,
-                temporal::Seen { view_proj, eye: camera.eye, forward, settings: self.settings },
+                seen,
                 screen_light::Gathering {
                     lens: [projection.0[0][0], projection.0[1][1]],
                     view,
@@ -560,6 +575,7 @@ impl Renderer {
                     exposure: frame.lens.exposure,
                     grade: exposure,
                     saturation: grade.saturation.max(0.0),
+                    flash: weather.flash,
                     time: (!still).then_some(frame.time),
                 },
             )
@@ -961,7 +977,7 @@ impl Renderer {
         let temporal = match &mut self.targets.temporal {
             Some(targets) if temporal_on => Some(targets.plan(
                 &self.queue,
-                temporal::Seen { view_proj, eye: camera.eye, forward, settings: self.settings },
+                seen,
                 temporal::FrameView {
                     render: (render_w, render_h),
                     output: (self.width, self.height),

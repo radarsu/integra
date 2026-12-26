@@ -13,6 +13,10 @@ struct CloudReuse {
     schedule: vec4<f32>,
     // xy: the half-resolution target's size, texels; zw: 1 / that.
     size: vec4<f32>,
+    // rgb: frame-to-frame cloud lighting gain applied to reprojected history; w: 0..1 transition
+    // softness (blends the upsample toward bilinear while clouds transition so 2×2 Bayer updates
+    // never checkerboard).
+    gain: vec4<f32>,
 };
 
 // The march reads the previous frame's clouds; the sky reads this frame's.
@@ -68,14 +72,16 @@ fn fs_cloud_march(in: CloudsOut) -> @location(0) vec4<f32> {
     return clouds_along(cloud_texel_ray(vec2<u32>(in.clip.xy) * 2u + vec2<u32>(due & 1u, due >> 1u)));
 }
 
-// The half-resolution clouds bound at `uv`, filtered with a Catmull-Rom spline (nine bilinear
-// taps): what is carried over is resampled frame after frame, and a bilinear filter would blur
-// it a little more each time; and upsampled with it, the clouds' edges stay crisper against the
-// sky. Its overshoot is clamped off (light never negative, cover at most 1).
+// The half-resolution clouds bound at `uv`, filtered with a neighbourhood-clamped Catmull-Rom
+// spline (nine bilinear taps): keeps clouds' edges crisp while clamping negative-lobe overshoot to
+// the 4 nearest texels so recursive reprojection during camera motion and weather transitions can
+// never ring into a checkerboard pattern.
 fn cloud_sample(uv: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(cloud_target));
+    let dim = vec2<i32>(textureDimensions(cloud_target));
+    let size = vec2<f32>(dim);
     let at = uv * size;
-    let centre = floor(at - 0.5) + 0.5;
+    let base = floor(at - 0.5);
+    let centre = base + 0.5;
     let f = at - centre;
     let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
     let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
@@ -92,13 +98,25 @@ fn cloud_sample(uv: vec2<f32>) -> vec4<f32> {
             sum = sum + textureSampleLevel(cloud_target, cloud_sampler, vec2<f32>(x[i], y[j]), 0.0) * (wx[i] * wy[j]);
         }
     }
-    return vec4<f32>(max(sum.rgb, vec3<f32>(0.0)), clamp(sum.a, 0.0, 1.0));
+    let last = dim - vec2<i32>(1);
+    let p0 = clamp(vec2<i32>(base), vec2<i32>(0), last);
+    let p1 = clamp(p0 + vec2<i32>(1, 0), vec2<i32>(0), last);
+    let p2 = clamp(p0 + vec2<i32>(0, 1), vec2<i32>(0), last);
+    let p3 = clamp(p0 + vec2<i32>(1, 1), vec2<i32>(0), last);
+    let t0 = textureLoad(cloud_target, p0, 0);
+    let t1 = textureLoad(cloud_target, p1, 0);
+    let t2 = textureLoad(cloud_target, p2, 0);
+    let t3 = textureLoad(cloud_target, p3, 0);
+    let lo = min(min(t0, t1), min(t2, t3));
+    let hi = max(max(t0, t1), max(t2, t3));
+    let clamped = clamp(sum, lo, hi);
+    return vec4<f32>(max(clamped.rgb, vec3<f32>(0.0)), clamp(clamped.a, 0.0, 1.0));
 }
 
 // One texel of the half-resolution clouds: marched if the schedule says so, or if the frame
-// before did not see its direction; else what the frame before had there. The clouds are taken
-// to be at infinity (only the camera's turn moves them on screen): they are hundreds of metres
-// up, so its steps between two marches of a pixel move them by far less than a texel.
+// before did not see its direction; else what the frame before had there, scaled by the
+// frame-to-frame lighting ratio so weather darkening moves all four pixels of each 2×2 block
+// together.
 @fragment
 fn fs_clouds(in: CloudsOut) -> @location(0) vec4<f32> {
     let texel = vec2<u32>(in.clip.xy);
@@ -108,27 +126,35 @@ fn fs_clouds(in: CloudsOut) -> @location(0) vec4<f32> {
             return textureLoad(cloud_marched, texel / 2u, 0);
         }
         if (reuse.schedule.z > 0.5) {
-            return textureLoad(cloud_target, texel, 0);
+            let prev = textureLoad(cloud_target, texel, 0);
+            return vec4<f32>(prev.rgb * reuse.gain.rgb, prev.a);
         }
         let seen = reuse.previous * vec4<f32>(d, 0.0);
         if (seen.w > 0.0) {
             let at = seen.xy / seen.w;
             let uv = vec2<f32>(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5);
             if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
-                return cloud_sample(uv);
+                let prev = cloud_sample(uv);
+                return vec4<f32>(prev.rgb * reuse.gain.rgb, prev.a);
             }
         }
     }
     return clouds_along(d);
 }
 
-// The sky (sky.wgsl's `fs_sky`) with the half-resolution clouds over it, upsampled, and a
-// storm's deck under them at full resolution, every frame (it is low: what the camera's steps
-// move of it would smear if it were carried over as the clouds are).
+// The sky (sky.wgsl's `fs_sky`) with the half-resolution clouds over it, upsampled, lit by any
+// transient lightning flash outside temporal history, and a storm's deck under them at full
+// resolution, every frame.
 @fragment
 fn fs_sky_reused(in: CloudsOut) -> @location(0) vec4<f32> {
     let d = cloud_ray(in.ndc);
-    let clouds = cloud_sample(in.clip.xy / view.viewport.xy);
+    let uv = in.clip.xy / view.viewport.xy;
+    var sampled = cloud_sample(uv);
+    if (reuse.gain.w > 0.001) {
+        let smooth_c = textureSampleLevel(cloud_target, cloud_sampler, uv, 0.0);
+        sampled = mix(sampled, smooth_c, reuse.gain.w);
+    }
+    let clouds = cloud_flash(sampled);
     let sky = storm_over(storm_deck(d, 6), clouds.rgb + sky_radiance(d, true) * (1.0 - clouds.a));
     let seen = apply_veil(air_through_sky(sky, d), 1.0e4);
     // (After the sky, whose lookups need uniform control flow.)

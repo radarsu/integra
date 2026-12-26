@@ -39,8 +39,10 @@
 //! a resize or a change of settings (the target is made anew with the others, `targets.rs`), on
 //! a camera cut (a turn of more than [`CUT_TURN`] or a step of more than [`CUT_STEP`] in a frame),
 //! when the clouds themselves change (their altitude or size at all, their coverage by more than
-//! [`CUT_COVER`]), the sun moves by more than [`CUT_SUN`], or a lightning flash brightens or
-//! fades; after a frame drawn without the clouds (a clear sky). A frame whose retained scene is
+//! [`CUT_COVER`]) or the sun moves by more than [`CUT_SUN`]; after a frame drawn without the clouds
+//! (a clear sky). A weather coming or going cuts nothing: the history is brightened or dimmed to the
+//! frame's light (`ReuseUniform::gain`), and a lightning flash is put over the clouds as they are
+//! looked up (`cloud_flash`), never in the history. A frame whose retained scene is
 //! kept as it is (`prepare.rs`, `keeps`) marches nothing and moves no history on; a scene is kept
 //! only once it was drawn for a whole cycle.
 //!
@@ -72,7 +74,10 @@ pub(crate) const CUT_TURN: f32 = 0.35;
 /// The most the camera may move in a frame, metres, and still take the frame before's clouds.
 pub(crate) const CUT_STEP: f32 = 4.0;
 /// The most the clouds' coverage may change in a frame and still take the frame before's.
-pub(crate) const CUT_COVER: f32 = 0.02;
+/// Smooth weather transitions change coverage gradually (well below this), keeping temporal
+/// reuse active instead of triggering full-screen re-marches on every frame; genuine scene cuts
+/// jump past it.
+pub(crate) const CUT_COVER: f32 = 0.15;
 /// The most the sun (what lights the clouds) may move in a frame, radians.
 pub(crate) const CUT_SUN: f32 = 0.02;
 
@@ -134,6 +139,11 @@ struct ReuseUniform {
     previous: [[f32; 4]; 4],
     schedule: [f32; 4],
     size: [f32; 4],
+    /// rgb: frame-to-frame cloud lighting ratio applied to reprojected history so weather
+    /// darkening/brightening moves all 4 pixels of every 2×2 block together;
+    /// w: 0..1 transition softness (blends the upsample toward bilinear while clouds change so
+    /// 2×2 Bayer updates never checkerboard).
+    gain: [f32; 4],
 }
 
 /// What a frame's clouds were marched from: what decides whether the next may take them.
@@ -145,9 +155,10 @@ pub(crate) struct Seen {
     pub(crate) forward: Vec3,
     /// The scene uniform's `clouds`: coverage, altitude, 1 / size, shadows.
     pub(crate) clouds: [f32; 4],
-    /// Towards the sun, and the lightning's flash.
+    /// Towards the sun, and the steady light lighting the clouds (sun + sky, without transient
+    /// lightning flashes, which are applied over the upsampled clouds outside temporal history).
     pub(crate) sun: Vec3,
-    pub(crate) flash: f32,
+    pub(crate) light: [f32; 3],
 }
 
 impl Seen {
@@ -159,7 +170,15 @@ impl Seen {
             || self.clouds[1..3] != next.clouds[1..3]
             || (self.clouds[0] - next.clouds[0]).abs() > CUT_COVER
             || dot(self.sun, next.sun) < CUT_SUN.cos()
-            || self.flash != next.flash
+    }
+
+    /// Frame-to-frame cloud lighting gain (`next.light / self.light`, clamped to `[0.5, 2.0]`).
+    fn gain_to(&self, next: &Seen) -> [f32; 3] {
+        [0, 1, 2].map(|k| {
+            let prev = self.light[k].max(1e-4);
+            let curr = next.light[k].max(1e-4);
+            (curr / prev).clamp(0.5, 2.0)
+        })
     }
 }
 
@@ -171,6 +190,8 @@ pub(crate) struct CloudWork {
     /// Every pixel is marched (no history), there and then.
     all: bool,
     seen: Seen,
+    /// Transition softness to remember if this frame is drawn (`CloudTargets::transition`).
+    transition: f32,
 }
 
 /// The half-resolution target, twice (this frame's and the previous one's, in turn), with what
@@ -189,6 +210,8 @@ pub(crate) struct CloudTargets {
     last: Option<Seen>,
     /// Frames drawn, for the schedule.
     frame: u32,
+    /// Smoothly decaying transition weight (0..1) while coverage or lighting moves across frames.
+    transition: f32,
 }
 
 impl CloudTargets {
@@ -220,7 +243,7 @@ impl CloudTargets {
                 ],
             })
         });
-        CloudTargets { targets, groups, marched, march_group, uniform, written: 1, last: None, frame: 0 }
+        CloudTargets { targets, groups, marched, march_group, uniform, written: 1, last: None, frame: 0, transition: 0.0 }
     }
 
     pub(crate) fn textures(&self) -> impl Iterator<Item = &wgpu::Texture> {
@@ -242,15 +265,30 @@ impl CloudTargets {
         // centre lands on itself only to within rounding, and resampled frame after frame it
         // would drift.
         let held = self.last.is_some_and(|last| last.view_proj == seen.view_proj);
+        let (gain, transition) = match self.last {
+            Some(last) if !all => {
+                let gain = last.gain_to(&seen);
+                let cover_step = (seen.clouds[0] - last.clouds[0]).abs();
+                let light_step = gain.iter().map(|&g| (g - 1.0).abs()).fold(0.0f32, f32::max);
+                // Any active coverage or lighting drift softens the upsample over the 4-frame
+                // Bayer cycle so neighboring phases blend evenly instead of checkerboarding; once
+                // steady for a full cycle it returns cleanly to 0 (sharp clamped Catmull-Rom).
+                let moving = (cover_step / 0.002).max(light_step / 0.015).clamp(0.0, 1.0);
+                let next = moving.max((self.transition - 1.0 / CYCLE as f32).max(0.0));
+                (gain, next)
+            }
+            _ => ([1.0; 3], 0.0),
+        };
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         let (w, h) = (self.targets[0].texture.width() as f32, self.targets[0].texture.height() as f32);
         let uniform = ReuseUniform {
             previous,
             schedule: [phase as f32, flag(all), flag(held), 0.0],
             size: [w, h, 1.0 / w, 1.0 / h],
+            gain: [gain[0], gain[1], gain[2], transition],
         };
         self.uniform.write(queue, 0, bytemuck::bytes_of(&uniform));
-        CloudWork { into: 1 - self.written, all, seen }
+        CloudWork { into: 1 - self.written, all, seen, transition }
     }
 
     /// `work` was drawn: its target is the history now.
@@ -258,11 +296,13 @@ impl CloudTargets {
         self.written = work.into;
         self.last = Some(work.seen);
         self.frame = self.frame.wrapping_add(1);
+        self.transition = work.transition;
     }
 
     /// A frame was drawn without the clouds: what the target holds is no longer the last frame's.
     pub(crate) fn forget(&mut self) {
         self.last = None;
+        self.transition = 0.0;
     }
 
     /// March this frame's clouds (with `march` what is due, then with `pipeline`) into their target
@@ -323,7 +363,7 @@ mod tests {
             forward: [0.0, 0.0, -1.0],
             clouds: [0.4, 1000.0, 1.0 / 1100.0, 0.4],
             sun: [0.0, 1.0, 0.0],
-            flash: 0.0,
+            light: [1.0, 1.0, 1.0],
         }
     }
 
@@ -342,11 +382,15 @@ mod tests {
         let turn = |angle: f32| [angle.sin(), 0.0, -angle.cos()];
         assert!(!a.cut(&a));
         assert!(!a.cut(&Seen { forward: turn(CUT_TURN * 0.5), eye: [0.5, 2.0, 0.0], ..a }), "a small turn and step");
-        assert!(!a.cut(&Seen { clouds: [0.41, a.clouds[1], a.clouds[2], 0.2], ..a }), "a little more cover");
+        assert!(!a.cut(&Seen { clouds: [0.45, a.clouds[1], a.clouds[2], 0.2], ..a }), "weather rising smoothly keeps history");
+        assert!(a.cut(&Seen { clouds: [0.7, a.clouds[1], a.clouds[2], 0.4], ..a }), "a sudden jump in cloud cover cuts");
         assert!(a.cut(&Seen { forward: turn(CUT_TURN * 1.5), ..a }), "a big turn");
         assert!(a.cut(&Seen { eye: [0.0, 2.0, CUT_STEP * 2.0], ..a }), "a jump");
         assert!(a.cut(&Seen { clouds: [0.4, 1200.0, a.clouds[2], 0.4], ..a }), "other clouds");
         assert!(a.cut(&Seen { sun: [CUT_SUN.sin() * 2.0, 1.0, 0.0].map(|v| v / (1.0 + 4.0 * CUT_SUN * CUT_SUN).sqrt()), ..a }));
-        assert!(a.cut(&Seen { flash: 1.0, ..a }), "lightning");
+        // Lighting darkening during weather stays on the temporal path and rescales history.
+        let darker = Seen { light: [0.6, 0.65, 0.7], ..a };
+        assert!(!a.cut(&darker), "darkening weather keeps cloud history");
+        assert_eq!(a.gain_to(&darker), [0.6, 0.65, 0.7]);
     }
 }

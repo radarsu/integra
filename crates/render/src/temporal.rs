@@ -41,6 +41,11 @@
 //! this frame's light alone, so a telegraph's ring never lags; and the history written there is
 //! marked, so the next frame takes none of that light where the ring has moved on.
 //!
+//! **Lightning** lights the whole picture for a frame or two ([`crate::Weather::flash`]). On a frame it
+//! changed the history is taken lit as the picture is now (by how the light round each pixel changed, and
+//! at most as much as the lightning can have, `Seen::relit`), and so is what a lock holds: a flash is
+//! gone with its light, not left on every edge and thin line, and a faint one does not shimmer.
+//!
 //! **Textures and footprints** are taken at the output's resolution, not the scene's: models'
 //! textures are sampled with a negative level-of-detail bias, and the procedural surfaces' filters
 //! narrowed, by the render scale (the main view's `wind.w`), and the history resolves what that
@@ -75,6 +80,14 @@ pub(crate) const NO_VELOCITY: f64 = 4096.0;
 pub(crate) const CUT_TURN: f32 = 1.0;
 /// The most the camera may move in a frame, metres, and still take the frame before's history.
 pub(crate) const CUT_STEP: f32 = 3.0;
+/// What a flash of lightning at its brightest adds to the light the sky gives (common.wgsl `flash_light`).
+const FLASH_LIGHT: f32 = 2.6;
+/// The share of the open sky's own light taken to be left where a flash still falls in full, and the
+/// least light there is anywhere.
+const SHUT_SKY: f32 = 0.5;
+const DARKEST: f32 = 1.0e-3;
+/// The most the history is lit up by at once: past it, its own steps would show.
+const RELIT_MOST: f32 = 16.0;
 /// The most a model may move in a frame, metres, and still be taken for the one drawn there before.
 pub(crate) const MOST_MOVE: f32 = 3.0;
 /// The jitter's phases: at least, and at most.
@@ -114,8 +127,16 @@ pub(crate) struct TemporalUniform {
     /// x, y: the jitter (pixels); z: 1 where the history is taken; w: 1 where motion was drawn.
     jitter: [f32; 4],
     /// x, y: a depth `d`'s view depth is x / (d + y); z: the samples' expected weight a pixel
-    /// (their density over the kernel's area); w: unused.
+    /// (their density over the kernel's area); w: the most lightning lights anything by against the frame
+    /// before ([`Seen::relit`]).
     depth: [f32; 4],
+}
+
+/// The least light the open sky of harmonics `sky` (`SceneUniform::sh`) gives a surface facing along any
+/// axis, in any channel.
+pub(crate) fn least_sky(sky: &[[f32; 4]; 9]) -> f32 {
+    let axes = (0..6).map(|a| std::array::from_fn(|k| if k == a / 2 { 1.0 - 2.0 * (a % 2) as f32 } else { 0.0 }));
+    axes.flat_map(|n| crate::indirect::open_sky(sky, n)).fold(f32::INFINITY, f32::min)
 }
 
 /// What a frame was drawn from: what decides whether the next may take its history.
@@ -125,6 +146,10 @@ pub(crate) struct Seen {
     pub(crate) view_proj: Mat4,
     pub(crate) eye: Vec3,
     pub(crate) forward: Vec3,
+    /// How much lightning lights the picture ([`crate::Weather::flash`]).
+    pub(crate) flash: f32,
+    /// The least light the open sky without it gives a surface, whichever way it faces ([`least_sky`]).
+    pub(crate) sky: f32,
     /// The renderer's settings: any change but of the render scale throws the history away.
     pub(crate) settings: crate::Settings,
 }
@@ -136,6 +161,17 @@ impl Seen {
         dot(self.forward, next.forward) < CUT_TURN.cos()
             || dot(moved, moved) > CUT_STEP * CUT_STEP
             || crate::Settings { render_scale: next.settings.render_scale, ..self.settings } != next.settings
+    }
+
+    /// The most the lightning of `next` lights anything by against this frame's (below 1, the least; 1
+    /// where it is the same): what the sky lights least, and that half shut from it. Any other light a
+    /// surface has brings it nearer 1.
+    fn relit(&self, next: &Seen) -> f32 {
+        if self.flash == next.flash {
+            return 1.0;
+        }
+        let sky = SHUT_SKY * self.sky.min(next.sky) + DARKEST;
+        ((sky + FLASH_LIGHT * next.flash) / (sky + FLASH_LIGHT * self.flash)).min(RELIT_MOST)
     }
 }
 
@@ -463,6 +499,7 @@ impl TemporalTargets {
     pub(crate) fn plan(&mut self, queue: &wgpu::Queue, seen: Seen, frame: FrameView, velocities: bool) -> TemporalWork {
         let history = !self.cut && self.last.is_some_and(|last| !last.cut(&seen));
         self.cut = false;
+        let relit = self.last.map_or(1.0, |last| last.relit(&seen));
         let previous = self.last.filter(|_| history).map_or(seen.view_proj, |last| last.view_proj);
         // A camera that has not moved reprojects every pixel onto itself exactly.
         let reproject = if previous == seen.view_proj { IDENTITY } else { reprojection(&previous, &seen.view_proj) };
@@ -480,7 +517,7 @@ impl TemporalTargets {
             render: [rw, rh, 1.0 / rw, 1.0 / rh],
             output: [ow, oh, 1.0 / ow, 1.0 / oh],
             jitter: [frame.jitter[0], frame.jitter[1], flag(history), flag(velocities)],
-            depth: [frame.depth[0], frame.depth[1], density, 0.0],
+            depth: [frame.depth[0], frame.depth[1], density, relit],
         };
         self.uniform.write(queue, 0, bytemuck::bytes_of(&uniform));
         let moving = history && (velocities || previous != seen.view_proj);
@@ -795,6 +832,8 @@ mod tests {
             view_proj: Mat4::perspective(1.0, 1.5, 0.1, 100.0),
             eye: [0.0, 2.0, 0.0],
             forward: [0.0, 0.0, -1.0],
+            flash: 0.0,
+            sky: 0.1,
             settings: crate::Settings::default(),
         }
     }
@@ -875,5 +914,20 @@ mod tests {
         moved.begin();
         moved.skinned((3, 1), 0, at(0), 100, [5.1, 0.0, 0.0], true);
         assert!(moved.runs.is_empty(), "nothing kept from before a forgetting");
+    }
+
+    #[test]
+    fn the_history_is_relit_by_no_more_than_the_lightning_is() {
+        let with = |flash: f32| Seen { flash, ..seen() };
+        assert_eq!(with(0.4).relit(&with(0.4)), 1.0, "none while it holds");
+        // There and back again, and the darker the sky the more.
+        let up = with(0.0).relit(&with(0.2));
+        assert!(up > 10.0 && (up * with(0.2).relit(&with(0.0)) - 1.0).abs() < 1e-4, "{up}");
+        assert!(Seen { sky: 1.0, ..with(0.0) }.relit(&Seen { sky: 1.0, ..with(0.2) }) < 3.0);
+        assert_eq!(with(0.0).relit(&with(1.0)), RELIT_MOST);
+        let faint = with(0.2).relit(&with(0.202));
+        assert!((1.0..1.02).contains(&faint), "a faint flicker hardly at all: {faint}");
+        // As bright as the shaders' own.
+        assert!(include_str!("shaders/common.wgsl").contains(&format!("scene.weather2.x * {FLASH_LIGHT}")));
     }
 }

@@ -90,6 +90,9 @@ pub(crate) struct SceneUniform {
     pub(crate) detail: [f32; 4],
     /// x: how much of the ground's hollows stands under water ([`Lighting::puddles`]).
     pub(crate) ground_water: [f32; 4],
+    /// How far the wind has carried the air (`carried::Carried`): xy along x and z, z how long its
+    /// way was, metres; w the heading of what runs in rows, radians from +x towards +z.
+    pub(crate) carried: [f32; 4],
 }
 
 impl SceneUniform {

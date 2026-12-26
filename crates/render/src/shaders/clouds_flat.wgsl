@@ -65,7 +65,7 @@ fn cloud_sampled(d: vec3<f32>, t0: f32, t1: f32, cover: f32, light: CloudLight) 
     let thick = smoothstep(0.0, 0.6, plan.amount);
     let optical = (0.4 + 3.0 * clamp(shade.amount, 0.0, 1.0) + 1.5 * thick) / sun_up;
     let lit = cloud_scatter(light, optical, mix(0.9, 0.4, thick), 1.0 - 0.4 * thick);
-    let sky = sky_radiance(d, false);
+    let sky = sky_radiance_steady(d, false);
     return vec4<f32>(mix(lit, sky, 1.0 - exp(-t / CLOUD_HAZE)) * alpha, alpha);
 }
 
@@ -76,8 +76,19 @@ fn sky_with_clouds(d: vec3<f32>, disc: bool, steps: i32) -> vec3<f32> {
     if (deck.a > 0.995) {
         return deck.rgb;
     }
-    let clouds = cloud_flat(d);
+    let clouds = cloud_flash(cloud_flat(d));
     return storm_over(deck, clouds.rgb + sky_radiance(d, disc) * (1.0 - clouds.a));
+}
+
+// The same without the sun's disc or a lightning flash: what is kept past the frame it is made in
+// (environment.wgsl).
+fn sky_with_clouds_steady(d: vec3<f32>, steps: i32) -> vec3<f32> {
+    let deck = storm_deck(d, 4);
+    if (deck.a > 0.995) {
+        return deck.rgb;
+    }
+    let clouds = cloud_flat(d);
+    return storm_over(deck, clouds.rgb + sky_radiance_steady(d, false) * (1.0 - clouds.a));
 }
 
 // A flat layer casts no shadow, on the sun's light or the sky's.

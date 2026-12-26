@@ -1342,9 +1342,8 @@ fn fs_foliage_shadow(in: FoliageShadowOut) {
 // wind at different speeds, calmer where it is shallow.
 fn wave_slope(p: vec2<f32>, footprint: f32, calm: f32) -> vec2<f32> {
     let t = scene.wind.z;
-    let wind = scene.wind.xy;
-    let speed = length(wind);
-    let dir = select(vec2<f32>(1.0, 0.0), wind / max(speed, 1e-4), speed > 1e-3);
+    let speed = length(scene.wind.xy);
+    let dir = kept_heading();
     let side = vec2<f32>(-dir.y, dir.x);
     let strength = (0.006 + 0.004 * min(speed, 8.0)) * calm;
     var slope = vec2<f32>(0.0);

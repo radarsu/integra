@@ -18,7 +18,9 @@ struct Temporal {
     // xy: the jitter (pixels, as the projection moved the scene), z: 1 where the history is taken,
     // w: 1 where models' motion was drawn.
     jitter: vec4<f32>,
-    // x, y: a depth d's view depth is x / (d + y); z: the samples' expected weight a pixel.
+    // x, y: a depth d's view depth is x / (d + y); z: the samples' expected weight a pixel; w: the
+    // most lightning lights anything by against the frame before (below 1, the least; 1: it has not
+    // changed).
     depth: vec4<f32>,
 };
 
@@ -79,6 +81,12 @@ const LOCK_DEPTH: f32 = 0.02;
 // which a line held at its depth holds nothing: the camera stepping past a line nearer or farther
 // than what is behind it moves the two apart, and holding it would draw it where it was.
 const LOCK_APART: f32 = 1.0;
+// Where lightning changed, how wide the history is averaged round the pixel to say how the light there
+// was (`fs_resolve`): the samples' spline is 1/4 of a scene pixel squared wide, the history's own
+// pixels and the bilinear taps 0.28 of an output pixel's, and the taps, half of them r across and
+// down, r²/2 more. Half stay on the pixel, so no detail is ever read by its opposite.
+const SPLINE_WIDTH: f32 = 0.25;
+const TAP_WIDTH: f32 = 0.28;
 
 struct FullOut {
     @builtin(position) clip: vec4<f32>,
@@ -156,6 +164,15 @@ fn history_at(uv: vec2<f32>) -> vec3<f32> {
     return max((a + b + c + d + e) / weight, vec3<f32>(0.0));
 }
 
+// A scene pixel's weight `d` scene pixels off: the quadratic B-spline, whose weights over a 3x3 add
+// up to 1 wherever the pixel lies in it and fade out at its edge, so nothing jumps with the jitter.
+fn spline(d: vec2<f32>) -> f32 {
+    let a = abs(d);
+    let far = max(1.5 - a, vec2<f32>(0.0));
+    let w = select(0.5 * far * far, 0.75 - a * a, a < vec2<f32>(0.5));
+    return w.x * w.y;
+}
+
 // `h` brought towards `mean` until it is inside the box `mean ± extent` (in YCoCg).
 fn clip_to_box(h: vec3<f32>, mean: vec3<f32>, extent: vec3<f32>) -> vec3<f32> {
     let off = h - mean;
@@ -193,6 +210,9 @@ fn fs_resolve(in: FullOut) -> Resolved {
     var weight = 0.0;
     var fresh_sum = vec3<f32>(0.0);
     var fresh_weight = 0.0;
+    let relights = t.depth.w != 1.0;
+    var round_sum = vec3<f32>(0.0);
+    var round_weight = 0.0;
     var m1 = vec3<f32>(0.0);
     var m2 = vec3<f32>(0.0);
     var lo = vec3<f32>(1.0e9);
@@ -214,6 +234,11 @@ fn fs_resolve(in: FullOut) -> Resolved {
             let f = exp(-FRESH_KERNEL * dot(d, d));
             fresh_sum = fresh_sum + c * f;
             fresh_weight = fresh_weight + f;
+            if (relights) {
+                let r = spline(d);
+                round_sum = round_sum + c * r;
+                round_weight = round_weight + r;
+            }
             let o = to_ycocg(c);
             m1 = m1 + o;
             m2 = m2 + o * o;
@@ -305,7 +330,24 @@ fn fs_resolve(in: FullOut) -> Resolved {
     let spread = sqrt(max(m2 / 9.0 - mean * mean, vec3<f32>(0.0)));
     let box_lo = max(mean - gamma * spread, lo);
     let box_hi = min(mean + gamma * spread, hi);
-    let taken = history_at(before);
+    // Lightning lights the whole picture for a frame or two: where it changed, the history is lit as
+    // the picture is now, by how the light round the pixel changed. Left as it was, a flash would
+    // stay on the thin lines a lock holds and along every edge (whose box reaches to the brighter
+    // side of it) for frames after it is over. The samples round a pixel differ from frame to frame
+    // by more than a faint flicker lights them, so it is never relit by more than that can have.
+    var relit = vec3<f32>(1.0);
+    if (relights) {
+        let scale = t.render.y * t.output.w;
+        let reach = sqrt(2.0 * max(SPLINE_WIDTH - TAP_WIDTH * scale * scale, 0.0)) * t.render.zw;
+        var lit_before = 0.5 * textureSampleLevel(history, history_sampler, before, 0.0).rgb;
+        for (var k = 0; k < 4; k = k + 1) {
+            let off = vec2<f32>(f32(k & 1) * 2.0 - 1.0, f32(k >> 1u) * 2.0 - 1.0);
+            lit_before = lit_before + 0.125 * textureSampleLevel(history, history_sampler, before + off * reach, 0.0).rgb;
+        }
+        let change = round_sum / round_weight / max(lit_before, vec3<f32>(1.0e-3));
+        relit = clamp(change, vec3<f32>(min(t.depth.w, 1.0)), vec3<f32>(max(t.depth.w, 1.0)));
+    }
+    let taken = history_at(before) * relit;
     let clipped = from_ycocg(clip_to_box(to_ycocg(taken), (box_lo + box_hi) * 0.5, (box_hi - box_lo) * 0.5));
     // A thin line the samples miss this frame is not in the box: where one was seen lately, the
     // history is held unclipped while it is the line's: between the line's light and the light
@@ -315,7 +357,8 @@ fn fs_resolve(in: FullOut) -> Resolved {
     // the picture moves, and not where the pixel is reactive or a model moves. The lock is the
     // strongest of the four pixels the history was fetched between, as a moving line spreads
     // over two.
-    let was = unpack_lock(strongest);
+    var was = unpack_lock(strongest);
+    was.light = saturate(was.light * luma(relit));
     let taken_depth = textureLoad(history, texel, 0).a;
     let lt = luma(taken);
     let lb = luma(clipped);

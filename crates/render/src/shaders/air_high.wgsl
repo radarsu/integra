@@ -54,19 +54,23 @@ fn environment_light(r: vec3<f32>, roughness: f32) -> vec3<f32> {
     let uv = panorama_uv(r);
     let a = textureSampleLevel(sky_maps, air_sampler, uv, ENVIRONMENT_LAYER + under, 0.0).rgb;
     let b = textureSampleLevel(sky_maps, air_sampler, uv, ENVIRONMENT_LAYER + under + 1, 0.0).rgb;
-    return mix(a, b, level - f32(under));
+    let kept = mix(a, b, level - f32(under));
+    // The flash of this frame: the map is made without one (environment.wgsl). A panorama takes none.
+    return select(kept, kept + sky_flash(r), scene.air.x >= 0.0);
 }
 
 fn air_sky(d: vec3<f32>, disc: bool) -> vec3<f32> {
     let r = air_eye_radius();
     var c = textureSampleLevel(sky_view_map, air_sampler, sky_view_uv(d, r), 0.0).rgb * air_sky_scale(d.y);
-    if (disc && scene.sun_air.w > 0.5) {
+    // Fade the sun/moon discs smoothly behind thickening clouds rather than snapping off.
+    let disc_fade = 1.0 - smoothstep(0.65, 0.94, scene.clouds.x);
+    if (disc && scene.sun_air.w > 0.5 && disc_fade > 0.0) {
         let through = air_transmittance(r, d.y) * scene.solar.w;
         let sun_edge = cos(SUN_DRAWN);
         let sun = smoothstep(sun_edge - 0.00004, sun_edge + 0.00002, dot(d, scene.sun_air.xyz));
         let moon_edge = cos(MOON_DRAWN);
         let moon = smoothstep(moon_edge - 0.00004, moon_edge + 0.00002, dot(d, scene.moon_air.xyz));
-        c = c + (scene.solar.rgb * sun + scene.lunar.rgb * moon) * through * DISC_GAIN;
+        c = c + (scene.solar.rgb * sun + scene.lunar.rgb * moon) * through * (DISC_GAIN * disc_fade);
     }
     return c;
 }

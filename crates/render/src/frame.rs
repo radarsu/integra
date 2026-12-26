@@ -334,8 +334,9 @@ pub struct Frame<'a> {
     /// UI drawn over the finished (tone-mapped) frame (`integra_ui::Ui::frame`), sized for
     /// this target.
     pub ui: Option<integra_ui::Paint<'a>>,
-    /// Seconds since any fixed moment: animates waves, swaying plants and drifting clouds.
-    /// Stills at the same time are the same image.
+    /// Seconds since any fixed moment: animates waves, swaying plants and drifting clouds. Live
+    /// frames drift by the wind of each frame between (`carried.rs`); stills at the same time are
+    /// the same image.
     pub time: f32,
     /// Wind over the ground (x, z), metres per second: how plants sway, which way waves and
     /// clouds drift. About 2–4 is a breeze, 8 a strong wind.

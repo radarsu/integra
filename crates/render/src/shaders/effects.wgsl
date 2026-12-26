@@ -855,8 +855,8 @@ fn mirror_glint(world: vec3<f32>, n: vec3<f32>, f0: f32, glints: f32) -> vec3<f3
 fn patch_water(in: PatchOut, field: f32, edge_noise: f32) -> Layer {
     let t = scene.wind.z;
     let p = in.world.xz;
-    let wind = scene.wind.xy;
-    let ripple = fbm_d(p * 3.1 + wind * t * 0.35, effect_octaves(3), 0.0).yz * 0.025 + fbm_d(p * 9.0 - wind * t * 0.6, effect_octaves(2), 0.0).yz * 0.01;
+    let drift = scene.carried.xy;
+    let ripple = fbm_d(p * 3.1 + drift * 0.35, effect_octaves(3), 0.0).yz * 0.025 + fbm_d(p * 9.0 - drift * 0.6, effect_octaves(2), 0.0).yz * 0.01;
     let drops = ripple_slope(p, t, 0.45) * 0.6;
     // Rain falling into it rings it all over.
     let rain = rain_rings(p, t) * scene.weather.x * shelter_open(in.world, 0.1) * 0.12;

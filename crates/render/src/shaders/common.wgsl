@@ -168,6 +168,10 @@ struct Scene {
     detail: vec4<f32>,
     // x: how much of the ground's hollows stands under water (lighting.rs `puddles`).
     ground_water: vec4<f32>,
+    // How far the wind has carried the air so far (carried.rs): xy along x and z, z how long its way
+    // was, metres; w the heading of what runs in rows (`kept_heading`). What drifts on the wind reads
+    // this, never `wind * time`, which leaps across the picture whenever the wind changes.
+    carried: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -364,6 +368,12 @@ fn cloud_noise3(p: vec3<f32>) -> f32 {
 
 // ---- wind ---------------------------------------------------------------------------------------
 
+// The way what runs in rows (waves, a field's swell) runs: the wind's as the live frames began, kept
+// as it turns (carried.rs).
+fn kept_heading() -> vec2<f32> {
+    return vec2<f32>(cos(scene.carried.w), sin(scene.carried.w));
+}
+
 // How far a vertex that sways by `sway` (0 rigid; 1 a long branch tip or a grass blade's tip)
 // moves in the wind now. `anchor` is where its plant stands, so a whole plant bends together
 // while gusts roll across the land; leaves flutter on top.
@@ -401,8 +411,9 @@ fn air_drawn() -> bool {
     return TIER == TIER_HIGH && scene.air.x > 0.5;
 }
 
-// The sky's radiance in direction `d` (unit), with the sun disc if `disc`, without clouds.
-fn sky_radiance(d: vec3<f32>, disc: bool) -> vec3<f32> {
+// The sky's radiance in direction `d` (unit), with the sun disc if `disc`, without clouds or
+// transient lightning flashes (for temporal cloud history).
+fn sky_radiance_steady(d: vec3<f32>, disc: bool) -> vec3<f32> {
     if (TIER == TIER_HIGH && scene.air.x < 0.0) {
         return panorama_sky(d);
     }
@@ -412,9 +423,17 @@ fn sky_radiance(d: vec3<f32>, disc: bool) -> vec3<f32> {
     }
     if (air_drawn()) {
         let through = air_transmittance(air_eye_radius(), d.y);
-        return air_sky(d, disc) + stars * through + flash_light() * (0.35 + 0.65 * clamp(d.y * 0.5 + 0.5, 0.0, 1.0));
+        return air_sky(d, disc) + stars * through;
     }
-    return gradient_sky(d, disc) + stars * smoothstep(0.0, 0.1, d.y);
+    return gradient_sky_steady(d, disc) + stars * smoothstep(0.0, 0.1, d.y);
+}
+
+// The sky's radiance in direction `d` (unit), with the sun disc if `disc`, without clouds.
+fn sky_radiance(d: vec3<f32>, disc: bool) -> vec3<f32> {
+    if (TIER == TIER_HIGH && scene.air.x < 0.0) {
+        return panorama_sky(d);
+    }
+    return sky_radiance_steady(d, disc) + sky_flash(d);
 }
 
 // The samples inside cloud the sky's own march takes (sky.wgsl, clouds_reuse.wgsl); reflections
@@ -443,9 +462,9 @@ fn night_stars(d: vec3<f32>) -> vec3<f32> {
     return tint * (bright * scene.aerosol.w * exp(-r * r * 40.0));
 }
 
-// The gradient sky. Must match `gradient_radiance` in lighting.rs, which projects it onto the
-// spherical harmonics when there is no atmosphere.
-fn gradient_sky(d: vec3<f32>, disc: bool) -> vec3<f32> {
+// The gradient sky without transient lightning flash. Must match `gradient_radiance` in
+// lighting.rs, which projects it onto the spherical harmonics when there is no atmosphere.
+fn gradient_sky_steady(d: vec3<f32>, disc: bool) -> vec3<f32> {
     let y = d.y;
     // (At most 1: a normalised direction can come out a hair longer than unit, and the power of
     // a negative number below is NaN.)
@@ -469,14 +488,14 @@ fn gradient_sky(d: vec3<f32>, disc: bool) -> vec3<f32> {
     let side = 0.5 + 0.5 * dot(flat_d, flat_s);
     let band = pow(1.0 - t, 4.0) * side * side;
     c = c + scene.sun_color.rgb * haze * (glow + band * 0.06) * (1.0 - below);
-    if (disc && scene.params.w > 0.5) {
+    // Fade the sun disc smoothly as an overcast closes in rather than snapping it off.
+    let disc_fade = 1.0 - smoothstep(0.65, 0.94, scene.clouds.x);
+    if (disc && scene.params.w > 0.5 && disc_fade > 0.0) {
         let edge = scene.sun_color.w;
         let inside = smoothstep(edge - 0.00004, edge + 0.00002, cos_s);
-        c = c + scene.sun_color.rgb * 60.0 * inside * (1.0 - below);
+        c = c + scene.sun_color.rgb * (60.0 * disc_fade) * inside * (1.0 - below);
     }
-    // A lightning flash lights the whole sky (and so the air and every reflection of it).
-    // (Not in lighting.rs: the flash comes and goes faster than the sky light is projected.)
-    return c + flash_light() * (0.35 + 0.65 * clamp(y * 0.5 + 0.5, 0.0, 1.0));
+    return c;
 }
 
 // The cold-white light of a lightning flash, filling the sky (0 without one).
@@ -484,13 +503,23 @@ fn flash_light() -> vec3<f32> {
     return vec3<f32>(0.78, 0.84, 1.0) * (scene.weather2.x * 2.6);
 }
 
-fn sh_irradiance(n: vec3<f32>) -> vec3<f32> {
+// What it adds to the sky in direction `d`.
+fn sky_flash(d: vec3<f32>) -> vec3<f32> {
+    return flash_light() * (0.35 + 0.65 * clamp(d.y * 0.5 + 0.5, 0.0, 1.0));
+}
+
+// The sky's diffuse irradiance without transient lightning flashes (for temporal cloud history).
+fn sh_irradiance_steady(n: vec3<f32>) -> vec3<f32> {
     let c = scene.sh;
     let r = c[0].rgb + c[1].rgb * n.y + c[2].rgb * n.z + c[3].rgb * n.x + c[4].rgb * (n.x * n.y)
         + c[5].rgb * (n.y * n.z) + c[6].rgb * (3.0 * n.z * n.z - 1.0) + c[7].rgb * (n.x * n.z)
         + c[8].rgb * (n.x * n.x - n.y * n.y);
+    return max(r, vec3<f32>(0.0));
+}
+
+fn sh_irradiance(n: vec3<f32>) -> vec3<f32> {
     // A lightning flash lights everything the sky lights, more from above.
-    return max(r, vec3<f32>(0.0)) + flash_light() * (0.6 + 0.4 * n.y);
+    return sh_irradiance_steady(n) + flash_light() * (0.6 + 0.4 * n.y);
 }
 
 // ---- indirect light -----------------------------------------------------------------------------

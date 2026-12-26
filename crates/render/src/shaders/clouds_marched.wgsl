@@ -76,7 +76,7 @@ fn cloud_near(
 
     var transmittance = 1.0;
     var color = vec3<f32>(0.0);
-    let sky = sky_radiance(d, false);
+    let sky = sky_radiance_steady(d, false);
     var t = t0;
     // How far under a column's top the last search step was (negative: above it).
     var previous = 0.0;
@@ -254,8 +254,19 @@ fn sky_with_clouds(d: vec3<f32>, disc: bool, steps: i32) -> vec3<f32> {
         return deck.rgb;
     }
     let sky = sky_radiance(d, disc);
-    let clouds = cloud_layer(d, steps);
+    let clouds = cloud_flash(cloud_layer(d, steps));
     return storm_over(deck, clouds.rgb + sky * (1.0 - clouds.a));
+}
+
+// The same without the sun's disc or a lightning flash: what is kept past the frame it is made in
+// (environment.wgsl).
+fn sky_with_clouds_steady(d: vec3<f32>, steps: i32) -> vec3<f32> {
+    let deck = storm_deck(d, clamp(steps / 2, 2, 6));
+    if (deck.a > 0.995) {
+        return deck.rgb;
+    }
+    let clouds = cloud_layer(d, steps);
+    return storm_over(deck, clouds.rgb + sky_radiance_steady(d, false) * (1.0 - clouds.a));
 }
 
 // The last `cloud_shadow` this invocation worked out: xyz where, w what. A surface asks twice

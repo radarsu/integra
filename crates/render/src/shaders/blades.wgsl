@@ -83,16 +83,17 @@ fn blade_wind(base: vec3<f32>, seed: f32) -> vec3<f32> {
     let dir = select(vec2<f32>(1.0, 0.0), velocity / max(speed, 1e-4), speed > 1e-3);
     let side = vec2<f32>(-dir.y, dir.x);
     // Gusts: a noise field drifting downwind, faster than the air near the ground seems to move.
-    let drift = base.xz - dir * t * (1.5 + speed * 0.9);
+    let heading = kept_heading();
+    let drift = base.xz - heading * (t * 1.5) - scene.carried.xy * 0.9;
     let g = noise(drift * vec2<f32>(0.11, 0.11) + vec2<f32>(3.1, 7.7)) * 0.5 + 0.5;
     let gust = g * g * (3.0 - 2.0 * g);
-    let swell = 0.5 + 0.5 * sin(dot(base.xz, dir) * 0.45 - t * (1.2 + speed * 0.35));
+    let swell = 0.5 + 0.5 * sin(dot(base.xz, heading) * 0.45 - t * 1.2 - scene.carried.z * 0.35);
     let push = speed * (0.035 + 0.11 * gust * (0.6 + 0.4 * swell));
     // Each blade rocks back and forth at its own pace, more in gusts.
     let phase = seed * 6.2831;
-    let rate = 2.2 + 1.6 * seed + speed * 0.25;
-    let rock = sin(t * rate + phase) * (0.02 + 0.035 * gust) * min(speed, 6.0);
-    let flutter = sin(t * (rate * 1.7) + phase * 3.1) * 0.012 * min(speed, 6.0);
+    let rocked = t * (2.2 + 1.6 * seed) + scene.carried.z * 0.25;
+    let rock = sin(rocked + phase) * (0.02 + 0.035 * gust) * min(speed, 6.0);
+    let flutter = sin(rocked * 1.7 + phase * 3.1) * 0.012 * min(speed, 6.0);
     let lean = min(push, 0.85);
     return vec3<f32>(dir * (lean + rock) + side * flutter, gust * min(speed / 6.0, 1.0));
 }

@@ -12,7 +12,9 @@
 //!
 //! **What it costs.** A frame redoes one layer, going round them as the clouds drift and the sun
 //! moves ([`Refresh::Step`]); all of them at once where there is nothing to go on from (the first
-//! frame, a still, a cut) or the sky changed at once (another place, a flash's end: [`Key::jumps`]).
+//! frame, a still, a cut) or the sky changed at once (another place: [`Key::jumps`]). A lightning flash
+//! is over before the layers have gone round, so the map is made without it and it is added as the map
+//! is looked up.
 //!
 //! The layers share a texture array with the air's transmittance table (air.rs), whose size they
 //! take: the scene's group 0 has no room for another texture.

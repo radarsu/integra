@@ -211,6 +211,10 @@ pub(crate) struct LensGpu {
     neutral: bool,
 }
 
+/// How much `grade.saturation` must drift before the 32³ 3D look table is re-baked: prevents
+/// weather's smooth desaturation from dispatching a 3D LUT compute bake on every single frame.
+const LOOK_EPSILON: f32 = 0.005;
+
 /// How the lens meters a frame ([`LensGpu::prepare`]).
 pub(crate) struct Metering {
     pub(crate) auto: bool,
@@ -218,6 +222,9 @@ pub(crate) struct Metering {
     /// The grade's exposure, as a factor.
     pub(crate) grade: f32,
     pub(crate) saturation: f32,
+    /// Transient sky flash (0..1, e.g. lightning): dampens downward adaptation so a brief flash
+    /// never pumps the exposure dark on the frames right after it.
+    pub(crate) flash: f32,
     /// The frame's time, seconds; `None` adapts at once (a still).
     pub(crate) time: Option<f32>,
 }
@@ -445,15 +452,20 @@ impl LensGpu {
         };
         let instant = metering.time.is_none() || self.last_time.is_none();
         self.last_time = if metering.auto { metering.time } else { None };
+        // Dampen downward exposure adaptation during brief sky flashes (lightning) so the eye
+        // never pumps dark right after a 50 ms flash.
+        let flash_hold = (1.0 - metering.flash.clamp(0.0, 1.0) * 3.0).clamp(0.05, 1.0);
         let meter = Meter {
             range: [METER_FLOOR, METER_SPAN, dt, if instant { 1.0 } else { 0.0 }],
             aim: [metering.grade, KEY, e.strength.clamp(0.0, 1.0), e.bias],
-            limits: [e.brighten.max(0.0), e.darken.max(0.0), e.adapt_brighter.max(0.0), e.adapt_darker.max(0.0)],
+            limits: [e.brighten.max(0.0), e.darken.max(0.0), e.adapt_brighter.max(0.0), e.adapt_darker.max(0.0) * flash_hold],
             trim: [TRIM_DARK, TRIM_BRIGHT, METER_STRIDE as f32, metering.saturation],
         };
         self.meter.write(queue, 0, bytemuck::bytes_of(&meter));
-        let bake = self.baked != Some(metering.saturation);
-        self.baked = Some(metering.saturation);
+        let bake = self.baked.is_none_or(|b| (b - metering.saturation).abs() >= LOOK_EPSILON);
+        if bake {
+            self.baked = Some(metering.saturation);
+        }
         if !metering.auto && !self.neutral {
             write_neutral(queue, &self.adapted.texture);
         }

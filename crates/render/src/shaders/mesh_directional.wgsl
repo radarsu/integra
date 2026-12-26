@@ -51,7 +51,7 @@ fn fs_mesh_directional(in: PlainOut) -> @location(0) vec4<f32> {
         if (TIER == TIER_HIGH && scene.air.x < 0.0) {
             sharp = panorama_sky(r);
         } else {
-            sharp = gradient_sky(r, false);
+            sharp = gradient_sky_steady(r, false) + sky_flash(r);
         }
         sky = mix(sharp, sky, smoothstep(0.0, 0.75, roughness));
     }

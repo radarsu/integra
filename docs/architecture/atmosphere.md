@@ -9,13 +9,13 @@ haze of `Fog::haze`, each relative to a clear Earth day) go through one physical
 
 ```text
 Outdoors { time, atmosphere, clouds, fog, grade, puddles }
-   ─► CPU model (small transmittance and multiple-scattering tables, cached per air)
+   ─► CPU model (small transmittance and multiple-scattering tables, cached per air; a haze shares the clear air's)
         ─► key light: sunlight through the air, or moonlight once the sun is down (the one shadow caster)
         ─► Sky { zenith, horizon, ground }: what Fallback's gradient sky draws
         ─► the ambient light's spherical harmonics (every tier; greyed as clouds cover the sky)
         ─► exposure adapted part of the way to the light; at night dim light graded cooler and greyer (`Grade::night`), bright light in its own colour
    ─► High: the same model on the GPU (air.rs, shaders/air_luts.wgsl), between the shadow maps and the scene
-        transmittance + multiple scattering   when the medium changes
+        transmittance + multiple scattering   when the medium changes (its haze: one step in 8 frames)
         sky view                              when the sun, moon or eye height changes
         aerial perspective (frustum, to far)  every frame
         volume (froxels, to the shadow reach) every frame, when `Settings::volumetrics` is on
@@ -45,6 +45,23 @@ Outdoors { time, atmosphere, clouds, fog, grade, puddles }
 - **The weather acts on what it always did.** It greys `Sky::zenith` and `horizon` and dims the
   key light; on `High` the sky, its aerial perspective and the clouds' light are scaled by how far
   those were moved off the model's own.
+- **A weather comes in without a spike.** Its haze, clouds, light and wind change on every frame it
+  rises over, so nothing that is dear is done anew for them:
+  - The CPU model moves with the haze in steps of 13 % (`haze_key`), and a step takes what the clear air's tables
+    already hold (`atmosphere.rs` `Clear`): their optical depths, the haze's added, and the
+    multiple scattering gathered again only where the haze lies. The ambient light under any clouds
+    is a weighed sum of a few harmonics kept with the model (`SkyShBasis`), and so is what the
+    probes' rays find of the sky.
+  - The GPU's tables take a new haze at most every 8 frames (`HAZE_LUT_COOLDOWN`); the aerial
+    perspective takes it on every frame.
+  - The clouds are carried over while the weather thickens them, brightened or dimmed to its light; only a
+    cut (the camera's, or a sky that jumps) marches them all.
+  - What drifts is where its wind has taken it so far (`scene.carried`, `carried.rs`), never `wind * time`,
+    which moves everything by hundreds of metres as soon as the wind changes.
+  - A lightning flash is added over what is kept from frame to frame (the clouds, the environment
+    map, the eye's adaptation), never into it. The temporal history holds the whole picture, so there
+    the history is relit instead: on a frame lightning changed, by how the light round each pixel did,
+    and at most as much as the lightning can have (`temporal.rs` `Seen::relit`).
 - **Clouds.** On `High` they are lit by the sun or moon through the air at their own height (they
   glow after sunset on the ground), and the ambient light dims where their shadow falls.
 - **A storm's deck.** `Clouds::storm` (`lighting.rs` `Storm`, `storm.rs`, `shaders/storm.wgsl`)

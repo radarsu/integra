@@ -64,6 +64,7 @@ struct Own {
     decals: decals::Decals,
     decal_buffer: Option<UniformBuffer>,
     sky_harmonics: lighting::SkyHarmonics,
+    carried: carried::Carried,
     /// The world's sky ([`Renderer::set_sky_panorama`]) is no light of an inset's: it has none.
     panorama: Option<panorama::Panorama>,
     lens: Option<post::LensGpu>,
@@ -174,6 +175,7 @@ impl Renderer {
             decals: decals::Decals::new(),
             decal_buffer: high.then(|| UniformBuffer::new(&self.device, "inset decals", decals::BLOCK_BYTES)),
             sky_harmonics: lighting::SkyHarmonics::default(),
+            carried: carried::Carried::default(),
             panorama: None,
             lens: None,
             profiler: timing::Profiler::new(&self.device, &self.queue, self.caps.tier, false),
@@ -301,6 +303,7 @@ impl Renderer {
         swap(&mut self.decals, &mut own.decals);
         swap(&mut self.decal_buffer, &mut own.decal_buffer);
         swap(&mut self.sky_harmonics, &mut own.sky_harmonics);
+        swap(&mut self.carried, &mut own.carried);
         if let Some(tables) = &mut self.air {
             swap(&mut tables.panorama, &mut own.panorama);
         }

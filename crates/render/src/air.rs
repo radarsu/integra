@@ -109,10 +109,13 @@ pub(crate) fn uniform(lighting: &Lighting, eye_y: f32, drawn: bool, volume: f32,
     // The weather darkening the sky dims what lights the clouds and the discs alike.
     let dim = luminance(horizon).clamp(0.0, 1.0);
     let v4 = |v: Vec3, w: f32| [v[0], v[1], v[2], w];
+    // Pass exact continuous ground haze into the shader (`scene.ozone.w`) so aerial perspective
+    // and volumetric fog transition smoothly every frame even while sky LUTs update on coarser steps.
+    let haze = if lighting.fog.haze.is_finite() { lighting.fog.haze.max(0.0) * 1000.0 } else { 0.0 };
     u[0] = [if drawn { 1.0 } else { 0.0 }, volume, volume, reach];
     u[1] = v4(medium.rayleigh, medium.g);
     u[2] = v4(medium.mie_scatter, medium.mie_extinction);
-    u[3] = v4(medium.ozone, medium.haze);
+    u[3] = v4(medium.ozone, haze);
     u[4] = v4(medium.albedo, stars);
     u[5] = v4(medium.ground, (eye_y * 0.001).max(0.001));
     u[6] = v4(sun, if lighting.sky.sun_disc { 1.0 } else { 0.0 });
@@ -201,6 +204,9 @@ pub(crate) struct AirTables {
     aerial_group: wgpu::BindGroup,
     medium: Option<atmosphere::Medium>,
     sky: Option<SkyKey>,
+    /// Frames remaining before a haze-only change may rebuild the GPU transmittance/multiple LUTs
+    /// again, keeping smooth weather transitions from saturating the GPU with LUT rebuilds.
+    haze_cooldown: u8,
     /// The fog the volume takes this frame (`FogUniform`), and what was last written to it.
     fog: wgpu::Buffer,
     fog_kept: Box<FogUniform>,
@@ -428,6 +434,7 @@ impl AirTables {
             aerial_group,
             medium: None,
             sky: None,
+            haze_cooldown: 0,
             fog,
             fog_kept: Box::new(bytemuck::Zeroable::zeroed()),
             fog_order: Vec::new(),
@@ -588,7 +595,17 @@ impl AirTables {
             entry(13, volume),
         ]
     }
+}
 
+/// Fewest frames between two haze-only rebuilds of the GPU's tables on live frames (~130 ms at 60 Hz).
+const HAZE_LUT_COOLDOWN: u8 = 8;
+
+/// Whether `a` and `b` share every atmospheric property except ground haze.
+fn same_except_haze(a: &atmosphere::Medium, b: &atmosphere::Medium) -> bool {
+    atmosphere::Medium { haze: b.haze, ..*a } == *b
+}
+
+impl AirTables {
     /// The next frame's environment map is made afresh ([`Environment::forget`](environment::Environment::forget)).
     pub(crate) fn forget(&mut self) {
         if let Some(environment) = &mut self.environment {
@@ -596,8 +613,10 @@ impl AirTables {
         }
     }
 
-    /// What to redo for `lighting` seen from `eye`; remembers it as done. A `still`
-    /// redoes all the environment map it reads.
+    /// What to redo for `lighting` seen from `eye`; remembers it as done. A `still` redoes all it
+    /// reads. A live frame whose ground haze alone changed (a weather coming or going) rebuilds the
+    /// tables at most every [`HAZE_LUT_COOLDOWN`] frames: the aerial perspective takes the exact
+    /// haze from the scene's uniform each frame.
     pub(crate) fn plan(
         &mut self,
         lighting: &Lighting,
@@ -610,10 +629,17 @@ impl AirTables {
         let environment = self.environment.as_mut().filter(|_| mapped).map(|e| e.plan(lighting, eye, panorama, still));
         let alone = AirPlan { environment, ..AirPlan::default() };
         let Some(air) = lighting.sky.air.as_ref().filter(|_| !panorama) else { return alone };
+        self.haze_cooldown = self.haze_cooldown.saturating_sub(1);
         let m: std::sync::Arc<Model> = atmosphere::model(air, lighting.fog.haze);
-        let tables = self.medium != Some(m.medium);
-        self.medium = Some(m.medium);
-        let key = SkyKey { medium: m.medium, bodies: m.bodies(), eye: (eye[1] / EYE_STEP).round() as i32 };
+        let changed = self.medium != Some(m.medium);
+        let hazier = !still && self.medium.as_ref().is_some_and(|kept| same_except_haze(kept, &m.medium));
+        let tables = changed && !(hazier && self.haze_cooldown > 0);
+        if tables {
+            self.medium = Some(m.medium);
+            self.haze_cooldown = HAZE_LUT_COOLDOWN;
+        }
+        let medium = self.medium.unwrap_or(m.medium);
+        let key = SkyKey { medium, bodies: m.bodies(), eye: (eye[1] / EYE_STEP).round() as i32 };
         let sky = tables || self.sky != Some(key);
         self.sky = Some(key);
         AirPlan { tables, sky, aerial: true, volume, environment }

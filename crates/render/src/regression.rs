@@ -22,6 +22,7 @@ mod steady;
 mod tags;
 mod temporal;
 mod vertices;
+mod wind;
 
 fn renderer(size: u32) -> Option<Renderer> {
     let settings = Settings { shadow_resolution: 64, image_samples: 1, ..Settings::default() };

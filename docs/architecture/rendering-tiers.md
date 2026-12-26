@@ -73,7 +73,7 @@ and everything written for a tier may use what it promises without checking agai
 - **What light does on screen is `High`'s**, each part a setting of its own, off unless asked for:
   - **The sky's environment map** (`Settings::environment`, `environment.rs`): the sky with its clouds,
     or the panorama in its place, captured in HDR and prefiltered for every roughness (GGX), a
-    layer a frame as the sky drifts. Every surface's specular light reads it; without it they
+    layer a frame as the sky drifts, lightning left out and added as it is read. Every surface's specular light reads it; without it they
     reflect the sky's plain colours blended towards its diffuse light.
   - **Reflections of the picture** (`Settings::surface_reflections`, `screen_light.rs`): in every lit
     surface smooth enough, a ray through the prepass's depth, the last frame's picture where it

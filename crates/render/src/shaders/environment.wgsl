@@ -1,5 +1,6 @@
 // The sky's environment map (environment.rs): the sky and its clouds seen from the eye in every
-// direction, in HDR, without the sun's disc (which lights surfaces as the key light), as an
+// direction, in HDR, without the sun's disc (which lights surfaces as the key light) or a lightning
+// flash (over before the layers have gone round: `environment_light` adds it), as an
 // equirectangular map (common to a panorama's: `panorama_uv`); then that map prefiltered for
 // rougher and rougher surfaces, each layer gathered from the one before it over the lobe that takes
 // one roughness to the next.
@@ -29,7 +30,7 @@ fn cs_capture(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= size.x || id.y >= size.y) {
         return;
     }
-    let light = sky_with_clouds(environment_way(id.xy, size), false, CAPTURE_STEPS);
+    let light = sky_with_clouds_steady(environment_way(id.xy, size), CAPTURE_STEPS);
     textureStore(environment_out, id.xy, vec4<f32>(min(finite_light(light), vec3<f32>(CAPTURE_MOST)), 1.0));
 }
 

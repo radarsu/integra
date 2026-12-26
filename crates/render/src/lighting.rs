@@ -430,7 +430,7 @@ pub(crate) fn sky_radiance(lighting: &Lighting, d: Vec3) -> Vec3 {
 }
 
 /// The gradient sky's radiance in direction `d` (unit), without the sun disc and clouds. Must
-/// match `gradient_sky` in common.wgsl.
+/// match `gradient_sky_steady` in common.wgsl.
 fn gradient_radiance(lighting: &Lighting, d: Vec3) -> Vec3 {
     let sky = &lighting.sky;
     let up = d[1].max(0.0);
@@ -460,7 +460,8 @@ fn phase_hg(cos_angle: f32, g: f32) -> f32 {
 /// divided by π, with the basis constants folded in: evaluating them at a normal (see
 /// `sh_irradiance` in common.wgsl) gives the light a white diffuse surface reflects.
 pub(crate) fn sky_harmonics(lighting: &Lighting) -> [[f32; 4]; 9] {
-    project_sky(|d, _, _| sky_radiance(lighting, d))
+    atmosphere::sky_harmonics(&lighting.sky, lighting.fog.haze)
+        .unwrap_or_else(|| project_sky(|d, _, _| gradient_radiance(lighting, d)))
 }
 
 pub(crate) const THETA: usize = 24;
