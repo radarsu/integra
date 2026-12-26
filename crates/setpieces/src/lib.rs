@@ -58,6 +58,7 @@ mod compose;
 mod draw;
 mod ground;
 mod lay;
+mod sight;
 mod site;
 mod trail;
 
@@ -65,6 +66,7 @@ mod trail;
 mod tests;
 
 pub use book::{Beat, Body, Book, Faces, Lay, MOST_RADIUS, Near, Pace, Part, Piece, Seen, Site, Tale, Way};
+pub use sight::Sight;
 
 use integra_terrain::num::max;
 use integra_terrain::{Clearing, Frame, Grid, Land, Props};
@@ -99,6 +101,8 @@ pub struct Composition {
     /// Discs to keep clear of scatter, `[x, z, radius]` ([`Composition::clearings`],
     /// [`Composition::mark`]).
     pub clear: Vec<[f32; 3]>,
+    /// The views of its landmarks kept open through what grows ([`Composition::open`]).
+    pub sights: Vec<Sight>,
     /// The share of the road from which a landmark is in sight ahead, walked the worse way.
     pub called: f32,
     /// The tale's pieces that stand nowhere, and why.
@@ -213,6 +217,8 @@ pub enum Miss {
     Unseen(f32),
     /// It would be seen from as much as this share of the road.
     Exposed(f32),
+    /// It would stand before a landmark where the road shows that.
+    Hiding,
     /// No trail within its grade led to it.
     Way,
     /// This part of it found no place to stand.
@@ -230,7 +236,7 @@ impl Miss {
             Miss::Near => 2,
             Miss::Level => 3,
             Miss::Crowded => 4,
-            Miss::Unseen(_) | Miss::Exposed(_) => 5,
+            Miss::Unseen(_) | Miss::Exposed(_) | Miss::Hiding => 5,
             Miss::Way => 6,
             Miss::Part(_) => 7,
             Miss::Spare => 8,
@@ -268,6 +274,7 @@ impl std::fmt::Display for Miss {
             Miss::Crowded => write!(f, "such ground was taken, or lay where no beat was wanted"),
             Miss::Unseen(v) => write!(f, "seen from {:.0}% of the road at most", v * 100.0),
             Miss::Exposed(v) => write!(f, "seen from {:.0}% of the road past it", v * 100.0),
+            Miss::Hiding => write!(f, "it would hide a landmark"),
             Miss::Way => write!(f, "no trail within its grade leads there"),
             Miss::Part(part) => write!(f, "no room for its {part}"),
             Miss::Spare => write!(f, "its beats went to others"),

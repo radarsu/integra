@@ -203,6 +203,20 @@ impl Props {
         self.items.len() - before
     }
 
+    /// Take out every prop marked in `felled` (one mark a prop, in order); the rest keep their order. How
+    /// many went.
+    pub fn fell(&mut self, felled: &[bool]) -> usize {
+        let before = self.items.len();
+        let items = std::mem::take(&mut self.items);
+        self.index.cells.iter_mut().for_each(Vec::clear);
+        for (prop, felled) in items.into_iter().zip(felled) {
+            if !felled {
+                self.push(prop);
+            }
+        }
+        before - self.items.len()
+    }
+
     fn push(&mut self, prop: Prop) {
         self.largest = max(self.largest, self.radius(&prop));
         self.index.insert(self.items.len() as u32, prop.x, prop.z);

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use integra_terrain::num::{clamp, max};
 use serde::Serialize;
 
-use crate::view::{COLS, Cell, Met, Picture, gulf};
-use crate::{Kind, Role, Rules, Site, paced};
+use crate::view::{COLS, Cell, Met, Picture, ROWS, gulf};
+use crate::{Kind, Role, Rules, Site, paced, to_segment};
 
 /// One walk along the road.
 ///
@@ -39,6 +39,22 @@ pub struct Walked {
     /// most open along the walk (its tenth and ninetieth percentiles): alike, the road never
     /// narrows and never opens.
     pub openness: [f32; 2],
+    /// Every landmark, in the order it is passed, and for how long it stands clear at its longest.
+    pub shown: Vec<Shown>,
+    /// The share of the picture what is meant to be rare ([`Kind::accent`]) fills, where the walk has most of
+    /// it (its ninetieth percentile).
+    pub accent: f32,
+}
+
+/// A landmark, and how well a walk shows it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Shown {
+    pub what: String,
+    /// Where it is passed, the share of the way.
+    pub along: f32,
+    /// The longest time at least half of it is in sight, large enough ([`Rules::shows`]): a peak over the
+    /// trees calls, but shows nothing of what it is.
+    pub seconds: f32,
 }
 
 /// Something new.
@@ -91,6 +107,8 @@ pub(crate) fn walk(site: &Site<'_>, rules: &Rules, road: &[[f32; 2]]) -> Walked 
     let mut makeups: Vec<Makeup> = Vec::new();
     let mut scenery: Option<Makeup> = None;
     let window = ((rules.settles * rules.speed / rules.step) as usize).max(1);
+    let mut landmarks = Landmarks::of(site, road);
+    let mut accents = Vec::new();
     let mut ahead = [0.0, -1.0];
     let mut tilt = 0.0;
     for (k, &(along, at)) in steps.iter().enumerate() {
@@ -103,7 +121,7 @@ pub(crate) fn walk(site: &Site<'_>, rules: &Rules, road: &[[f32; 2]]) -> Walked 
             tilt = clamp((height(on) - height(at)) / off, -GAZE_TILT, GAZE_TILT);
         }
         let eye = [at[0], height(at) + rules.eye, at[1]];
-        let picture = Picture::draw(site, rules, eye, ahead, tilt);
+        let mut picture = Picture::draw(site, rules, eye, ahead, tilt);
 
         let share = if metres > 0.0 { along / metres } else { 0.0 };
         let mut came = |what: Option<&Kind>| {
@@ -139,6 +157,8 @@ pub(crate) fn walk(site: &Site<'_>, rules: &Rules, road: &[[f32; 2]]) -> Walked 
             calling |= calls && [0.55, 0.85].into_iter().any(part);
         }
         called += usize::from(calling);
+        landmarks.look(&mut picture, site, rules);
+        accents.push(accent(&picture, site));
 
         makeups.push(makeup(&picture, site));
         let settled = mean(&makeups[makeups.len().saturating_sub(window)..]);
@@ -169,6 +189,8 @@ pub(crate) fn walk(site: &Site<'_>, rules: &Rules, road: &[[f32; 2]]) -> Walked 
         planes: percentile(&planes, 0.5),
         deep: share(deep),
         openness: [percentile(&open, 0.1), percentile(&open, 0.9)],
+        shown: landmarks.shown(site, rules, metres),
+        accent: percentile(&accents, 0.9),
         news,
     }
 }
@@ -211,6 +233,74 @@ impl Places {
             Key::Thing(_) => max(thing.height, thing.radius),
         }
     }
+}
+
+/// The landmarks of a walk: the things of each, where it is passed, and how many looks on end it has stood
+/// clear for, now and at most.
+struct Landmarks(Vec<(Key, Vec<usize>, f32, [u32; 2])>);
+
+impl Landmarks {
+    fn of(site: &Site<'_>, road: &[[f32; 2]]) -> Landmarks {
+        let mut all: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        for (i, thing) in site.things.iter().enumerate() {
+            if site.kinds[thing.kind as usize].role == Role::Landmark {
+                all.entry(Key::of(i, thing.place)).or_default().push(i);
+            }
+        }
+        let passed = |i: usize| {
+            let at = [site.things[i].at[0], site.things[i].at[2]];
+            let (mut along, mut nearest) = (0.0, (f32::MAX, 0.0));
+            for w in road.windows(2) {
+                let (off, t) = to_segment(at, w[0], w[1]);
+                let length =
+                    ((w[1][0] - w[0][0]) * (w[1][0] - w[0][0]) + (w[1][1] - w[0][1]) * (w[1][1] - w[0][1])).sqrt();
+                if off < nearest.0 {
+                    nearest = (off, along + length * t);
+                }
+                along += length;
+            }
+            nearest.1
+        };
+        let mut all: Vec<_> = all.into_iter().map(|(key, things)| (key, passed(things[0]), things)).collect();
+        all.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        Landmarks(all.into_iter().map(|(key, along, things)| (key, things, along, [0, 0])).collect())
+    }
+
+    /// Look at them all from one more place of the walk.
+    fn look(&mut self, picture: &mut Picture, site: &Site<'_>, rules: &Rules) {
+        for (key, things, _, [now, most]) in &mut self.0 {
+            let own = |i: u32| Key::of(i as usize, site.things[i as usize].place) == *key;
+            let mut count = [0, 0];
+            for &i in things.iter() {
+                let thing = &site.things[i];
+                let seen = picture.find(thing.at);
+                if seen.is_some_and(|s| s.cell.is_some() && thing.height / s.far >= rules.shows) {
+                    let [all, clear] = picture.shown(thing, own);
+                    count = [count[0] + all, count[1] + clear];
+                }
+            }
+            *now = if count[0] > 0 && count[1] * 2 >= count[0] { *now + 1 } else { 0 };
+            *most = (*most).max(*now);
+        }
+    }
+
+    fn shown(self, site: &Site<'_>, rules: &Rules, metres: f32) -> Vec<Shown> {
+        let share = |along: f32| if metres > 0.0 { along / metres } else { 0.0 };
+        let shown = |(_, things, along, [_, most]): (Key, Vec<usize>, f32, [u32; 2])| Shown {
+            what: site.kinds[site.things[things[0]].kind as usize].name.clone(),
+            along: share(along),
+            seconds: most as f32 * rules.step / rules.speed,
+        };
+        self.0.into_iter().map(shown).collect()
+    }
+}
+
+/// The share of a picture filled by what is meant to be rare.
+fn accent(picture: &Picture, site: &Site<'_>) -> f32 {
+    let rare =
+        |cell: Cell| matches!(cell.met, Met::Thing(i) if site.kinds[site.things[i as usize].kind as usize].accent);
+    let cells = (0..COLS).map(|c| picture.column(c).filter(|&cell| rare(cell)).count()).sum::<usize>();
+    cells as f32 / (COLS * ROWS) as f32
 }
 
 /// Whether thing `index` is seen `share` of the way up it: nothing of another place stands nearer

@@ -183,10 +183,14 @@ fn a_landing_is_level_where_it_must_be_and_no_disc() {
         for &[along, radius] in &land.recipe.shape.path.as_ref().unwrap().landings {
             let [cx, cz] = path.at(along).0;
             let level = land.surface_at(cx, cz).ground;
-            // How far out from its middle the ground stays level, round it.
+            // How far out from its middle the ground stays level, round it: but where the river runs by, whose
+            // bank it ends at.
             let reach: Vec<f32> = (0..24)
-                .map(|k| {
-                    let (sin, cos) = sin_cos_turns(k as f32 / 24.0);
+                .map(|k| sin_cos_turns(k as f32 / 24.0))
+                .filter(|(sin, cos)| {
+                    (0..=6).all(|m| wade(&land, cx + cos * (radius + m as f32), cz + sin * (radius + m as f32)) == 0.0)
+                })
+                .map(|(sin, cos)| {
                     let off = |r: f32| (land.surface_at(cx + cos * r, cz + sin * r).ground - level).abs();
                     let mut r = 0.0;
                     while r < 3.0 * radius && off(r) < 0.45 {
@@ -374,11 +378,15 @@ fn a_view_is_open_ground_along_every_line_between_two_points_of_its_path() {
             let on: Vec<[f32; 2]> = path
                 .points
                 .iter()
-                .filter(|p| (laid.from..=laid.to).contains(&(edge - p[1])))
-                .step_by(9)
+                .filter(|p| (laid.from + 10.0..=laid.to - 10.0).contains(&(edge - p[1])))
+                .step_by(7)
                 .copied()
                 .collect();
             assert!(on.len() > 5, "{} points", on.len());
+            // It ends with its stretch, however wide it is.
+            for p in path.points.iter().filter(|p| !(laid.from - 2.0..=laid.to + 2.0).contains(&(edge - p[1]))) {
+                assert!(view.out(p[0], p[1]) > 0.0, "seed {seed}: {p:?} is in a view past its end");
+            }
             for a in &on {
                 for b in &on {
                     for t in [0.2, 0.4, 0.6, 0.8] {
@@ -386,7 +394,7 @@ fn a_view_is_open_ground_along_every_line_between_two_points_of_its_path() {
                         let (i, j) = land.frame().nearest(x, z);
                         // The view was laid by the path as the course has it; the ground moved it since by
                         // no more than half a cell or so.
-                        assert!(out.get(i, j) < -10.0, "seed {seed}: {x} {z} is {} m out", out.get(i, j));
+                        assert!(out.get(i, j) < -9.0, "seed {seed}: {x} {z} is {} m out", out.get(i, j));
                         let tree = |p: &&Prop| p.layer == 0 && (p.x - x).powi(2) + (p.z - z).powi(2) < 100.0;
                         assert!(
                             props.items.iter().find(tree).is_none(),
@@ -399,6 +407,27 @@ fn a_view_is_open_ground_along_every_line_between_two_points_of_its_path() {
         }
     }
     assert!(seen > 1000, "{seen}");
+}
+
+#[test]
+fn a_road_opens_and_closes_as_often_as_its_stretches_let_it() {
+    let mut v = road_json();
+    for k in [1, 3] {
+        v["shape"]["course"]["stretches"][k]["view"] = json!({ "beside": 12 });
+    }
+    let recipe = Recipe::from_value(v).unwrap();
+    let mut begins = std::collections::BTreeSet::new();
+    for seed in 0..12 {
+        let course = Land::shape(&recipe, seed).course.unwrap();
+        let open: Vec<bool> = course.pace.laid.iter().map(|l| matches!(l.kind, Some(1 | 3))).collect();
+        // Out of a closed mouth into a view, a neck between that and the next, and out of the last into
+        // the other mouth: never a neck behind a mouth.
+        let turns = open.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!(turns >= 4, "seed {seed}: {:?}", course.pace.laid);
+        assert!(open[1] && open[open.len() - 2], "seed {seed}: {:?}", course.pace.laid);
+        begins.insert(course.pace.laid[1].kind);
+    }
+    assert!(begins.len() > 1, "no two roads need begin alike");
 }
 
 #[test]

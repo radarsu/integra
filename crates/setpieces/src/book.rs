@@ -63,6 +63,10 @@ pub struct Body {
     /// Its width (across its front), height and depth, metres: the foot it stands on, for what
     /// spreads over it (a tree, its trunk).
     pub size: [f32; 3],
+    /// How far its crown spreads over that, metres from its middle: what of a tree is seen, and hides what
+    /// is behind it (0: it is as wide as its foot all the way up).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub crown: f32,
     /// It faces only the quarters of the compass, and so does the whole piece it stands in: a
     /// building a settlement places ([`crate::Thing::quarter`]).
     #[serde(default, skip_serializing_if = "is_false")]
@@ -418,6 +422,7 @@ impl Book {
             for (k, axis) in ["width", "height", "depth"].iter().enumerate() {
                 positive(&at(&format!("size's {axis}")), body.size[k])?;
             }
+            least(&at("crown"), body.crown, 0.0)?;
             if let Some(room) = body.room {
                 least(&at("room"), room, 0.0)?;
             }

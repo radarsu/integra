@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 
 pub use faults::{Fault, Wrong};
 pub use ground::Ground;
-pub use walk::{News, Stretch, Walked};
+pub use walk::{News, Shown, Stretch, Walked};
 
 /// What a kind of thing is to a walker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +69,9 @@ pub struct Kind {
     pub spans: bool,
     /// It may stand in water (reeds, a stream's boulders) or lies on it (a boat).
     pub wet: bool,
+    /// Of a colour that is meant to be rare: one red tree in a green wood is an accent, a wood of them is
+    /// a colour ([`Walked::accent`]).
+    pub accent: bool,
     /// It grows from its middle (a tree, a bush): only the ground there bears it, however wide it
     /// spreads. What is not rests on its whole foot.
     pub rooted: bool,
@@ -156,6 +159,8 @@ pub struct Rules {
     /// distance (0.05: three metres at sixty).
     pub notice: f32,
     pub calls: f32,
+    /// How large a landmark must look for its standing clear to count ([`Walked::shown`]).
+    pub shows: f32,
     /// How much of the view must be filled by something else than when the scenery last changed for
     /// it to have changed again (0..1), measured over the last `settles` seconds, so a gap between
     /// two trees is no change.

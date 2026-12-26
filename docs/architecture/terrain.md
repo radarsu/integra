@@ -171,7 +171,9 @@ Land + Props + hero sun ─► Details ─► pieces of any square, on demand (s
 - **A course has pace.** A course may be told in `stretches` (`integra_terrain::pace`): kinds of
   reach, each so long, so open, so closely walled, with what its river does there (broader, away
   from the road, parted round an island, across the road at a ford), laid as a ring that a map
-  begins at any of and goes round either way. So every road keeps the order its author gave it (a
+  begins at any of and goes round either way, of those ways one by which the road opens and closes the most
+  often. Behind a mouth, itself closed, it begins and ends with a view, never with another neck; as many
+  stretches are laid as come nearest to its length, then all made longer or shorter to fit. So every road keeps the order its author gave it (a
   narrows, and the view it opens on) and no two are alike. It leaves the map as a valley leaves a
   picture (`mouths`): round a last bend, behind the shoulder of its own wall, between borders left
   open (`edges.sides`). Nothing closes the end, so what lies beyond has to be drawn: a backdrop.
@@ -181,7 +183,8 @@ Land + Props + hero sun ─► Details ─► pieces of any square, on demand (s
 - **A course has views.** A stretch may be one that is looked along from end to end
   (`integra_terrain::view`, a stretch's `view`). The ground every line of sight between two points of
   its path crosses, the inside of its every bend with it, and some metres beside that, is the view's:
-  the hull of the path there, worked out before anything is shaped (`Course::views`, and every
+  the hull of the path there, rounded off where the stretch ends (however wide a view is, the wood between it
+  and the next is as long as its own stretch says), worked out before anything is shaped (`Course::views`, and every
   sample's distance out of the nearest one in `Course::view`). The land is not cut for it; whatever
   would stand in it asks: a zone, a scatter layer's niche, a layer's mask (tables and terraces that
   keep off a view, or gather round it). So the wood closes over the road between two views and stands

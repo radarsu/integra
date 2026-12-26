@@ -266,8 +266,7 @@ impl Views {
             let asked = metres <= seen.before[1];
             all += if asked { 1.0 } else { 0.0 };
             let to = [foot.x - road.points[k][0], foot.z - road.points[k][1]];
-            let h = road.heading[k];
-            let on = dot2(to, h) * if way == 0 { 1.0 } else { -1.0 };
+            let on = dot2(to, road.gaze[way][k]);
             if on > std::f32::consts::FRAC_1_SQRT_2 * dot2(to, to).sqrt() && self.notices(ground, k, foot, seen.height)
             {
                 sees += if asked { 1.0 } else { 0.0 };
@@ -297,10 +296,10 @@ impl Views {
         let size = max(height, max(hi[0] - lo[0], hi[1] - lo[1]) * 0.5);
         let top = Vec3::new(heart.at[0], heart.y + height * 0.85, heart.at[1]);
         let sees = |k: usize, back: bool, clear: bool| {
-            let (p, h) = (road.points[k], road.heading[k]);
+            let p = road.points[k];
             let to = [top.x - p[0], top.z - p[1]];
             let far = dot2(to, to).sqrt();
-            let on = dot2(to, h) * if back { -1.0 } else { 1.0 };
+            let on = dot2(to, road.gaze[usize::from(back)][k]);
             size >= self.notice * far
                 && on > std::f32::consts::FRAC_1_SQRT_2 * far
                 && (clear || ground.sees(Vec3::new(p[0], road.height[k] + EYE, p[1]), top))

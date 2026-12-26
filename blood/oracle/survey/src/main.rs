@@ -26,7 +26,7 @@ struct Valley {
 fn made(name: &str, role: Role) -> Kind {
     let mark = role == Role::Mark;
     Kind {
-        name: name.into(), role, hands: true, tree: false, solid: true, spans: mark, wet: false, rooted: false, hangs: 0.05,
+        name: name.into(), role, hands: true, tree: false, solid: true, spans: mark, wet: false, rooted: false, accent: false, hangs: 0.05,
         sinks: 0.25,
     }
 }
@@ -45,7 +45,7 @@ fn valley(seed: u64) -> Valley {
             let (hangs, sinks) = if grows { (0.1, 0.5) } else { (0.5, 1.0) };
             Kind {
                 name: l.name.clone(), role: Role::Common, hands: false, tree: l.canopy > 0.0 && l.height > 3.0,
-                solid: l.solid, spans: false, wet: false, rooted: grows, hangs, sinks,
+                solid: l.solid, spans: false, wet: false, rooted: grows, accent: false, hangs, sinks,
             }
         })
         .collect();

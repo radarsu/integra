@@ -4,7 +4,7 @@
 use std::sync::LazyLock;
 
 use integra_math::plane;
-use integra_terrain::num::max;
+use integra_terrain::num::{max, min};
 use integra_terrain::{Clearing, Grid, Land, Props, Recipe};
 use serde_json::{Value, json};
 
@@ -377,6 +377,51 @@ fn a_landmark_is_in_sight_of_the_road_before_it() {
     }
 }
 
+/// What the road shows of a landmark is kept clear of what grows, for a stretch on end, and that costs the wood
+/// little.
+#[test]
+fn a_landmark_is_shown_through_the_wood_once_what_hides_it_is_gone() {
+    let (mut sights, mut went) = (0, 0);
+    for (v, what) in tellings() {
+        let landmarks = what.places.iter().enumerate().filter(|(_, p)| p.beat == Beat::Landmark);
+        for (k, _) in landmarks {
+            // To who walks on and to who walks back.
+            assert_eq!(what.sights.iter().filter(|s| s.place == k).count(), 2, "{:?}", what.places[k]);
+        }
+        let mut growth = v.growth.clone();
+        let hides = |growth: &Props, sight: &Sight| {
+            let hides = |p: &&integra_terrain::Prop| {
+                let layer = &growth.layers[p.layer as usize];
+                let tall = layer.height * p.scale;
+                tall > 1.3 && sight.hides([p.x, p.y, p.z], tall, layer.radius * p.scale, layer.canopy * p.scale)
+            };
+            growth.items.iter().filter(hides).count()
+        };
+        let before: usize = what.sights.iter().map(|s| hides(&growth, s)).sum();
+        let felled = what.open(&mut growth);
+        assert_eq!(growth.items.len() + felled, v.growth.items.len());
+        assert!(felled <= before && (felled > 0) == (before > 0), "{felled} went of {before} in the way");
+        for sight in &what.sights {
+            assert_eq!(hides(&growth, sight), 0);
+            // Nor does what stands at another place of the tale.
+            let book = book();
+            let before = |t: &&Thing| {
+                let [wide, tall, deep] = book.things[&t.name].size.map(|v| v * t.scale);
+                t.place != sight.place && tall > 1.3 && sight.hides(t.at, tall, min(wide, deep) * 0.5, 0.0)
+            };
+            assert_eq!(what.things.iter().find(before), None, "before {:?}", what.places[sight.place]);
+            let [first, last] = [sight.from[0], sight.from[sight.from.len() - 1]];
+            assert!((15.0..=30.0).contains(&plane::distance([first[0], first[2]], [last[0], last[2]])));
+        }
+        // What is left is found where it stands.
+        let p = &growth.items[growth.items.len() / 2];
+        assert!(growth.near(p.x, p.z, 0.5).any(|q| q == p));
+        assert_eq!(what.open(&mut growth), 0, "nothing is left to go");
+        (sights, went) = (sights + what.sights.len(), went + felled);
+    }
+    assert!(sights > 6 && went > 0, "{sights} sights, {went} plants gone");
+}
+
 #[test]
 fn the_same_scene_is_told_the_same_way_and_other_seeds_other_ways() {
     let (v, book) = (&VALLEYS[0], book());
@@ -415,8 +460,9 @@ fn a_telling_is_the_same_to_the_bit_everywhere() {
         }
         what.trails.iter().flat_map(|t| t.through.iter().flatten()).for_each(|v| eat(v.to_bits()));
         what.clear.iter().flatten().for_each(|v| eat(v.to_bits()));
+        what.sights.iter().flat_map(|s| s.from.iter().flatten()).for_each(|v| eat(v.to_bits()));
     }
-    assert_eq!(hash, 0x94cb_ff1a_f2a4_c78c, "{hash:#018x}");
+    assert_eq!(hash, 0xfbe2_cabb_bfa5_5b49, "{hash:#018x}");
 }
 
 /// A book is added to while its roads are walked: a piece no tale tells, and one a tale tells and

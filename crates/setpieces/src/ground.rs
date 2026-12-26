@@ -14,11 +14,13 @@ use integra_terrain::ecology::band;
 use integra_terrain::habitat::Habitat;
 use integra_terrain::num::{clamp01, lerp, max, min, order_key, within};
 use integra_terrain::recipe::{Niche, ScatterLayer};
+use integra_terrain::scatter::Props;
 use integra_terrain::{Clearing, Frame, Recipe};
 use serde_json::json;
 
 use crate::Scene;
 use crate::book::Near;
+use crate::sight::LOW;
 
 /// Metres between two samples of the coarse grid (the nearest whole number of the land's own).
 pub(crate) const CELL: f32 = 4.0;
@@ -34,6 +36,8 @@ const CROWN_CLOSES: f32 = 0.6;
 const CLEAR: f32 = 0.4;
 /// A walker's eyes over the road, metres.
 pub(crate) const EYE: f32 = 1.6;
+/// How far on along the road whoever walks it looks, metres: into a bend, not off its outer side.
+const GAZE: f32 = 20.0;
 /// Metres along the road either way a bend is measured over.
 const BEND: f32 = 20.0;
 /// How far either side of the road the steep ground that makes narrows is looked for, metres.
@@ -72,6 +76,9 @@ pub(crate) struct Road {
     pub points: Vec<[f32; 2]>,
     /// The way it goes at each point, smoothed over a few metres.
     pub heading: Vec<[f32; 2]>,
+    /// Where whoever walks it looks from each point, a unit: some way on along it ([`GAZE`]), to its second
+    /// end and to its first. Before a bend that is not the way it goes.
+    pub gaze: [Vec<[f32; 2]>; 2],
     /// Its surface at each point, metres.
     pub height: Vec<f32>,
     /// Metres between two points.
@@ -107,11 +114,17 @@ impl Road {
         }
         let reach = max((3.0 / step).round(), 1.0) as usize;
         let last = points.len() - 1;
-        let heading = (0..points.len())
+        let heading: Vec<[f32; 2]> = (0..points.len())
             .map(|k| towards(points[k.saturating_sub(reach)], points[(k + reach).min(last)]).unwrap_or([0.0, 1.0]))
             .collect();
+        let on = max((GAZE / step).round(), 1.0) as usize;
+        let gaze = [false, true].map(|back| {
+            let to = |k: usize| if back { k.saturating_sub(on) } else { (k + on).min(last) };
+            let goes = |k: usize| heading[k].map(|v: f32| if back { -v } else { v });
+            (0..points.len()).map(|k| towards(points[k], points[to(k)]).unwrap_or(goes(k))).collect()
+        });
         let height = points.iter().map(|p| scene.land.surface_at(p[0], p[1]).height).collect();
-        Road { points, heading, height, step, half: scene.width * 0.5 }
+        Road { points, heading, gaze, height, step, half: scene.width * 0.5 }
     }
 
     pub fn length(&self) -> f32 {
@@ -202,6 +215,8 @@ pub(crate) struct Ground<'a> {
     /// The share of each block under crowns, and where they begin and end over the sea, metres.
     cover: Vec<f32>,
     crown: Vec<[f32; 2]>,
+    /// What of the growth is tall enough to hide anything ([`LOW`]): the few of it a line of sight asks.
+    pub tall: Props,
     /// The nearest face to each sample (its sample, or [`NONE`]), and how high each face's top is.
     faces: OnceCell<(Vec<u32>, Vec<f32>)>,
     /// Features that are the same for every piece, by [`Near`]; empty until asked for.
@@ -270,6 +285,8 @@ impl<'a> Ground<'a> {
                 scene.reserved.iter().fold(f32::MAX, |m, c| min(m, plane::distance([c.x, c.z], at) - c.radius))
             })
             .collect();
+        let mut tall = scene.growth.clone();
+        tall.fell(&scene.growth.items.iter().map(|p| scene.growth.height(p) <= LOW).collect::<Vec<_>>());
         let mut ground = Ground {
             scene,
             frame,
@@ -284,6 +301,7 @@ impl<'a> Ground<'a> {
             kept,
             cover: vec![0.0; n],
             crown: vec![[f32::MAX, f32::MIN]; n],
+            tall,
             faces: OnceCell::new(),
             fields: [const { OnceCell::new() }; Near::ALL.len()],
             wood: OnceCell::new(),
@@ -625,9 +643,18 @@ impl<'a> Ground<'a> {
             .collect()
     }
 
+    /// Whether `from` sees `to` over the land, whatever grows on it.
+    pub fn over(&self, from: Vec3, to: Vec3) -> bool {
+        self.looks(from, to, false)
+    }
+
     /// Whether `from` sees `to`, both over the land: no ground between them, and not too many
     /// leaves. The last few metres are `to`'s own. From past the map's edge nothing is seen.
     pub fn sees(&self, from: Vec3, to: Vec3) -> bool {
+        self.looks(from, to, true)
+    }
+
+    fn looks(&self, from: Vec3, to: Vec3, leaves: bool) -> bool {
         let ground = &self.scene.land.ground;
         if !ground.frame.contains(from.x, from.z) {
             return false;
@@ -646,6 +673,9 @@ impl<'a> Ground<'a> {
             let (x, z, y) = (gx + by[0] * t, gz + by[1] * t, from.y + by[2] * t);
             if ground.heights.get((x + 0.5) as usize, (z + 0.5) as usize) > y {
                 return false;
+            }
+            if !leaves {
+                continue;
             }
             let c = (z * coarse + 0.5) as usize * nx + (x * coarse + 0.5) as usize;
             let Some(&cover) = self.cover.get(c) else { continue };

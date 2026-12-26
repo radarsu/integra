@@ -49,6 +49,16 @@ Composition { places, things, trails, clear, … }
   gives way to the next as one with places missing does.
 - **Framed.** Nothing is scattered in the gap between a landmark or a wayside and the road, nor within a
   piece's `open`: the woods close round a place, never in front of it.
+- **Shown.** A landmark calls over the trees by its top; what it *is*, a walker is shown once, on purpose.
+  From each side the composer looks for the 24 m of road (two and a half seconds at a sprint) from which
+  the land leaves the landmark's upper part in sight, large enough and ahead of where the walker looks (some
+  way on along the road, so into a bend and not off its outer side), and where the fewest crowns stand in
+  the way: a `Sight`, kept in `Composition::sights`. Nothing the tale itself stands may be in it, before or
+  after: a later place that would hide a landmark's sight is laid elsewhere (`Miss::Hiding`), a thing with a
+  `crown` hiding as wide as that. The crowns in it are taken out of the wood once
+  that is scattered (`Composition::open`), 260 m² of them at the most: a window, not a clearing. How good
+  a view there is counts in how good a landmark's site is, and one that cannot be shown to who comes from
+  either side is none: nothing calls from right behind a road's first bend, where only who leaves sees it.
 - **Parts laid out by relation.** A piece's parts are laid in its own frame (+z the way it faces, +x
   to the right of whoever looks at it from there, one way or the other about at random): at a point,
   round a ring, along a row, beside an earlier part, strewn, along both sides of its trail, over it (a
@@ -85,6 +95,7 @@ let what = compose(&Scene { land: &land, growth: &growth, road: &road, width, re
 let mut kept = Grid::new(frame.nx, frame.nz, false);      // or `clearings()`, as discs
 what.mark(frame, &mut kept);
 let mut props = land.scatter_avoiding(&reserved, &kept);  // the same scatter, but for the ground kept clear
+what.open(&mut props);                                    // and for what stands between the road and a landmark
 ```
 
 | A thing is | Stood by | From a `Thing` |

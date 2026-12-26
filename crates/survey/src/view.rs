@@ -60,6 +60,17 @@ pub struct Picture {
     wide: f32,
 }
 
+/// An upright shape facing the eye, `half` wide either side of `middle` between two heights (metres a metre
+/// ahead), a box or (`round`) an ellipse.
+struct Shape {
+    far: f32,
+    middle: f32,
+    half: f32,
+    low: f32,
+    high: f32,
+    round: bool,
+}
+
 /// Where a point is in a picture.
 #[derive(Clone, Copy, Debug)]
 pub struct Seen {
@@ -149,27 +160,59 @@ impl Picture {
         }
     }
 
+    /// Draw `thing` over what is farther.
     fn thing(&mut self, index: u32, thing: &Thing) {
+        for shape in self.shapes(thing).into_iter().flatten() {
+            self.each(&shape, |picture, k| {
+                let cell = &mut picture.cells[k];
+                if shape.far < cell.far {
+                    *cell = Cell { met: Met::Thing(index), far: shape.far, over: None };
+                }
+            });
+        }
+    }
+
+    /// How many cells `thing` would take with nothing before it (a column of them at least: a bare trunk is
+    /// no less there for being thin), and how many of those show it or what `own` says is of a piece with it.
+    pub fn shown(&mut self, thing: &Thing, own: impl Fn(u32) -> bool) -> [u32; 2] {
+        let mut count = [0, 0];
+        let column = self.wide / COLS as f32;
+        for shape in self.shapes(thing).into_iter().flatten() {
+            let shape = Shape { half: max(shape.half, column), ..shape };
+            self.each(&shape, |picture, k| {
+                let cell = &picture.cells[k];
+                let clear = matches!(cell.met, Met::Thing(i) if own(i)) || cell.far >= shape.far;
+                count[0] += 1;
+                count[1] += u32::from(clear);
+            });
+        }
+        count
+    }
+
+    /// What `thing` looks like from the eye: a trunk with its crown over it, or one upright box.
+    fn shapes(&self, thing: &Thing) -> [Option<Shape>; 2] {
         let (dx, dz) = (thing.at[0] - self.eye[0], thing.at[2] - self.eye[2]);
         let far = dx * self.ahead[0] + dz * self.ahead[1];
         if !(NEAR..FAR).contains(&far) {
-            return;
+            return [None, None];
         }
         let middle = (dz * self.ahead[0] - dx * self.ahead[1]) / far;
         let foot = (thing.at[1] - self.eye[1]) / far - self.tilt;
         let tall = thing.height / far;
+        let shape = |half: f32, low: f32, high: f32, round: bool| {
+            Some(Shape { far, middle, half: half / far, low, high, round })
+        };
         if thing.crown > 0.0 {
             let from = foot + tall * CROWN_FROM;
-            self.shape(index, far, middle, thing.radius / far, [foot, from + 0.1 * tall], false);
-            self.shape(index, far, middle, thing.crown / far, [from, foot + tall], true);
+            [shape(thing.radius, foot, from + 0.1 * tall, false), shape(thing.crown, from, foot + tall, true)]
         } else {
-            self.shape(index, far, middle, thing.radius / far, [foot, foot + tall], false);
+            [shape(thing.radius, foot, foot + tall, false), None]
         }
     }
 
-    /// The cells whose middles lie in a shape `half` wide either side of `middle` between two
-    /// heights, a box or (`round`) an ellipse, where nothing nearer is.
-    fn shape(&mut self, index: u32, far: f32, middle: f32, half: f32, [low, high]: [f32; 2], round: bool) {
+    /// `f` of every cell whose middle lies in `shape`.
+    fn each(&mut self, shape: &Shape, mut f: impl FnMut(&mut Picture, usize)) {
+        let &Shape { middle, half, low, high, round, .. } = shape;
         let col = |u: f32| (u / self.wide + 1.0) * 0.5 * COLS as f32 - 0.5;
         let row = |v: f32| (v / TALL + 1.0) * 0.5 * ROWS as f32 - 0.5;
         let (c0, c1) = (max(col(middle - half).ceil(), 0.0), min(col(middle + half).floor(), COLS as f32 - 1.0));
@@ -186,10 +229,7 @@ impl Picture {
                         continue;
                     }
                 }
-                let cell = &mut self.cells[r * COLS + c];
-                if far < cell.far {
-                    *cell = Cell { met: Met::Thing(index), far, over: None };
-                }
+                f(self, r * COLS + c);
             }
         }
     }

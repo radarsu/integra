@@ -57,6 +57,10 @@ const OFF_LANDINGS: f32 = 9.0;
 const ASIDE: f32 = 0.6;
 const MOUTH_ASIDE: f32 = 0.8;
 
+/// How many times longer or shorter than they are drawn a road's stretches are made at the most, that a
+/// view, and not a neck, lies behind its last mouth.
+const FITTED: f32 = 1.4;
+
 /// One stretch while it is laid out.
 struct Drawn {
     kind: Option<u16>,
@@ -246,18 +250,56 @@ impl Pace {
 }
 
 /// The stretches of `spec`'s ring that fill the map between its mouths, in order from the +Z end:
-/// from a drawn one on, either way round, then all made longer or shorter to fit.
+/// from any of them on, either way round, whichever way the road opens and closes most often (one of
+/// those drawn, if several do as well), then all made longer or shorter to fit. Where it has views, one
+/// lies behind each mouth: a mouth is closed itself, and a neck behind it only more of the same.
 fn ring(spec: &CourseSpec, mouth: f32, long: f32, rng: &mut Random) -> Vec<Drawn> {
     let (count, inner) = (spec.stretches.len(), long - 2.0 * mouth);
-    let mut at = rng.below(count as u32) as usize;
-    let step = if rng.next_f32() < 0.5 { 1 } else { count - 1 };
+    let mut ends: Vec<bool> = spec.stretches.iter().map(|s| s.view.is_some() && s.chance > 0.0).collect();
+    if spec.mouths.is_none() || !ends.contains(&true) {
+        ends = vec![true; count];
+    }
+    let mut ways: Vec<Vec<Drawn>> = Vec::with_capacity(2 * count);
+    let mut most = 0;
+    for first in (0..count).filter(|&k| ends[k]) {
+        for step in [1, count - 1] {
+            let (drawn, end) = round(spec, &ends, inner, [first, step], rng);
+            let turns = turns(spec, &drawn);
+            if turns > most {
+                ways.clear();
+                most = turns;
+            }
+            if turns == most {
+                let fit = inner / end;
+                let fitted = |d: Drawn| Drawn { from: mouth + d.from * fit, to: mouth + d.to * fit, ..d };
+                ways.push(drawn.into_iter().map(fitted).collect());
+            }
+        }
+    }
+    let one = rng.below(ways.len() as u32) as usize;
+    ways.swap_remove(one)
+}
+
+/// One way round the ring, from its stretch `at` on by `step`: as many stretches as come nearest to
+/// `inner` metres when each is as long as it is drawn, and how long they are. The first is one of `ends`,
+/// and so is the last unless all would have to be made much longer or shorter for it ([`FITTED`]).
+fn round(
+    spec: &CourseSpec,
+    ends: &[bool],
+    inner: f32,
+    [mut at, step]: [usize; 2],
+    rng: &mut Random,
+) -> (Vec<Drawn>, f32) {
+    let off = |end: f32| max(inner / end, end / inner);
     let mut drawn: Vec<Drawn> = Vec::new();
     let mut end = 0.0f32;
-    while end < inner {
+    // How many of them fill it best and how long they are: whatever the last, and with one of `ends` last.
+    let (mut any, mut well) = ((0, 0.0), (0, 0.0));
+    loop {
         let s = &spec.stretches[at];
         let (there, length) = (rng.next_f32() < s.chance, rng.range(s.length[0], s.length[1]));
         let width = lerp(spec.width[0], spec.width[1], rng.range(s.open[0], s.open[1]));
-        if there {
+        if there && (ends[at] || !drawn.is_empty()) {
             let river = s.river.as_ref();
             drawn.push(Drawn {
                 kind: Some(at as u16),
@@ -269,18 +311,33 @@ fn ring(spec: &CourseSpec, mouth: f32, long: f32, rng: &mut Random) -> Vec<Drawn
                 away: river.map_or(1.0, |r| r.away),
             });
             end += length;
+            if off(end) < off(any.1) {
+                any = (drawn.len(), end);
+            }
+            if ends[at] && off(end) < off(well.1) {
+                well = (drawn.len(), end);
+            }
+            if end >= inner && (ends[at] || end > inner * FITTED) {
+                break;
+            }
         }
-        at = (at + step) % count;
+        at = (at + step) % spec.stretches.len();
     }
-    // The last one stands only if more of it is on the map than off it.
-    if drawn.len() > 1 && end - inner > (drawn[drawn.len() - 1].to - drawn[drawn.len() - 1].from) * 0.5 {
-        end = drawn.pop().map_or(end, |d| d.from);
+    let (count, end) = if off(well.1) <= FITTED { well } else { any };
+    drawn.truncate(count);
+    (drawn, end)
+}
+
+/// How often a road of these stretches opens on a view or closes behind one, its two mouths closed.
+fn turns(spec: &CourseSpec, drawn: &[Drawn]) -> usize {
+    let mut open = false;
+    let mut turns = 0;
+    let views = drawn.iter().filter_map(|d| d.kind).map(|kind| spec.stretches[kind as usize].view.is_some());
+    for view in views.chain([false]) {
+        turns += usize::from(view != open);
+        open = view;
     }
-    let fit = inner / end;
-    for d in &mut drawn {
-        (d.from, d.to) = (mouth + d.from * fit, mouth + d.to * fit);
-    }
-    drawn
+    turns
 }
 
 /// `value` of the stretch every row lies in, each giving way to the next about the end they share.

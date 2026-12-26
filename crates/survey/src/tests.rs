@@ -38,6 +38,7 @@ fn rules() -> Rules {
         view: 90.0,
         notice: 0.05,
         calls: 0.05,
+        shows: 0.1,
         change: 0.4,
         settles: 1.0,
         open: 60.0,
@@ -57,6 +58,7 @@ fn kind(name: &str, role: Role) -> Kind {
         solid: true,
         spans: false,
         wet: false,
+        accent: name == "maple",
         rooted: name == "pine",
         hangs: 0.1,
         sinks: 0.1,
@@ -69,6 +71,7 @@ fn kinds() -> Vec<Kind> {
         kind("shrine", Role::Beat),
         kind("tower", Role::Landmark),
         kind("milestone", Role::Mark),
+        kind("maple", Role::Common),
     ]
 }
 
@@ -153,6 +156,37 @@ fn a_tower_calls_while_it_is_in_sight_ahead_and_a_wood_before_it_hides_it() {
     wood.extend((-20..=20).map(|k| Thing { radius: 2.0, ..thing(0, k as f32 * 3.0, -60.0, 14.0) }));
     let hidden = surveyed(&land, &wood, &[]);
     assert!(hidden.there.landmark < 0.4, "a wood across the way hides it: {}", hidden.there.landmark);
+}
+
+#[test]
+fn a_landmark_is_shown_while_half_of_it_stands_clear_and_not_by_its_top_over_a_wood() {
+    let land = flat();
+    // Twelve metres tall, a tenth of its distance from a hundred and twenty on; seen until it is out of the
+    // side of the picture.
+    let (tower, shrine) = (thing(2, 8.0, -20.0, 12.0), thing(1, -8.0, 40.0, 3.0));
+    let s = surveyed(&land, &[tower, shrine], &[]);
+    let [there, back] = [&s.there.shown, &s.back.shown];
+    assert_eq!((there.len(), there[0].what.as_str()), (1, "tower"), "landmarks alone: {there:?}");
+    assert!((there[0].along - 130.0 / 220.0).abs() < 0.01 && (back[0].along - 90.0 / 220.0).abs() < 0.01);
+    assert!(there[0].seconds > 9.0 && back[0].seconds > 7.0, "{there:?} {back:?}");
+    // A wood round it as tall as two thirds of it: its top calls over them, and shows nothing of it.
+    let mut wood = vec![tower];
+    wood.extend((-20..=20).map(|k| Thing { radius: 2.0, ..thing(0, k as f32 * 3.0, -12.0, 8.0) }));
+    let hidden = surveyed(&land, &wood, &[]);
+    assert!(hidden.there.shown[0].seconds < 0.25 * there[0].seconds, "{:?}", hidden.there.shown);
+    assert!(hidden.back.shown[0].seconds > 6.0, "from behind there is no wood before it: {:?}", hidden.back.shown);
+}
+
+#[test]
+fn an_accent_is_the_share_of_the_view_it_fills_where_most_of_it_is() {
+    let land = flat();
+    let row = |kind: u16| (0..40).map(move |k| Thing { crown: 3.0, ..thing(kind, 7.0, k as f32 * 3.0 - 60.0, 9.0) });
+    let one = [Thing { crown: 3.0, ..thing(4, 7.0, 0.0, 9.0) }];
+    let [green, single, red] =
+        [row(0).collect::<Vec<_>>(), one.to_vec(), row(4).collect()].map(|t| surveyed(&land, &t, &[]).there.accent);
+    assert_eq!(green, 0.0);
+    assert!(single < 0.06, "one tree is seldom much of the view: {single}");
+    assert!(red > 0.15 && red < 0.6, "a side of the road all of them is: {red}");
 }
 
 #[test]

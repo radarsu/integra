@@ -48,7 +48,8 @@ pub struct StretchView {
     pub note: Option<String>,
     /// How far its ground goes out beside the lines of sight along the path, metres.
     pub beside: f32,
-    /// How far short of the stretch's two ends it begins, metres (negative: over into its neighbours).
+    /// How far short of the stretch's two ends its ground ends, metres (negative: over into its
+    /// neighbours).
     #[serde(default, skip_serializing_if = "zero")]
     pub short: f32,
     /// How much of its share of the course's heights (`profile`, `steps`) it takes, 0..1: at 0 it is level

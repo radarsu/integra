@@ -14,6 +14,7 @@ use crate::book::{Beat, Book, Lay, Piece, Tale};
 use crate::draw::{count, race, stream};
 use crate::ground::{Ground, dot2};
 use crate::lay::{Among, Plot, Stood, facing, quarter, squared};
+use crate::sight::{self, Sight};
 use crate::site::{Sighted, Spot, Views, nearness, settle, suits};
 use crate::trail::{self, lead};
 use crate::{Composition, Miss, Missed, Place, Reason, Scene, Thing, Trail};
@@ -53,6 +54,8 @@ struct Laid {
     /// Metres walked when it first comes in sight, walked on and walked back, at the soonest and at the
     /// latest ([`Views::comes`]); none: it never does.
     comes: [[Option<f32>; 2]; 2],
+    /// A landmark's views kept open, walking on and walking back.
+    sights: Vec<Sight>,
     trail: Option<Lane>,
     /// What its ragged clearing is drawn from.
     seed: u64,
@@ -85,8 +88,8 @@ struct Looked {
     /// The level place nearest it, and the share of the rise its piece bears that is there.
     at: [f32; 2],
     rise: f32,
-    /// Where it is seen from, once a piece that must be asked.
-    seen: Option<Sighted>,
+    /// Where it is seen from, once a piece that must be asked, and how well it can be shown (0..1).
+    seen: Option<(Sighted, f32)>,
 }
 
 /// A tale being told.
@@ -308,7 +311,16 @@ impl<'a> Stage<'a> {
         let looked = settle(ground, of, ground.position(cell as usize)).map(|(at, rise)| {
             let seen = of.site.seen.as_ref().map(|seen| {
                 let foot = Vec3::new(at[0], ground.scene.land.ground.height_at(at[0], at[1]), at[1]);
-                self.views.sighted(ground, ground.road_at(at).0, foot, seen)
+                let on = ground.road_at(at).0;
+                let sighted = self.views.sighted(ground, on, foot, seen);
+                // What is not seen from enough of the road is not stood there, however well it could be shown.
+                let shown = if sighted.share < seen.share {
+                    0.0
+                } else {
+                    sight::shown(ground, on, foot, seen.height, HALF, &|_| false)
+                        .map_or(0.0, |[(_, on), (_, back)]| 0.5 * (on + back))
+                };
+                (sighted, shown)
             });
             Looked { at, rise, seen }
         });
@@ -529,12 +541,14 @@ impl Telling<'_, '_> {
                 front = to;
             }
             let (worth, why, from) = match (seen, piece.site.seen) {
-                (Some(sighted), Some(asked)) => {
-                    if sighted.share < asked.share {
+                (Some((sighted, shown)), Some(asked)) => {
+                    // A landmark there is no showing is none: the top of it over the trees says nothing.
+                    if sighted.share < asked.share || shown <= 0.0 {
                         short = nearer(short, Miss::Unseen(sighted.share));
                         continue;
                     }
-                    (self.calls(&sighted), Some(Reason::Seen(sighted.share)), sighted.from)
+                    let worth = self.calls(&sighted) * (0.4 + 0.6 * shown);
+                    (worth, Some(Reason::Seen(sighted.share)), sighted.from)
                 }
                 _ => match stage.views.passed(ground, piece.beat, at, height) {
                     Ok((worth, why)) => (worth, why, Vec::new()),
@@ -602,6 +616,15 @@ impl Telling<'_, '_> {
             let among = Among { ground, book, things: &things, trails: &trails };
             match among.lay(piece, &plot, lane.as_ref().map(|t| (&t.line[..], t.half)), seed) {
                 Ok(things) => {
+                    if self.laid.iter().flat_map(|l| &l.sights).any(|sight| self.hides(sight, &things)) {
+                        short = nearer(short, Miss::Hiding);
+                        continue;
+                    }
+                    // Its site was looked at from the road; the heart may stand well off the middle of it.
+                    let Some(sights) = self.sights(piece, on, &things) else {
+                        short = nearer(short, Miss::Unseen(0.0));
+                        continue;
+                    };
                     let cell = ground.cell(at);
                     let mut why = Vec::new();
                     why.extend(nearness(ground, piece, cell).map(|(near, v)| Reason::Near(near, v)));
@@ -618,6 +641,7 @@ impl Telling<'_, '_> {
                     }
                     return Ok(Laid {
                         comes: self.stage.views.comes(ground, book, &things),
+                        sights,
                         piece: k,
                         plot,
                         on,
@@ -634,6 +658,25 @@ impl Telling<'_, '_> {
             }
         }
         Err(short.expect("both were tried"))
+    }
+
+    /// The views kept open of `piece`, a landmark, stood as `things`, the heart of it first; none where it
+    /// cannot be shown to whoever comes past what the tale has stood already.
+    fn sights(&self, piece: &Piece, on: usize, things: &[Stood]) -> Option<Vec<Sight>> {
+        let (Some(seen), Some(heart), Beat::Landmark) = (&piece.site.seen, things.first(), piece.beat) else {
+            return Some(Vec::new());
+        };
+        let foot = Vec3::new(heart.at[0], heart.y, heart.at[1]);
+        let crown = self.stage.book.things[&heart.name].crown * heart.scale;
+        let half = min(max(max(heart.half[0], heart.half[1]), crown) * 0.7, HALF);
+        let barred = |sight: &Sight| self.laid.iter().any(|l| self.hides(sight, &l.things));
+        let ways = sight::shown(&self.stage.ground, on, foot, seen.height, half, &barred)?;
+        Some(ways.into_iter().map(|(sight, _)| sight).collect())
+    }
+
+    /// Whether any of `things` stands in the way of `sight`.
+    fn hides(&self, sight: &Sight, things: &[Stood]) -> bool {
+        things.iter().any(|t| sight.hidden_by_thing(t, &self.stage.book.things[&t.name]))
     }
 
     /// The trail to `piece` on `plot`, if it has one: to the front of its heart.
@@ -710,6 +753,7 @@ impl Telling<'_, '_> {
                 let way = piece.trail.clone().expect("a lane is laid for a trail");
                 out.trails.push(Trail { place, way, width: lane.half * 2.0, through: lane.through.clone() });
             }
+            out.sights.extend(l.sights.iter().map(|s| Sight { place, ..s.clone() }));
             self::clear(ground, piece, l, &mut out.clear);
         }
         for (name, &weight) in &self.tale.pieces {
@@ -727,6 +771,8 @@ impl Telling<'_, '_> {
 
 /// Half the width of the gap a landmark keeps in the trees towards the road, metres.
 const GAP: f32 = 2.0;
+/// Half the width a view of a landmark is kept open before it, metres, at most.
+const HALF: f32 = 2.0;
 
 /// The ground `l` keeps clear of scatter, as discs: what each thing stands on and a little round
 /// it, its trail, a landmark's and a wayside's view of the road, and, where it asks for one, a
