@@ -139,8 +139,8 @@ fn measure(boxes: &[Instance], camera: Camera, picture: &str) -> Option<Error> {
     renderer.draw(&frame).expect("draws");
     renderer.draw(&frame).expect("draws");
     let ao = renderer.targets.ao.as_ref().expect("ambient occlusion is drawn");
-    let drawn = read_halves(&renderer, &ao.ao.texture);
-    let side = ao.ao.texture.width() as usize;
+    let drawn = read_halves(&renderer, ao.ao.texture());
+    let side = ao.ao.texture().width() as usize;
 
     let forward = unit(add(camera.target, camera.eye, -1.0));
     let right = unit(cross(forward, camera.up));

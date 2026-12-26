@@ -98,5 +98,6 @@ fn fs_land(in: MeshOut) -> @location(0) vec4<f32> {
         m = ground_material(p, geometric, in.color, in.params, footprint);
     }
     // Lit after the branches meet: a browser takes no derivative inside one.
-    return finish_weathered(ground_shown(in, geometric, footprint, glossed, m), p, in.clip.xy, 1.0, 1.0);
+    let s = standing_water(ground_shown(in, geometric, footprint, glossed, m), p);
+    return finish_weathered(s, p, in.clip.xy, 1.0, 1.0);
 }

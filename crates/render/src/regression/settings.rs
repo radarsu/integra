@@ -101,11 +101,18 @@ fn features_switched_off_cost_nothing() {
         }
         for (label, shader) in &p.shaders {
             let code = crate::tier::module_code(tier, label, shader.variant);
-            for name in ["shadow_map", "ao_map", "shelter_map", "cloud_near", "look_table"] {
+            // (`SOFT_TAPS`, `REFLECT_REFINE`: the soft shadows' search and a reflection's march.)
+            for name in
+                ["shadow_map", "ao_map", "shelter_map", "cloud_near", "look_table", "SOFT_TAPS", "REFLECT_REFINE"]
+            {
                 assert!(!code.contains(name), "{label} has `{name}` while it is off");
             }
         }
         assert!(renderer.lens.is_none(), "the lens's resources while the eye does not adapt");
+        assert!(renderer.screen.is_none() && renderer.targets.screen.is_none(), "the light on screen while off");
+        assert!(renderer.blur.is_none() && renderer.targets.blur.is_none(), "motion blur while off");
+        assert!(renderer.temporal.is_none() && renderer.targets.temporal.is_none(), "the history while off");
+        assert_eq!(renderer.air.as_ref().map_or(0, |air| air.environment_levels()), 0, "the sky's map while off");
         assert!(renderer.shadow_cache.is_none() && renderer.skin.is_none(), "kept shadows or compute skinning while off");
         assert!(renderer.targets.clouds.is_none() && p.cloud_march.is_none() && p.sky_reused.is_none(), "cloud reuse while off");
         assert!(!p.shaders.contains_key(crate::clouds::MODULE), "the clouds' module while reuse is off");
@@ -135,7 +142,15 @@ fn features_switched_off_cost_nothing() {
     renderer.draw(&frame(&[])).expect("draws with everything off");
     assert_eq!(passes_but_the_air(renderer), ["scene", "composite"], "only the scene and its composite are drawn");
 
-    let rich = Settings { weather: 1.0, hero_shadows: 1, tags: true, layers: true, ..Settings::default() };
+    let rich = Settings {
+        weather: 1.0,
+        hero_shadows: 1,
+        tags: true,
+        layers: true,
+        temporal: true,
+        motion_blur: 0.5,
+        ..Settings::default()
+    };
     pollster::block_on(renderer.set_settings(rich));
     // Meshes stay in the vertex format the renderer was built with.
     assert!(!renderer.settings().packed_vertices && !renderer.pipelines.want.packed, "vertices packed once built unpacked");
@@ -144,10 +159,14 @@ fn features_switched_off_cost_nothing() {
     assert!(on.pipelines > off.pipelines && on.target_bytes > off.target_bytes, "{on:?} vs {off:?}");
     assert!(on.bindings > off.bindings && on.shader_bytes > off.shader_bytes, "{on:?} vs {off:?}");
     assert_eq!(renderer.lens.is_some(), renderer.tier() >= Tier::High, "the lens, at `High`, while the eye adapts");
-    assert!(renderer.pipelines.ssao.is_some() && renderer.pipelines.box_shadow.is_some());
-    assert!(renderer.targets.ao.is_some() && !renderer.targets.bloom_down.is_empty());
+    assert!(renderer.pipelines.box_shadow.is_some() && !renderer.targets.bloom_down.is_empty());
     assert_eq!(renderer.probe_stats().volume_bytes > 0, renderer.tier() >= Tier::High, "the probe volume, at `High`");
     let high = renderer.tier() >= Tier::High;
+    // Where light bounces the occlusion is gathered with it, and its own passes are not there.
+    assert_eq!(renderer.screen.is_some() && renderer.targets.screen.is_some(), high, "the light on screen, at `High`");
+    assert_eq!(renderer.pipelines.ssao.is_some() && renderer.targets.ao.is_some(), !high, "occlusion's own passes, where nothing bounces");
+    assert_eq!(renderer.blur.is_some() && renderer.targets.blur.is_some(), high, "motion blur, at `High`");
+    assert_eq!(renderer.air.as_ref().is_some_and(|air| air.environment_levels() > 0), high, "the sky's map, at `High`");
     assert_eq!(renderer.pipelines.vfx_distort.is_some() && renderer.targets.distortion.is_some(), high, "distortion, at `High`");
     assert_eq!(renderer.pipelines.vfx_volume.is_some() && renderer.targets.volume_depth.is_some(), high, "volumes, at `High`");
     assert_eq!(renderer.pipelines.tags.is_some() && renderer.targets.tags.is_some(), high, "the tags pass, at `High`");

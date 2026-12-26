@@ -1113,6 +1113,7 @@ mod tests {
             clouds: Clouds::NONE,
             fog: Fog { haze: 0.0015, ..Fog::NONE },
             grade: Grade::default(),
+            puddles: 0.0,
         });
         let relight = Relight::new(&l, &sky(&l));
         let eave = Surfel {

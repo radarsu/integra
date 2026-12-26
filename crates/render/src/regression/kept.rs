@@ -44,7 +44,7 @@ fn yard(renderer: &mut Renderer) -> BoxSetId {
 /// drew nothing did not count as drawing what stands still into the shadow cache.
 #[test]
 fn what_walks_into_a_scene_kept_finds_its_shadows_whole() {
-    let base = Settings { shadow_resolution: 128, clouds: CloudDetail::Off, ..Settings::default() };
+    let base = on_its_own(Settings { shadow_resolution: 128, clouds: CloudDetail::Off, ..Settings::default() });
     let walked_in = |shadow_cache: bool| {
         let mut renderer = open(Settings { shadow_cache, ..base })?;
         let (yard, model) = ([yard(&mut renderer)], ball(&mut renderer));
@@ -71,12 +71,33 @@ fn what_walks_into_a_scene_kept_finds_its_shadows_whole() {
     }
 }
 
+/// Light bouncing out of the picture before is gathered on until it has settled (screen_light.rs);
+/// then the scene is kept, as it stood.
+#[test]
+fn a_scene_is_kept_once_the_light_on_screen_has_settled() {
+    let settings = Settings { shadow_resolution: 64, clouds: CloudDetail::Off, ..Settings::default() };
+    let Some(mut renderer) = open(settings) else { return };
+    if renderer.targets.screen.is_none() {
+        return;
+    }
+    let yard = [yard(&mut renderer)];
+    let still = Frame { box_sets: &yard, ..frame(&[]) };
+    // (The first frame has no picture before it: the settling starts at the next.)
+    let settles = 1 + crate::screen_light::SETTLES as usize;
+    let frames: Vec<_> = (0..settles + 2).map(|_| shown(&mut renderer, &still)).collect();
+    assert_eq!(frames.iter().position(|(kept, _)| *kept), Some(settles), "drawn until it settles, then kept");
+    let step = |k: usize| mean_difference(&frames[k].1, &frames[k - 1].1);
+    assert!(step(1) > 0.0, "nothing bounces: the test proves nothing");
+    assert!(step(settles - 1) < 0.1, "kept while the light still changes by {}", step(settles - 1));
+    assert!(frames[settles].1 == frames[settles - 1].1 && frames[settles + 1].1 == frames[settles].1, "kept as it stood");
+}
+
 /// Clouds carried over from a view the camera has turned from (clouds.rs) are drawn on until every
 /// pixel was marched for this one; then the scene is kept, showing what marching them all shows.
 #[test]
 fn a_scene_is_kept_once_its_clouds_are_its_own() {
     // (Held cascades follow the camera some frames later: another scene each.)
-    let settings = Settings { shadow_resolution: 64, shadow_stagger: false, ..Settings::default() };
+    let settings = on_its_own(Settings { shadow_resolution: 64, shadow_stagger: false, ..Settings::default() });
     let Some(mut renderer) = open(settings) else { return };
     if renderer.targets.clouds.is_none() {
         return;

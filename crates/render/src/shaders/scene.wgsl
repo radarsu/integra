@@ -225,6 +225,13 @@ fn fs_scene(in: VertexOut) -> @location(0) vec4<f32> {
         roughness_in = clamp(roughness_in + d.roughness + w.roughness, 0.04, 1.0);
         glow = d.glow;
     }
+    // Plain boxes get the grain, dressed ones only its wear. (What glows is a light, not a thing.)
+    if (in.material.z <= 0.0) {
+        let grain = surface_grain(in.local, n, roughness_in, footprint, select(1.0, 0.0, dressed));
+        base = base * grain.tone;
+        n = grain.n;
+        roughness_in = grain.roughness;
+    }
     let decal = decals_on(base, roughness_in, n, geometric, in.world, footprint);
     base = decal.base;
     roughness_in = decal.roughness;

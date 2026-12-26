@@ -61,6 +61,11 @@ pub fn Volumetrics.grid(v: Volumetrics, width: u32, height: u32) -> Option<[u32;
 @std.Json(rename_all: "camelCase")
 pub enum Reflections { Off, Half, Full }
 
+/// How finely the light of what is on screen is gathered (`Settings.bounce`, `Settings.surface_reflections`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub enum ScreenDetail { Off, Low, High }
+
 /// Whether the VFX's volumes are drawn, and how finely they are marched (`High` only).
 @derive(Copy, Eq, Hash, Show, std.Json)
 @std.Json(rename_all: "camelCase")
@@ -101,8 +106,27 @@ pub struct Settings {
     /// or too near its receiver for the shadow maps (set dressing, eaves, a foot on the ground) still
     /// grounds itself (`High` only; needs `shadows` and float targets).
     contact_shadows: bool = true
+    /// The sun's shadows soften with the distance to what casts them, as a disc of light's do: sharp where a
+    /// post meets the ground, wide under a high eave (`High` only; needs `shadows`). Off, every shadow's edge
+    /// is as soft as every other's.
+    soft_shadows: bool = true
     /// Screen-space ambient occlusion (needs float render targets).
     ambient_occlusion: bool = true
+    /// Light bounced between what is on screen: the last frame's picture gathered over each point's
+    /// hemisphere, with the ambient occlusion worked out in the same march (`High` only; needs float targets,
+    /// never on the Flat path). Off, the occlusion is drawn alone.
+    bounce: ScreenDetail = .High
+    /// Reflections of what is on screen in every glossy surface: a ray marched through the prepass's depth
+    /// into the last frame's picture where the surface is lit, the sky's environment where it finds nothing
+    /// (`High` only; needs float targets, never on the Flat path). Water has its own (`reflections`).
+    surface_reflections: ScreenDetail = .High
+    /// The sky and its clouds (or the panorama that stands for them) captured into an HDR environment map,
+    /// prefiltered for every roughness: what surfaces reflect of it (`High` only, never on the Flat path).
+    /// Off, a sharp sky blended towards its diffuse light.
+    environment: bool = true
+    /// Fine relief and wear in the shading of surfaces that have no maps of their own (plain meshes, boxes):
+    /// grain, pores and scuffs in their normals and roughness (never on the Flat path).
+    surface_detail: bool = true
     /// The camera's view of static meshes culled behind what the prepass drew (`High` only: its culling
     /// runs on the GPU). Requests a prepass only for sets actually culled on the GPU.
     occlusion_culling: bool = true
@@ -119,7 +143,7 @@ pub struct Settings {
     render_scale: f32 = 1.0
     /// How strongly a picture drawn at another resolution is sharpened (0 none, 1 the most). At 0 a
     /// smaller picture is stretched by the composite's own sampling: no upscale, no sharpen. Under
-    /// `temporal` the resolve upscales and nothing is sharpened.
+    /// `temporal` the resolve upscales, and what it softened is sharpened again.
     sharpen: f32 = 0.5
     /// Temporal anti-aliasing and upscaling: the scene drawn at the render scale without multisampling,
     /// its sample moved within the pixel every frame, and each frame blended at the output's size into
@@ -128,6 +152,16 @@ pub struct Settings {
     /// cannot draw it, at a render scale of 1 at least). Stills and insets draw as without it. On,
     /// multisampling is off.
     temporal: bool = false
+    /// How long the shutter stays open, as a share of the time between two frames of film (24 a second), 0 to
+    /// 1: what moves across the picture blurs along its way. 0: no blur and nothing drawn for it. Only under
+    /// `temporal`, whose motion it reads.
+    motion_blur: f32 = 0.0
+    /// Each part of the picture is exposed by its own light too, while the eye adapts (`auto_exposure`,
+    /// `High`): the shade is lifted and the bright sky held back towards the picture's mean.
+    local_exposure: bool = false
+    /// How strong the film's grain is, 0 to 1 (0: none): finest in the mid-tones, gone in the highlights
+    /// (never on the Flat path).
+    grain: f32 = 0.0
     /// The eye adapts to the scene (`Lens.exposure`). Kept as asked; only `High` meters, so elsewhere it
     /// changes nothing.
     auto_exposure: bool = true
@@ -287,6 +321,13 @@ pub fn Settings.clamped(
     s.cascades = std.num.clamp(s.cascades, 1, 4)
     s.shadow_distance = s.shadow_distance.max(MIN_SHADOW_DISTANCE)
     s.contact_shadows = s.contact_shadows && floats
+    s.soft_shadows = s.soft_shadows && high && s.shadows && !s.flat
+    s.environment = s.environment && high && !s.flat
+    s.surface_detail = s.surface_detail && !s.flat
+    if !floats || s.flat {
+        s.bounce = .Off
+        s.surface_reflections = .Off
+    }
     s.occlusion_culling = s.occlusion_culling && high
     s.probes = s.probes && high
     // Tooling, written for `High` only (tags.wgsl is in no `Fallback` module).
@@ -310,6 +351,8 @@ pub fn Settings.clamped(
     if s.temporal && !floats { s.render_scale = s.render_scale.max(1.0) }
     s.msaa = (s.msaa || s.temporal) && caps.msaa4 && !temporal
     s.temporal = temporal
+    s.motion_blur = if temporal { s.motion_blur.clamp(0.0, 1.0) } else { 0.0 }
+    s.grain = if s.flat { 0.0 } else { s.grain.clamp(0.0, 1.0) }
     s.shadow_resolution = std.num.clamp(s.shadow_resolution, 256, max_dimension / 2)
     s.image_samples = std.num.clamp(s.image_samples, 1, 64)
     if !high { s.volumetrics = .Off }
@@ -329,6 +372,19 @@ pub fn Settings.clamped(
     s.vfx_texture_size = std.num.clamp(s.vfx_texture_size, MIN_TEXTURE_SIZE, max_dimension)
     (s, w)
 }
+
+/// Whether surfaces read the last frame's picture: its reflections, its bounced light.
+pub fn Settings.screen_light(s: Settings) -> bool { s.bounce != .Off || s.surface_reflections != .Off }
+
+/// Whether the half-resolution occlusion target is drawn, with the prepass's depth the scene reads from it: for
+/// ambient occlusion, contact shadows, or the light on screen.
+pub fn Settings.screen_occlusion(s: Settings) -> bool {
+    s.ambient_occlusion || s.contact_shadows || s.screen_light()
+}
+
+/// Whether shafts are dragged out of what blooms round the sun: with the volumetric light, whose shafts reach only as
+/// far as its volume, and bloom, which spreads them.
+pub fn Settings.sun_shafts(s: Settings) -> bool { s.bloom && s.volumetrics != .Off }
 
 /// Whether the half-resolution targets and passes are wanted: for the flipbooks at half, or for volumes.
 pub fn Settings.halves(s: Settings) -> bool { s.vfx_resolution == .Half || s.vfx_volumes != .Off }

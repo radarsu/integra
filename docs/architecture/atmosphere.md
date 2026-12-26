@@ -8,7 +8,7 @@ haze of `Fog::haze`, each relative to a clear Earth day) go through one physical
 (Hillaire 2020) to give everything else (`Lighting::outdoors`, `crates/render/src/atmosphere.rs`):
 
 ```text
-Outdoors { time, atmosphere, clouds, fog, grade }
+Outdoors { time, atmosphere, clouds, fog, grade, puddles }
    ─► CPU model (small transmittance and multiple-scattering tables, cached per air)
         ─► key light: sunlight through the air, or moonlight once the sun is down (the one shadow caster)
         ─► Sky { zenith, horizon, ground }: what Fallback's gradient sky draws

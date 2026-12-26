@@ -79,6 +79,17 @@ pub(crate) struct SceneUniform {
     /// The volumes' shadows on the scene (`volume::casters`): how many (x).
     pub(crate) caster_info: [f32; 4],
     pub(crate) casters: [[[f32; 4]; 4]; crate::volume::MAX_CASTERS],
+    /// The light on screen (screen_light.rs): the view-projection the last picture was seen with;
+    /// then x the steps of a surface's reflection (0: none), y the roughest surface that reflects,
+    /// z how strongly the picture's light bounces (0: none), w 1 while there is a picture.
+    pub(crate) previous: [[f32; 4]; 4],
+    pub(crate) screen: [f32; 4],
+    /// x: how fast a shadow softens with its caster's distance (the tangent of the sun's drawn
+    /// radius); y: the environment map's levels (0: none); z: 1 with [`Settings::surface_detail`];
+    /// w: unused.
+    pub(crate) detail: [f32; 4],
+    /// x: how much of the ground's hollows stands under water ([`Lighting::puddles`]).
+    pub(crate) ground_water: [f32; 4],
 }
 
 impl SceneUniform {
@@ -153,6 +164,10 @@ pub(crate) struct PostUniform {
     pub(crate) contact_fade: [f32; 4],
     /// The night's grade of dim light (`lighting::night_dim`).
     pub(crate) dim: [f32; 4],
+    /// The sun shafts (`post::shafts`): where the sun is (uv), how strong they are (0: none), the
+    /// picture's shape.
+    pub(crate) shafts: [f32; 4],
+    pub(crate) local: [f32; 4],
 }
 
 impl PostUniform {

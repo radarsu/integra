@@ -75,7 +75,7 @@ fn guides() {
         m.slash(&edges(24, 0.05), 0.2, 0.6, &warm);
         m.slash(&edges(1, 0.05), 0.2, 0.6, &warm);
     });
-    one("sector", &|m| m.sector([0.4, 0.2, 0.3], [0.6, 0.0, -0.8], 3.1, 70.0, &hills, 0.3, 0.1, &tint));
+    one("sector", &|m| m.sector([0.4, 0.2, 0.3], [0.6, 0.0, -0.8], 3.1, 70.0, &hills, Edge::new(0.1).progress(0.3), &tint));
     one("glyph", &|m| for i in 0..4 {
         let kinds = [Glyph::Arrow, Glyph::Cross, Glyph::Blade, Glyph::Rise];
         m.glyph([i as f32 * 0.6, 1.0, 0.0], [0.0, 0.6, 0.8], [1.0, 0.0, 0.0], 0.3, kinds[i], &tint);

@@ -356,8 +356,11 @@ fn fs_mesh(in: MeshOut) -> @location(0) vec4<f32> {
         discard;
     }
     let n = normalize(in.normal);
+    let footprint = max(length(fwidth(in.world)) * output_pixel(), 1e-4);
     let roughness = specular_aa(n, gloss_roughness(in.material.x));
-    return finish(base_surface(in.color, n, n, roughness, in.material.y), in.world, in.clip.xy);
+    let grain = surface_grain(in.world - in.anchor, n, roughness, footprint, 1.0);
+    let s = base_surface(in.color * grain.tone, grain.n, n, grain.roughness, in.material.y);
+    return finish(s, in.world, in.clip.xy);
 }
 
 // With no weather, shadows, AO or fog, those operations are identities. Keeping this
@@ -506,8 +509,10 @@ fn built_surface(in: BuiltOut) -> BuiltSurface {
     var n = arris_normal(f, a, d.tilt);
     let w = weather(entry, age, in.color * d.tone, f, geometric, in.world, in.world.y - in.surface.y, a.z, top, footprint);
     n = normalize(n + w.lean);
-    var roughness = clamp(rough + d.roughness + w.roughness, 0.04, 1.0);
-    let decal = decals_on(w.base, roughness, n, geometric, in.world, footprint);
+    // (Its dressing has its own relief: only how worn it is differs from place to place.)
+    let grain = surface_grain(in.world, n, clamp(rough + d.roughness + w.roughness, 0.04, 1.0), footprint, 0.0);
+    let roughness = grain.roughness;
+    let decal = decals_on(w.base * grain.tone, roughness, n, geometric, in.world, footprint);
     let baked = in.light.x * sky_occlusion(in.light.y, in.world, geometric);
     var s = base_surface(decal.base, decal.n, geometric, specular_aa(decal.n, decal.roughness), d.occlusion * w.occlusion * decal.occlusion * baked);
     s.emissive = glow_now(in.color, in.surface.w, ((dressing >> 27u) & 1u) == 1u) * d.glow + decal.emit;
@@ -516,6 +521,27 @@ fn built_surface(in: BuiltOut) -> BuiltSurface {
 }
 
 // ---- ground ---------------------------------------------------------------------------------
+
+// The ground with what the last rain left on it (`scene.ground_water`): puddles standing where it is
+// flat, in its hollows and its own pits and joints first, mirroring what is round them; damp and
+// dark about them. Turf drinks it. (The Flat path has nothing to mirror in them: its ground is dry.)
+fn standing_water(s_in: Surface, world: vec3<f32>) -> Surface {
+    var s = s_in;
+    let level_ground = smoothstep(0.984, 0.998, s.geometric.y) * (1.0 - smoothstep(0.08, 0.3, s.sheen));
+    if (FLAT || scene.ground_water.x <= 0.0 || level_ground <= 0.0) {
+        return s;
+    }
+    let hollow = fbm(world.xz * 0.19 + vec2<f32>(12.7, 4.1), 2) + 0.4 * fbm(world.xz * 0.8 + vec2<f32>(3.9, 8.6), 3)
+        + 0.3 * (1.0 - s.occlusion);
+    let shore = mix(0.7, 0.05, scene.ground_water.x);
+    let pool = smoothstep(shore, shore + 0.035, hollow) * level_ground;
+    let damp = smoothstep(shore - 0.3, shore, hollow) * level_ground;
+    s.base = s.base * (1.0 - 0.42 * damp) * (1.0 - 0.4 * pool);
+    s.roughness = mix(s.roughness * (1.0 - 0.4 * damp), 0.05, pool);
+    s.occlusion = mix(s.occlusion, 1.0, 0.8 * pool);
+    s.n = normalize(mix(s.n, s.geometric, pool));
+    return s;
+}
 
 // One layer of ground: its colour multiplier, relief (0..1, for blending), the world gradient of
 // its bump, roughness, cavity occlusion and sheen (grass).
@@ -607,45 +633,41 @@ fn paving_layer(p: vec3<f32>, n: vec3<f32>, footprint: f32) -> Layer {
         * (1.0 - 0.2 * smoothstep(0.0, 0.5, stain)) * (1.0 + 0.08 * smoothstep(0.0, 0.45, trodden));
     out.height = 0.2 + 0.65 * smoothstep(0.5, 0.95, flags.occlusion);
     out.gradient = -flags.lean + vec3<f32>(grain.y, 0.0, grain.z) * 34.0 * 0.0012 * (1.0 - near_joint);
-    out.roughness = 0.78 + flags.roughness + 0.05 * grain.x;
+    // Polished by feet, most where most of them go; the joints and what gathers along them stay dull.
+    // (Not on the Flat path: no shadow keeps the sun from glinting off it through a building.)
+    let polish = select(0.24 + 0.16 * smoothstep(-0.2, 0.4, trodden) - 0.14 * smoothstep(0.0, 0.4, stain), 0.0, FLAT);
+    out.roughness = 0.82 - polish * (1.0 - near_joint) + flags.roughness + 0.1 * grain.x + 0.06 * speckle;
     out.cavity = flags.occlusion;
     out.sheen = 0.0;
     return out;
 }
 
-// Earth with grit and stones: irregular pebbles of varied size, scattered in clusters. On a
-// face's plane `q` (metres); `gradient.xy` is the bump's gradient along that plane.
+// Bare soil: crumbs and clods of earth swelling over a hand, drier and paler on their crowns, damp
+// and dark between; grit through all of it, pebbles in drifts, here and there a stone. Broad patches
+// of it run from ochre to umber. On a face's plane `q` (metres); `gradient.xy` is the bump's gradient
+// along that plane.
 fn soil_on(q: vec2<f32>, footprint: f32) -> Layer {
-    let scale = 4.2;
-    let fade = clamp(1.6 - footprint * scale * 1.4, 0.0, 1.0);
-    var dome = 0.0;
-    var dome_grad = vec2<f32>(0.0);
-    var stone_tone = 1.0;
-    var rim = 0.0;
-    if (fade > 0.0) {
-        // Warped cells: stones are lumpy, not round.
-        let w = vec2<f32>(noise(q * 2.7), noise(q * 2.7 + vec2<f32>(5.2, 1.3))) * 0.22;
-        let c = cells((q + w) * scale);
-        let size = 0.18 + 0.27 * fract(c.id * 13.1);
-        let r = length(c.offset) / size;
-        let crowd = 0.22 + 0.35 * (noise(q * 0.35 + vec2<f32>(2.1, 6.4)) * 0.5 + 0.5);
-        let here = step(c.id, crowd);
-        let pebble = clamp(1.0 - r, 0.0, 1.0) * here;
-        dome = sqrt(pebble) * fade;
-        // d(dome)/dp: towards the centre the dome rises.
-        dome_grad = select(vec2<f32>(0.0), c.offset / max(length(c.offset), 1e-4) * (0.5 / max(sqrt(pebble), 0.05)) / size * scale * fade, pebble > 0.0);
-        stone_tone = mix(0.8, 1.35, fract(c.id * 7.31));
-        rim = here * fade * smoothstep(0.85, 1.05, r) * (1.0 - smoothstep(1.05, 1.4, r));
-    }
-    let earth = fbm_d(q * 2.1, 4, footprint * 2.1);
+    let earth = fbm_d(q * 1.9, 4, footprint * 1.9);
+    let crumb = fbm_d(q * 13.0 + vec2<f32>(3.3, 7.9), 3, footprint * 13.0);
     let damp = fbm_seen(q * 0.15 + vec2<f32>(4.0, 9.0), 2, footprint * 0.15);
+    let hue = fbm_seen(q * 0.33 + vec2<f32>(7.4, 2.2), 3, footprint * 0.33);
+    let drift = smoothstep(-0.35, 0.5, noise(q * 0.4 + vec2<f32>(2.1, 6.4)));
+    let grit = stones_on(q, 32.0, 0.2 + 0.5 * drift, 0.34, 0.35, 0.0, footprint);
+    let pebbles = stones_on(q + vec2<f32>(0.53, 0.19), 12.0, 0.05 + 0.25 * drift, 0.31, 0.5, 0.15, footprint);
+    let stones = stones_on(q + vec2<f32>(0.37, 0.71), 4.6, 0.02 + 0.07 * drift, 0.3, 0.5, 0.25, footprint);
     var out: Layer;
-    out.tone = vec3<f32>(0.84 + 0.28 * earth.x) * mix(vec3<f32>(1.0), vec3<f32>(0.85, 0.85, 0.88), smoothstep(0.0, 0.5, damp)) * mix(1.0, stone_tone, dome);
-    out.height = clamp(0.35 + 0.35 * earth.x + 0.5 * dome, 0.0, 1.0);
-    out.gradient = vec3<f32>(dome_grad * 0.03 + earth.yz * 2.1 * 0.02, 0.0);
-    out.roughness = 0.92 - 0.2 * dome;
+    let crown = 0.5 + 0.55 * earth.x + 0.45 * crumb.x;
+    out.tone = vec3<f32>(mix(0.66, 1.12, clamp(crown, 0.0, 1.0)))
+        * mix(vec3<f32>(0.92, 0.93, 0.97), vec3<f32>(1.1, 1.0, 0.86), smoothstep(-0.3, 0.3, hue))
+        * mix(vec3<f32>(1.0), vec3<f32>(0.72, 0.71, 0.73), smoothstep(0.0, 0.45, damp))
+        * grit.tone * pebbles.tone * stones.tone;
+    out.height = clamp(0.33 + 0.3 * earth.x + 0.2 * grit.height + 0.35 * pebbles.height + 0.5 * stones.height, 0.0, 1.0);
+    out.gradient = vec3<f32>(
+        earth.yz * 1.9 * 0.034 + crumb.yz * 13.0 * 0.006 + grit.gradient + pebbles.gradient + stones.gradient, 0.0);
+    out.roughness = 0.92 - 0.12 * smoothstep(0.0, 0.45, damp) - 0.18 * max(pebbles.height, stones.height);
     // Stones sit in a little hollow of their own shade.
-    out.cavity = 1.0 - 0.3 * rim;
+    out.cavity = (1.0 - 0.14 * grit.rim) * (1.0 - 0.28 * pebbles.rim) * (1.0 - 0.35 * stones.rim)
+        * mix(0.72, 1.0, smoothstep(0.15, 0.6, crown));
     out.sheen = 0.0;
     return out;
 }
@@ -830,7 +852,7 @@ fn layer_world(kind: i32, p: vec3<f32>, n: vec3<f32>, footprint: f32, wear: f32)
 
 @fragment
 fn fs_ground(in: MeshOut) -> @location(0) vec4<f32> {
-    return finish_weathered(ground_surface(in), in.world, in.clip.xy, 1.0, 1.0);
+    return finish_weathered(standing_water(ground_surface(in), in.world), in.world, in.clip.xy, 1.0, 1.0);
 }
 
 // The ground's surface before the light, its layers laid out from `in.world` and `in.normal` (a

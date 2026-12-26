@@ -242,7 +242,8 @@ pub struct Grade {
     pub contrast: f32,
     /// 1 neutral; 0 grey.
     pub saturation: f32,
-    /// How much light bleeds around bright areas (0..1; around 0.04 is natural).
+    /// How much of what is brighter than white bleeds around it (0..1; around 0.15 is a clean lens
+    /// in clear air).
     pub bloom: f32,
     /// Darkening towards the corners (0 none).
     pub vignette: f32,
@@ -267,7 +268,7 @@ impl Default for Grade {
             tint: 0.0,
             contrast: 1.22,
             saturation: 1.18,
-            bloom: 0.045,
+            bloom: 0.14,
             vignette: 0.25,
             night: 0.0,
         }
@@ -306,6 +307,10 @@ pub struct Lighting {
     /// How water looks: its colour in depth, its waves, foam and wet band (drawn with
     /// [`Reflections`](crate::Reflections) on).
     pub water: WaterOptics,
+    /// How much of the flat ground's hollows the last rain left standing in, 0 (none) to 1 (all of
+    /// them): puddles that mirror what is round them, in earth, sand and between paving stones,
+    /// the ground damp about them.
+    pub puddles: f32,
 }
 
 impl Lighting {
@@ -344,8 +349,9 @@ impl Lighting {
             occlusion_radius: 0.4,
             eye_light: 0.6,
             lamps: 0.0,
-            grade: Grade { vignette: 0.15, bloom: 0.03, ..Grade::default() },
+            grade: Grade { vignette: 0.15, bloom: 0.08, ..Grade::default() },
             water: WaterOptics::CLEAR,
+            puddles: 0.0,
         }
     }
 
@@ -380,8 +386,9 @@ impl Lighting {
             occlusion_radius: 0.35,
             eye_light: 1.0,
             lamps: 0.0,
-            grade: Grade { vignette: 0.18, bloom: 0.035, contrast: 1.12, saturation: 1.08, ..Grade::default() },
+            grade: Grade { vignette: 0.18, bloom: 0.1, contrast: 1.12, saturation: 1.08, ..Grade::default() },
             water: WaterOptics::CLEAR,
+            puddles: 0.0,
         }
     }
 }
@@ -401,10 +408,11 @@ impl Outdoors {
                 tint: 0.0,
                 contrast: 1.14,
                 saturation: 1.05,
-                bloom: 0.04,
+                bloom: 0.16,
                 vignette: 0.22,
                 night: 0.0,
             },
+            puddles: 0.0,
         }
     }
 }

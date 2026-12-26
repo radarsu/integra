@@ -1,0 +1,259 @@
+/// The light of what is on screen (`Settings.bounce`, `Settings.surface_reflections`, `High`): surfaces lit and
+/// mirrored by one another, from the last frame's picture.
+///
+/// The picture each frame ends its scene with (resolved, under temporal anti-aliasing) is kept at half the scene's
+/// resolution with its levels. The next frame reads it where each point was then (`SceneUniform.previous`):
+///
+/// - **Bounced light**: between the prepass and the scene, screen_gather.wgsl walks a few slices of each
+///   half-resolution pixel's hemisphere through the prepass's depth and gathers what the surfaces there show the
+///   picture to throw this way, with the ambient occlusion the same arcs make (in occlusion.wgsl's place) and the
+///   contact shadows. The light takes the hidden sky's place. As the picture holds last frame's bounced light, the
+///   light goes on bouncing from frame to frame.
+/// - **Reflections**: every surface glossy enough marches the ray it mirrors through the same depth where it is shaded
+///   (screen_light.wgsl), and takes the picture where the ray meets it, blurred by its roughness and the distance. Rays
+///   that find nothing reflect the sky's environment (`environment.blood`) as far as the probes see it.
+///
+/// All of it is one texture array ([[ScreenLayers]]), in the occlusion target's place in the scene's group 0.
+///
+/// A frame with nothing to go on from (the first, a cut) draws without, and a still draws more than its samples, for
+/// the picture its samples read ([[SCREEN_SETTLES]]).
+namespace ig.render
+
+/// Frames of one unchanged scene before what bounces in it has settled ([[KeptScene]]).
+pub const BOUNCE_SETTLES: u32 = 8
+/// Samples a still draws before those it shows.
+pub const SCREEN_SETTLES: u32 = 2
+/// How far light is gathered from, and how thick a surface is taken to be, metres.
+priv const GATHER_REACH: f32 = 7.0
+priv const GATHER_THICKNESS: f32 = 0.45
+/// What the visibility is raised to, for the occlusion's strength at its fullest.
+priv const GATHER_POWER: f32 = 1.35
+
+/// The slices through a point's hemisphere, and the steps each way along one.
+pub fn ScreenDetail.slices(d: ScreenDetail) -> [f32; 2] {
+    match d {
+        .Off => [0.0, 0.0]
+        .Low => [1.0, 6.0]
+        .High => [2.0, 8.0]
+    }
+}
+
+/// A reflected ray's steps, and the roughest surface that sends one.
+pub fn ScreenDetail.reflection(d: ScreenDetail) -> [f32; 2] {
+    match d {
+        .Off => [0.0, 0.0]
+        .Low => [14.0, 0.45]
+        .High => [28.0, 0.7]
+    }
+}
+
+/// `Gather` in screen_gather.wgsl.
+@derive(Copy, ig.gpu.Packed)
+priv struct GatherUniform {
+    lens: ig.math.Vec4
+    /// View space to the clip space the picture was seen with.
+    previous: ig.math.Mat4
+    contact: ig.math.Vec4
+    contact_fade: ig.math.Vec4
+    reach: ig.math.Vec4
+    turn: ig.math.Vec4
+}
+
+/// What the gather is told of a frame besides its camera.
+@derive(Copy)
+pub struct Gathering {
+    /// The projection's x and y scales.
+    lens: ig.math.Vec2
+    /// World to view space.
+    view: ig.math.Mat4
+    /// How far occlusion darkens, metres; none: none is drawn.
+    occlusion: Option<f32>
+    /// Contact shadows, as `PostUniform` has them.
+    contact: ig.math.Vec4
+    contact_fade: ig.math.Vec4
+    /// The frame's place in the slices' turning: 0 to 1, 0 without temporal anti-aliasing.
+    turn: f32
+}
+
+/// What a frame does with it.
+@derive(Copy)
+pub struct ScreenWork {
+    /// The view-projection the picture was seen with, where there is one to read.
+    previous: Option<ig.math.Mat4>
+    gathering: Gathering
+    priv seen: TemporalSeen
+}
+
+pub struct ScreenLight {
+    /// This frame's; none where the settings draw none.
+    work: Option<ScreenWork> = .None
+    priv block: UniformBuffer
+    /// Trilinear: the picture is read between its levels.
+    priv sampler: ig.gpu.Sampler
+    /// The occlusion and the bounced light as gathered, what the gather and its smoothing read, and what they write.
+    priv gathers: Option<GatherTargets> = .None
+    /// The picture's levels as they are written; what writes the first, for each target a frame's light may end in (the
+    /// histories, then the scene as it was drawn), and each other from the one before.
+    priv levels: Vec<ig.gpu.TextureView> = []
+    priv sources: Vec<ig.gpu.BindGroup> = []
+    priv reduce: Vec<ig.gpu.BindGroup> = []
+    priv last: Option<TemporalSeen> = .None
+    priv held: Held = Held {}
+}
+
+@derive(Copy)
+priv struct GatherTargets {
+    raw: [ig.gpu.TextureView; 2]
+    smooth: [ig.gpu.TextureView; 2]
+    gathering: ig.gpu.BindGroup
+    smoothing: ig.gpu.BindGroup
+}
+
+pub fn ScreenLight.new(mut core: Core) -> ScreenLight {
+    ScreenLight {
+        block: UniformBuffer.new(mut core, "screen light", ig.gpu.Packed.size<GatherUniform>())
+        sampler: core.gpu.create_sampler(.{ label: "screen light", mag: .Linear, min: .Linear, mip: .Linear })
+    }
+}
+
+/// Follows new targets, once `temporal` did.
+pub fn ScreenLight.resize(mut s: ScreenLight, mut core: Core, targets: Targets, temporal: Temporal) {
+    s.held.release(mut core)
+    s.gathers = .None
+    s.levels.clear()
+    s.sources.clear()
+    s.reduce.clear()
+    s.work = .None
+    s.last = .None
+    let layers = targets.screen ?? return
+    let prepass = targets.prepass ?? return
+    for level in 0..layers.levels {
+        s.levels.push(s.held.view(mut core, layers.array.texture, .{
+            dimension: .Some(.D2), base_layer: PICTURE_LAYER, layers: .Some(1), base_mip: level, mips: .Some(1)
+        }))
+    }
+    if temporal.histories() is .Some(histories) {
+        for picture in histories {
+            let group = s.reading(mut core, picture.view, picture.view)
+            s.sources.push(group)
+        }
+    }
+    let scene = s.reading(mut core, targets.hdr.view, targets.hdr.view)
+    s.sources.push(scene)
+    for level in 1..s.levels.len() {
+        let finer = s.levels[level - 1]
+        let group = s.reading(mut core, finer, finer)
+        s.reduce.push(group)
+    }
+    if core.settings.bounce == .Off { return }
+    let size = targets.size.half()
+    let occlusion = s.held.target(mut core, "gathered occlusion", size, FLOAT_FORMAT)
+    let light = s.held.target(mut core, "gathered light", size, FLOAT_FORMAT)
+    let picture = s.held.view(mut core, layers.array.texture, .{
+        dimension: .Some(.D2), base_layer: PICTURE_LAYER, layers: .Some(1)
+    })
+    let gathering = s.reading(mut core, prepass.color.view, picture)
+    let smoothing = s.reading(mut core, occlusion.view, light.view)
+    s.gathers = .Some(GatherTargets {
+        raw: [occlusion.view, light.view], smooth: [layers.occlusion, layers.bounce], gathering, smoothing
+    })
+}
+
+priv fn ScreenLight.reading(
+    mut s: ScreenLight, mut core: Core, a: ig.gpu.TextureView, b: ig.gpu.TextureView,
+) -> ig.gpu.BindGroup {
+    s.held.group(mut core, "screen light", .Post, [
+        view_at(0, a), view_at(1, b), sampler_of(2, s.sampler), buffer_at(3, s.block.buffer)
+    ])
+}
+
+/// Whether light bounces: the occlusion is gathered with it.
+pub fn ScreenLight.gathers_occlusion(s: ScreenLight) -> bool { s.gathers is .Some(_) }
+
+/// The next frame has no picture to go on from.
+pub fn ScreenLight.forget(mut s: ScreenLight) { s.last = .None }
+
+/// Decides what a frame drawn as `seen` does of it and tells the scene: from the picture of the frame before, unless it
+/// is a `still` or the camera has cut.
+pub fn ScreenLight.prepare(
+    mut s: ScreenLight, mut core: Core, seen: TemporalSeen, gathering: Gathering, still: bool, mut scene: SceneUniform,
+) {
+    s.work = .None
+    if s.levels.is_empty() { return }
+    let previous: Option<ig.math.Mat4> = .None
+    if !still && s.last is .Some(last) { if !last.cut(seen) { previous = .Some(last.view_proj) } }
+    s.work = .Some(ScreenWork { previous, gathering, seen })
+    s.tell(mut core, mut scene)
+}
+
+/// The frame was drawn, and the next goes on from its picture though nothing else does: a still's next sample.
+pub fn ScreenLight.go_on(mut s: ScreenLight, mut core: Core, mut scene: SceneUniform) {
+    let work = s.work ?? return
+    s.work = .Some(ScreenWork { previous: .Some(work.seen.view_proj), ..work })
+    s.tell(mut core, mut scene)
+}
+
+/// The gather's block, and the scene's rows (`SceneUniform.previous`, `.screen`).
+priv fn ScreenLight.tell(mut s: ScreenLight, mut core: Core, mut scene: SceneUniform) {
+    let work = s.work ?? return
+    let g = work.gathering
+    let set = core.settings
+    let slices = set.bounce.slices()
+    let there: f32 = if work.previous is .Some(_) { 1.0 } else { 0.0 }
+    let previous = work.previous ?? ig.math.Mat4.IDENTITY
+    let reflection = set.surface_reflections.reflection()
+    scene.previous = previous
+    scene.screen = vec4(reflection[0], reflection[1], if set.bounce == .Off { 0.0 } else { there }, there)
+    s.block.write(mut core, 0, GatherUniform {
+        lens: vec4(g.lens.x, g.lens.y, g.occlusion ?? 1.0, if g.occlusion is .Some(_) { GATHER_POWER } else { 0.0 })
+        previous: if there > 0.0 { previous.mul(g.view.inverse()) } else { previous }
+        contact: g.contact, contact_fade: g.contact_fade, reach: vec4(GATHER_REACH, slices[0], slices[1], there)
+        turn: vec4(g.turn, GATHER_THICKNESS, 0.0, 0.0)
+    })
+}
+
+/// Gathers the occlusion and the bounced light from the prepass and the last picture.
+pub fn ScreenLight.encode_gather(
+    s: ScreenLight, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler,
+) {
+    let made = s.gathers ?? return
+    screen_pass(mut encoder, mut profiler, "bounce", made.raw, core.pipe(.ScreenGather), made.gathering)
+    screen_pass(mut encoder, mut profiler, "bounce blur", made.smooth, core.pipe(.ScreenSmooth), made.smoothing)
+}
+
+/// Keeps the frame's light for the next one: in the history `resolved`, or as it was drawn.
+pub fn ScreenLight.encode_picture(
+    mut s: ScreenLight, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, resolved: Option<u64>,
+) {
+    let work = s.work ?? return
+    let pipe = core.pipe(.ScreenPicture) ?? return
+    for level in 0..s.levels.len() {
+        let group = if level == 0 { s.sources[resolved ?? s.sources.len() - 1] } else { s.reduce[level - 1] }
+        screen_pass(mut encoder, mut profiler, "picture", [s.levels[level]], .Some(pipe), group)
+    }
+    s.last = .Some(work.seen)
+}
+
+/// A pass over all of `targets`, one or two.
+priv fn screen_pass(
+    mut encoder: ig.gpu.Encoder, mut profiler: Profiler, label: str, targets: [ig.gpu.TextureView],
+    pipeline: Option<ig.gpu.RenderPipeline>, group: ig.gpu.BindGroup,
+) {
+    let made = pipeline ?? return
+    // (On the stack: a warm frame allocates nothing.)
+    let color: [ig.gpu.ColorAttachment; 2] = [.{ view: targets[0], load: .Clear(.{ a: 1.0 }) }; 2]
+    if targets.len() > 1 { color[1].view = targets[1] }
+    let pass = encoder.render_pass(.{
+        label: label.clone(), color: color[0..targets.len()], timestamps: profiler.pass(label)
+    })
+    pass.set_pipeline(made)
+    pass.set_bind_group(0, group)
+    pass.draw(3)
+    profiler.draw(1, 1)
+    pass.end(mut encoder)
+}
+
+pub fn ScreenLight.walk(s: ScreenLight, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    s.held.walk(mut walk, gpu, .Targets)
+    walk.buffer(gpu, .Frame, s.block.buffer)
+}

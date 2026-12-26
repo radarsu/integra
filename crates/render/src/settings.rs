@@ -69,8 +69,30 @@ pub struct Settings {
     /// too small or too near its receiver for the shadow maps (set dressing, eaves, a foot on the
     /// ground) still grounds itself (`High` only; needs `shadows` and float targets).
     pub contact_shadows: bool,
+    /// The sun's shadows soften with the distance to what casts them, as a disc of light's do: sharp
+    /// where a post meets the ground, wide under a high eave (`High` only; needs `shadows`). Off,
+    /// every shadow's edge is as soft as every other's (shadows_soft.wgsl, shadows_hard.wgsl).
+    pub soft_shadows: bool,
     /// Screen-space ambient occlusion (needs float render targets).
     pub ambient_occlusion: bool,
+    /// Light bounced between what is on screen: the last frame's picture gathered over each point's
+    /// hemisphere, with the ambient occlusion worked out in the same march (`High` only; needs
+    /// float targets, never on the Flat path): `screen_light.rs`. Off, occlusion.wgsl draws the occlusion alone.
+    pub bounce: ScreenDetail,
+    /// Reflections of what is on screen in every glossy surface, a ray marched through the
+    /// prepass's depth into the last frame's picture where the surface is lit, the sky's
+    /// environment where it finds nothing (`High` only; needs float targets, never on the Flat
+    /// path): `screen_light.rs`. Water has its own ([`Settings::reflections`]).
+    pub surface_reflections: ScreenDetail,
+    /// The sky and its clouds (or the panorama that stands for them) captured into an HDR
+    /// environment map, prefiltered for every roughness: what surfaces reflect of it (`High`
+    /// only, never on the Flat path): `environment.rs`. Off, a sharp sky blended towards its
+    /// diffuse light.
+    pub environment: bool,
+    /// Fine relief and wear in the shading of surfaces that have no maps of their own (plain
+    /// meshes, boxes): grain, pores and scuffs in their normals and roughness (never on the Flat
+    /// path).
+    pub surface_detail: bool,
     /// The camera's view of static meshes culled behind what the prepass drew (`High` only: its
     /// culling runs on the GPU). Requests a prepass only for sets actually culled on the GPU.
     pub occlusion_culling: bool,
@@ -87,7 +109,7 @@ pub struct Settings {
     pub render_scale: f32,
     /// How strongly a picture drawn at another resolution is sharpened (0 none, 1 the most). At
     /// 0 a smaller picture is stretched by the composite's own sampling: no upscale, no sharpen.
-    /// Under [`Settings::temporal`] the resolve upscales and nothing is sharpened.
+    /// Under [`Settings::temporal`] the resolve upscales, and what it softened is sharpened again.
     pub sharpen: f32,
     /// Temporal anti-aliasing and upscaling (`temporal.rs`): the scene drawn at the render scale
     /// without multisampling, its sample moved within the pixel every frame, and each frame
@@ -98,6 +120,17 @@ pub struct Settings {
     /// Stills ([`Renderer::render_image`]) and insets draw as without it. On, multisampling is
     /// off.
     pub temporal: bool,
+    /// How long the shutter stays open, as a share of the time between two frames of film (24 a
+    /// second), 0 to 1: what moves across the picture blurs along its way (`motion_blur.rs`). 0: no
+    /// blur and nothing drawn for it. Only under [`Settings::temporal`], whose motion it reads.
+    pub motion_blur: f32,
+    /// Each part of the picture is exposed by its own light too, while the eye adapts
+    /// ([`auto_exposure`](Settings::auto_exposure), `High`): the shade is lifted and the bright sky held
+    /// back towards the picture's mean (a bilateral grid of the scene's luminance, post.rs).
+    pub local_exposure: bool,
+    /// How strong the film's grain is, 0 to 1 (0: none): finest in the mid-tones, gone in the
+    /// highlights (never on the Flat path).
+    pub grain: f32,
     /// The eye adapts to the scene (see [`Lens::exposure`]). Kept as asked; only `High` meters,
     /// so elsewhere it changes nothing.
     pub auto_exposure: bool,
@@ -196,7 +229,12 @@ impl Default for Settings {
             depth_first: true,
             ground_cache: true,
             contact_shadows: true,
+            soft_shadows: true,
             ambient_occlusion: true,
+            bounce: ScreenDetail::High,
+            surface_reflections: ScreenDetail::High,
+            environment: true,
+            surface_detail: true,
             occlusion_culling: true,
             probes: true,
             bloom: true,
@@ -205,6 +243,9 @@ impl Default for Settings {
             render_scale: 1.0,
             sharpen: DEFAULT_SHARPEN,
             temporal: false,
+            motion_blur: 0.0,
+            grain: 0.0,
+            local_exposure: false,
             auto_exposure: true,
             tone_mapping: ToneMapping::AgX,
             lamp_distance: DEFAULT_LAMP_DISTANCE,
@@ -317,6 +358,12 @@ impl Settings {
         self.shadow_distance = self.shadow_distance.max(MIN_SHADOW_DISTANCE);
         self.shadow_cache &= self.shadows;
         self.contact_shadows &= high && caps.float;
+        self.soft_shadows &= high && self.shadows && !self.flat;
+        self.environment &= high && !self.flat;
+        self.surface_detail &= !self.flat;
+        if !(high && caps.float) || self.flat {
+            (self.bounce, self.surface_reflections) = (ScreenDetail::Off, ScreenDetail::Off);
+        }
         self.occlusion_culling &= high;
         self.compute_skinning &= high;
         self.vfx_compute &= high;
@@ -341,6 +388,8 @@ impl Settings {
         }
         self.msaa = (self.msaa || self.temporal) && caps.msaa4 && !temporal;
         self.temporal = temporal;
+        self.motion_blur = if temporal { self.motion_blur.clamp(0.0, 1.0) } else { 0.0 };
+        self.grain = if self.flat { 0.0 } else { self.grain.clamp(0.0, 1.0) };
         self.shadow_resolution = self.shadow_resolution.clamp(256, max_dimension / 2);
         self.image_samples = self.image_samples.clamp(1, 64);
         if !high {
@@ -369,6 +418,24 @@ impl Settings {
         self
     }
 
+    /// Whether the half-resolution occlusion target is drawn, with the prepass's depth the scene
+    /// reads from it: for ambient occlusion, contact shadows, or the light on screen.
+    pub(crate) fn screen_occlusion(&self) -> bool {
+        self.ambient_occlusion || self.contact_shadows || self.screen_light()
+    }
+
+    /// Whether shafts are dragged out of what blooms round the sun (post.rs): with the volumetric
+    /// light, whose shafts reach only as far as its volume, and bloom, which spreads them.
+    pub(crate) fn sun_shafts(&self) -> bool {
+        self.bloom && self.volumetrics != Volumetrics::Off
+    }
+
+    /// Whether surfaces read the last frame's picture (`screen_light.rs`): its reflections, its
+    /// bounced light.
+    pub(crate) fn screen_light(&self) -> bool {
+        self.bounce != ScreenDetail::Off || self.surface_reflections != ScreenDetail::Off
+    }
+
     /// The pipelines these settings draw with, for a renderer of `caps` (`image`: an image
     /// renderer).
     pub(crate) fn want(&self, world: bool, image: bool) -> Want {
@@ -381,14 +448,20 @@ impl Settings {
             directional_only: self.lights == 0 && !self.probes,
             // (Whether or not the world is drawn yet, so a preview's pipelines serve the world's.)
             shelter: self.weather > 0.0,
-            prepass: self.ambient_occlusion || self.contact_shadows || self.occlusion_culling || (image && !self.flat),
-            ao: self.ambient_occlusion || self.contact_shadows,
+            prepass: self.screen_occlusion() || self.occlusion_culling || (image && !self.flat),
+            ao: self.screen_occlusion(),
+            screen: self.screen_light(),
+            bounce: self.bounce != ScreenDetail::Off,
+            soft_shadows: self.soft_shadows,
+            motion_blur: self.motion_blur > 0.0,
             bloom: self.bloom,
+            shafts: self.sun_shafts(),
             image,
             // Whatever the render scale (which changes at once, Auto's dynamic resolution): it
             // only sizes their targets.
             // (A Flat still is one sample, composited straight into the image.)
-            scaled: (self.sharpen > 0.0 && !self.temporal) || (image && !self.flat),
+            scaled: self.sharpen > 0.0 || (image && !self.flat),
+            sharpened: self.sharpen > 0.0,
             strands: self.strands > 0.0,
             weather: world && self.weather > 0.0,
             reflections: self.reflections != Reflections::Off,
@@ -432,6 +505,16 @@ pub enum CloudDetail {
     Off,
     Flat,
     Marched,
+}
+
+/// How finely the light of what is on screen is gathered ([`Settings::bounce`],
+/// [`Settings::surface_reflections`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "camelCase"))]
+pub enum ScreenDetail {
+    Off,
+    Low,
+    High,
 }
 
 /// How finely particles and effects (flame, smoke, patches, bolts) are drawn: at their finest, or

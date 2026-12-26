@@ -92,7 +92,8 @@ structs! {
     Grade { exposure temperature tint contrast saturation bloom vignette night }
     WaterOptics { absorption scattering refraction caustics swell swell_length ripples foam foam_reach wet_height
         wet_darkening }
-    Lighting { sun lights sky fog shadow_distance rim ambient_occlusion occlusion_radius eye_light lamps grade water }
+    Lighting { sun lights sky fog shadow_distance rim ambient_occlusion occlusion_radius eye_light lamps grade water
+        puddles }
     PointLight { position radius color intensity }
     Cone { direction inner outer }
     Lamp { light cone shape flicker seed shadow }

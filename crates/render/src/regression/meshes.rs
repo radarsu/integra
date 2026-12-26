@@ -364,7 +364,8 @@ fn what_is_let_go_is_destroyed_and_the_frames_after_draw_without_it() {
     renderer.resize(64, 64);
     draw(renderer, &[], &[MeshBatch::Transient { mesh: stone, instances: &at }]);
     draw(renderer, &[], &[MeshBatch::Transient { mesh: stone, instances: &at }]);
-    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+    let errors = renderer.take_errors();
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 /// A BC7 surface the caller compressed uploads with its own mip chain, its top levels dropped

@@ -19,7 +19,7 @@ const AIR_OZONE_WIDTH: f32 = 15.0;
 // The sun's angular radius, radians.
 const AIR_DISC: f32 = 0.0047;
 // The tables' sizes (air.rs).
-const TRANSMITTANCE_SIZE: vec2<f32> = vec2<f32>(256.0, 64.0);
+const TRANSMITTANCE_SIZE: vec2<f32> = vec2<f32>(256.0, 128.0);
 const MULTIPLE_SIZE: vec2<f32> = vec2<f32>(32.0, 32.0);
 
 struct AirMedium {

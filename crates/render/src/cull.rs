@@ -1012,7 +1012,7 @@ impl Culling {
                 pass.dispatch_workgroups(count.div_ceil(WORKGROUP), 1, 1);
             }
         }
-        if let Some(readback) = self.pending.map(|i| &self.readbacks[i]) {
+        if let Some(readback) = self.pending.map(|i| &self.readbacks[i]).filter(|r| r.state.is_reserved()) {
             let bytes = self.args_used as u64 * ARGS_BYTES;
             encoder.copy_buffer_to_buffer(&self.args, 0, &readback.buffer, 0, bytes);
             if self.two_phase {

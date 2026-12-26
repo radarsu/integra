@@ -48,8 +48,8 @@ for what is missing):
 | binding | who | | binding | who | |
 |---|---|---|---|---|---|
 | 0, 1 | `Uniforms` | view, scene | 8 | 4 | decals' block |
-| 2, 3 | 3 | cascades' atlas, its sampler | 9–13 | 3 | air: sampler, transmittance, sky, aerial, volume |
-| 4 | 5 | `targets.ao_view` | 14–16 | 3 | probes: block, sampler, light |
+| 2, 3 | 3 | cascades' atlas, its sampler | 9–13 | 3 | air: sampler, transmittance with the environment map's layers, sky, aerial, volume |
+| 4 | 5 | `targets.ao_view`: the occlusion, or the light on screen's layers | 14–16 | 3 | probes: block, sampler, light |
 | 5 | 3 | burns | 17, 18 | `Baked` | noise, its sampler |
 | 6 | 3 | shelter | 19–22 | 3 | lights: grid, list, clusters, hero shadows |
 | 7 | 5 | `weatherings.buffer` | | | |
@@ -61,15 +61,18 @@ View slots of `uniforms.views` (`view_offset`): 0 the camera, 1–4 cascades, 5 
 Compute: instances culled for every view but the camera's (2) · models skinned (2), into as many buffers as one storage
 binding makes necessary, each model whole in one and each draw binding its own · ground baked (3) · emitters expanded,
 particles stepped (4).
-1. shadow cache, shadows, shelter, hero shadows (3, drawing 2's lists) · air tables and volumetric light (3)
-2. prepass, pyramid, cull again, prepass retry (2) · ssao, ao blur (5) · clouds at half resolution (3)
+1. shadow cache, shadows, shelter, hero shadows (3, drawing 2's lists) · air tables, the environment map and
+   volumetric light (3)
+2. prepass, pyramid, cull again, prepass retry (2) · ssao, ao blur (5), or occlusion and bounced light gathered from
+   the last picture (3) · clouds at half resolution (3)
 3. **scene** (5 opens it): depth first (2) · boxes, spheres, opaque meshes (2) · shattered (4) · models, hair,
    strands, outlines, blades (2) · sky (3) · patches (4) · then what follows if nothing below parts it
 4. water depth, reflections, **water** (3), glass boxes (2)
 5. soft half, its depth and composite (4) · **soft after**: soft sprites in `SoftOrder`'s runs (4), falling
    weather (3) · distortion (4) ·
    guides (4)
-6. tags (4) · temporal resolve, bloom, meter, focus (3)
+6. tags (4) · temporal resolve, the picture kept for the next frame's light, motion blur, shafts, bloom, meter,
+   focus (3)
 7. composite, upscale, sharpen (5) · interface (4) · glance, snap, readback (base)
 
 ## Where each file of the Rust is
@@ -90,6 +93,7 @@ particles stepped (4).
 | `lights` `shadow` `shadow_cache` | `light/{lights,clusters,local,steady,heroes,cascades,shadows,shadow_cache,receivers}` |
 | `air` `atmosphere` `clouds` `storm` `weather` `water` `ground_cache` `panorama` | `light/*` of those names; `ground` |
 | `post` `temporal` | `light/{lens,temporal}` |
+| `environment` `screen_light` `motion_blur` | `light/*` of those names |
 | `indirect` (probes) | `light/probes` |
 | `vfx*` `particles` `effects` `volume*` `soft_half` `distortion` | `effects/{overlays,vfx_draw,vfx_library,vfx_slots,vfx_emit_gpu,vfx_sim_gpu,volumes,volume_noise,soft_targets}` |
 | `vfx_mesh` | `effects/pieces`, uploaded by `whole/debris` |
@@ -111,7 +115,7 @@ the plan of passes: `FramePlan`) and uploads, `encode` writes the passes down in
 
 - **A scene that is not drawn again.** Where a frame is the last one but for what the composite lays over it, the scene
   is kept (`KeptScene`). That is decided before the shadows are planned, or a shadow map would count as drawn that was
-  not, and never while the clouds are only half refreshed.
+  not, and never while the clouds are only half refreshed or what bounces on screen has not settled.
 - **Pictures read back** fail (`RenderFault`) where the device is lost or the driver refuses them: no black picture
   stands in for one. A still is counted and timed, but neither shown, glanced at nor snapped.
 - **Asking and compiling.** `core.has(pipe)` says whether the settings have a pass; `core.pipe(pipe)` compiles it if it

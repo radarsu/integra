@@ -16,6 +16,8 @@ priv struct FramePlan {
     occludes: bool = false
     focus: bool = false
     bloom: bool = false
+    /// The sun is where it throws shafts over the picture ([[shafts_over]]).
+    shafts: bool = false
     outlines: bool = false
     /// Nothing dims the air ([[SceneUniform.clear_surface]]).
     clear_surface: bool = false
@@ -25,8 +27,9 @@ priv struct FramePlan {
     laid_over: bool = false
     /// The scene's pass draws into the output itself: no composite.
     direct: bool = false
-    /// The scene is resolved into the history ([[Temporal]]).
+    /// The scene is resolved into the history ([[Temporal]]), and that picture sharpened on its way out.
     resolves: bool = false
+    sharpened: bool = false
     /// The picture is the one drawn last ([[KeptScene]]): only its composite is drawn.
     kept: bool = false
     views: ViewList = ViewList {}
@@ -71,12 +74,15 @@ fn Renderer.prepare(mut r: Renderer, frame: Frame, how: Drawing, jitter: ig.math
     r.profiler.mark("prepare post")
     let plan = FramePlan { resolves, outlines: frame.outlines }
     let depth_ready = r.targets.prepass.is_some() && r.core.has(.BoxPre)
-    let ao_ready = r.targets.ao.is_some() && r.core.has(.Ssao)
+    // (Gathered with the light on screen where that bounces.)
+    let gathers = r.light.screen.gathers_occlusion() && r.core.has(.ScreenGather)
+    let ao_ready = depth_ready && (gathers || (r.targets.ao.is_some() && r.core.has(.Ssao)))
     let shadows = r.light.shadows.drawn()
     let sun = xyz(r.scene.sun_dir)
     let occlusion = ao_ready && set.ambient_occlusion && lighting.ambient_occlusion > 0.0
     let contact = ao_ready && set.contact_shadows && shadows && r.core.caps.float
-    let scaled = r.targets.scaled.is_some() && !resolves
+    let scaled = if r.targets.scaled is .Some(made) { made.low.is_some() && !resolves } else { false }
+    plan.sharpened = resolves && r.targets.scaled.is_some() && r.core.has(.Upscale)
     let accumulating = how.still && r.targets.accumulation.is_some()
     let cut: f32 = if set.msaa && r.core.caps.msaa4 { 0.02 } else { 0.5 }
     r.scene.wind = vec4(frame.wind.x, frame.wind.y, frame.time, cut)
@@ -85,9 +91,32 @@ fn Renderer.prepare(mut r: Renderer, frame: Frame, how: Drawing, jitter: ig.math
     r.scene.look.y = on_or_off(contact)
     r.scene.look.z = frame.handover.from
     r.scene.look.w = frame.handover.to
-    write_grade(r.core, r.targets, frame, mut r.scene, mut r.post)
-    write_picture(mut r.post, frame, how, r.seen, scaled, accumulating, set.sharpen, r.transparent)
+    // What turns the dithers of the shadows and of the light on screen, which temporal anti-aliasing averages.
+    let turn: f32 = if resolves { r.light.temporal.turn().to_f32() } else { 0.0 }
+    r.scene.detail.x = SUN_TANGENT
+    r.scene.detail.z = on_or_off(set.surface_detail)
+    r.scene.detail.w = turn
+    write_grade(r.core, r.targets, frame, lit.view_proj, mut r.scene, mut r.post)
+    write_picture(mut r.post, frame, how, r.seen, scaled, plan.sharpened, accumulating, set, r.transparent)
     write_contact(mut r.post, shape, sun, contact, occlusion)
+    let seen = TemporalSeen {
+        view_proj: lit.view_proj, eye: camera.eye, forward: shape.forward, settings: set, switches: r.core.switches
+    }
+    if depth_ready && r.core.has(.ScreenPicture) {
+        r.light.screen.prepare(mut r.core, seen, .{
+            lens: ig.math.vec2(r.seen.projection.x.x, r.seen.projection.y.y), view: r.seen.view.view
+            occlusion: if occlusion { .Some(r.post.ao.z) } else { .None }, contact: r.post.contact
+            contact_fade: r.post.contact_fade, turn: turn / 8.0
+        }, how.still, mut r.scene)
+    } else {
+        r.light.screen.work = .None
+    }
+    r.light.lens.prepare(mut r.core, .{
+        auto: set.auto_exposure && frame.lens.exposure.auto, exposure: frame.lens.exposure, grade: r.post.a.x
+        saturation: r.post.grade.y, time: if how.still { .None } else { .Some(frame.time) }
+    })
+    r.post.local = r.light.lens.local_exposure(r.core)
+    plan.shafts = r.post.shafts.z > 0.0
     plan.occludes = occlusion || contact
     plan.focus = focus_of(r.core, r.targets, frame.lens).is_some()
     plan.bloom = blooms(r.core, lighting)
@@ -124,7 +153,10 @@ fn Renderer.prepare(mut r: Renderer, frame: Frame, how: Drawing, jitter: ig.math
             resolved: size.height.to_f32() * ig.math.powf(2.0, -r.seen.view.wind.w), time: frame.time
             cascades: plan.views.cascades, tagging: r.overlays.plan.tags, motion: resolves
         }
-        needs_depth: depth_ready && (plan.occludes || plan.focus || plan.collides), depth_ready
+        needs_depth: depth_ready && (
+            plan.occludes || r.light.screen.work.is_some() || plan.focus || plan.collides
+        )
+        depth_ready
         temporal: !how.still, rigid: r.light.shadows.rigid, ground
     })
     let shattered: [Shattered] = if frame.vfx is .Some(vfx) { vfx.shattered } else { [] }
@@ -150,17 +182,13 @@ fn Renderer.prepare(mut r: Renderer, frame: Frame, how: Drawing, jitter: ig.math
     } else {
         r.light.temporal.moved.forget()
     }
-    r.light.temporal.prepare(mut r.core, r.targets, .{
-        view_proj: lit.view_proj, eye: camera.eye, forward: shape.forward, settings: set, switches: r.core.switches
-    }, .{
+    r.light.temporal.prepare(mut r.core, r.targets, seen, .{
         jitter: r.seen.jitter, jittered: r.seen.view.view_proj, depth: ig.math.vec2(r.seen.view.wind.y, r.seen.view.wind.z)
     }, how.still)
+    let moving = if r.light.temporal.work is .Some(work) { work.moving } else { false }
+    r.light.blur.prepare(mut r.core, frame.time, moving, how.still)
     let seas = r.meshes.statics.draws_shading(.Water) || r.meshes.statics.draws_shading(.Fall)
     r.light.water.prepare(mut r.core, lighting.water, seas)
-    r.light.lens.prepare(mut r.core, .{
-        auto: set.auto_exposure && frame.lens.exposure.auto, exposure: frame.lens.exposure, grade: r.post.a.x
-        saturation: r.post.grade.y, time: if how.still { .None } else { .Some(frame.time) }
-    })
     r.plan = plan
     fill
 }
@@ -272,6 +300,8 @@ priv fn note_moved(mut moved: MovedModels, models: Models, instances: [ModelInst
 @derive(std.Default)
 priv struct KeptScene {
     there: bool = false
+    /// How often it was drawn.
+    drawn: u32 = 0
     revisions: [u64; 7] = [0; 7]
     meshes: Vec<MeshInstancesId> = []
     box_sets: Vec<BoxSetId> = []
@@ -282,8 +312,8 @@ priv struct KeptScene {
 /// Whether the picture of the last frame is this one's too (then only the composite and the interface are drawn);
 /// remembers this one. Not on the Flat path (what went straight to the output is gone) nor under temporal
 /// anti-aliasing (every frame's samples are its own), nor while there is more to draw of the same scene: clouds carried
-/// over from other views until every pixel of them was marched for this one, the map's ground until all of it in reach is
-/// baked.
+/// over from other views until every pixel of them was marched for this one, the light on screen until what bounces has
+/// settled ([[BOUNCE_SETTLES]]), the map's ground until all of it in reach is baked.
 fn Renderer.keeps(mut r: Renderer, frame: Frame, how: Drawing, resolves: bool) -> bool {
     let k = std.mem.take(mut r.kept)
     let was = k.there
@@ -297,11 +327,15 @@ fn Renderer.keeps(mut r: Renderer, frame: Frame, how: Drawing, resolves: bool) -
         && frame.blades.fields.is_empty() && frame.particles.is_empty() && frame.guides.indices.is_empty()
         && !frame.meshes.any({ batch => batch is .Transient { .. } })
     k.there = how.keeps && retained && !resolves && !r.core.settings.flat
-    let same = was && k.there && r.light.clouds.settled() && r.light.ground.settled() && k.revisions == revisions
-        && k.box_sets[..] == frame.box_sets && k.meshes.len() == frame.meshes.len()
+    let same = was && k.there && k.revisions == revisions && k.box_sets[..] == frame.box_sets
+        && k.meshes.len() == frame.meshes.len()
     if same {
         for i in 0..k.meshes.len() { if frame.meshes[i] != .Retained(k.meshes[i]) { same = false } }
     }
+    if !same { k.drawn = 0 }
+    let enough: u32 = if r.light.screen.work.is_some() { BOUNCE_SETTLES } else { 1 }
+    let kept = same && k.drawn >= enough && r.light.clouds.settled() && r.light.ground.settled()
+    if !kept { k.drawn += 1 }
     if k.there && !same {
         k.revisions = revisions
         refill(mut k.box_sets, frame.box_sets)
@@ -309,5 +343,5 @@ fn Renderer.keeps(mut r: Renderer, frame: Frame, how: Drawing, resolves: bool) -
         for batch in frame.meshes { if batch is .Retained(id) { k.meshes.push(id) } }
     }
     r.kept = k
-    same
+    kept
 }

@@ -533,7 +533,13 @@ fn a_resident_bc7_library_draws_as_one_uploaded_whole() {
 }
 
 fn glow_where_they_stand(label: &str, tweak: impl FnOnce(&mut crate::Settings)) {
-    let Some(mut renderer) = renderer(SIZE, tweak) else { return };
+    // (What glows lights the picture round it, by bloom and by the light on screen: off, so that
+    // what it leaves alone is seen.)
+    let alone = |s: &mut crate::Settings| {
+        tweak(s);
+        (s.bloom, s.bounce, s.surface_reflections) = (false, crate::ScreenDetail::Off, crate::ScreenDetail::Off);
+    };
+    let Some(mut renderer) = renderer(SIZE, alone) else { return };
     let (layers, books, ramps) = library_layers();
     let slices: Vec<&[u8]> = layers.iter().map(Vec::as_slice).collect();
     renderer.upload_vfx(&VfxLibrary { size: 64, layers: VfxLayers::Rgba8(&slices), books: &books, ramps: &ramps });

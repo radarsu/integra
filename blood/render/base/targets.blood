@@ -17,9 +17,25 @@ pub struct Prepass { color: Tex, depth: Tex }
 @derive(Copy)
 pub struct AoTargets { raw: Tex, blurred: Tex, sampling: ig.gpu.BindGroup, blurring: ig.gpu.BindGroup }
 
+/// The light on screen ([[ScreenLight]]), a texture array the scene reads in the place of the occlusion target, for
+/// its fragment stage has no sampled texture to spare: the occlusion, the prepass's depth and the contact shadows as
+/// without it, what light bounces, and the last frame's picture with its levels.
+@derive(Copy)
+pub struct ScreenLayers { array: Tex, occlusion: ig.gpu.TextureView, bounce: ig.gpu.TextureView, levels: u32 }
+
+/// Which layer the picture is.
+pub const PICTURE_LAYER: u32 = 2
+/// The most levels it keeps (fewer where it is small).
+priv const PICTURE_LEVELS: u32 = 6
+
 /// A level of bloom on the way down, and what its pass reads.
 @derive(Copy)
 pub struct BloomLevel { target: Tex, size: Size, reads: ig.gpu.BindGroup }
+
+/// The sun's shafts dragged out of bloom's second level, that level with them over it, what each pass reads, and what
+/// bloom's way up reads there instead.
+@derive(Copy)
+pub struct ShaftTargets { dragged: Tex, over: Tex, reads: [ig.gpu.BindGroup; 2], up: ig.gpu.BindGroup }
 
 /// A still image's frames added up: this frame's display colour, and the sum, written from one to the other.
 @derive(Copy)
@@ -35,10 +51,18 @@ pub struct Accumulation {
 @derive(Copy)
 pub struct FocusTargets { target: Tex, reads: ig.gpu.BindGroup, composite: ig.gpu.BindGroup }
 
-/// The pictures a render scale goes through, display-encoded: the composite at the scene's size with its
-/// upscale's group, and the upscaled one with the sharpening's.
+/// The pictures a render scale and the sharpening go through, display-encoded.
 @derive(Copy)
-pub struct Scaled { low: Tex, low_reads: ig.gpu.BindGroup, full: Tex, full_reads: ig.gpu.BindGroup }
+pub struct Scaled {
+    /// Under a render scale the composite, at the scene's size; none where the temporal resolve upscales.
+    low: Option<ScaledPicture>
+    /// The upscale, or the composite of a picture resolved temporally, at the output's size.
+    full: ScaledPicture
+}
+
+/// One of them, and what the pass after it reads.
+@derive(Copy)
+pub struct ScaledPicture { target: Tex, reads: ig.gpu.BindGroup }
 
 /// The world as it was before the interface went on, and the interface alone over nothing.
 @derive(Copy)
@@ -56,15 +80,18 @@ pub struct Targets {
     hdr: Tex
     prepass: Option<Prepass> = .None
     ao: Option<AoTargets> = .None
+    screen: Option<ScreenLayers> = .None
     bloom_down: Vec<BloomLevel>
     bloom_up: Vec<BloomLevel>
+    shafts: Option<ShaftTargets> = .None
     accumulation: Option<Accumulation> = .None
     focus: Option<FocusTargets> = .None
     scaled: Option<Scaled> = .None
     layers: Option<Layers> = .None
-    /// What the scene samples as ambient occlusion: a black texel nothing samples while there is none.
-    ao_view: ig.gpu.TextureView
-    /// Bloom as the composite adds it: the same texel while there is none.
+    /// What the scene samples as ambient occlusion, as the pipelines drawn with bind it: the light on screen's whole
+    /// array, or the occlusion alone. None: something with nothing in it ([[Core.scene_group]]).
+    ao_view: Option<ig.gpu.TextureView>
+    /// Bloom as the composite adds it: a black texel while there is none.
     bloom_view: ig.gpu.TextureView
     composite: ig.gpu.BindGroup
     /// The history resolves the scene (`temporal`): what follows reads that and not `hdr`.
@@ -135,10 +162,17 @@ pub fn Targets.new(mut core: Core, uniforms: Uniforms, output: Size) -> Targets 
     } else {
         .None
     }
+    let screen: Option<ScreenLayers> = .None
+    if key.screen && prepass.is_some() { screen = .Some(screen_layers(mut held, mut core, half)) }
     let ao: Option<AoTargets> = .None
-    if key.ao && prepass is .Some(pre) {
+    // (Where light bounces, the occlusion is gathered with it.)
+    if key.ao && !(key.bounce && screen.is_some()) && prepass is .Some(pre) {
         let raw = held.target(mut core, "ao raw", half, post)
-        let blurred = held.target(mut core, "ao", half, post)
+        let blurred = if screen is .Some(layers) {
+            Tex { texture: layers.array.texture, view: layers.occlusion }
+        } else {
+            held.target(mut core, "ao", half, post)
+        }
         ao = .Some(AoTargets {
             raw, blurred, sampling: post_group(mut held, mut core, uniforms, pre.color.view, pre.color.view)
             blurring: post_group(mut held, mut core, uniforms, raw.view, pre.color.view)
@@ -174,6 +208,21 @@ pub fn Targets.new(mut core: Core, uniforms: Uniforms, output: Size) -> Targets 
         nothing
     }
 
+    let shafts: Option<ShaftTargets> = .None
+    if s.sun_shafts() && bloom_up.len() > 2 {
+        let level = bloom_down[1]
+        let dragged = held.target(mut core, "sun shafts", level.size, post)
+        let over = held.target(mut core, "bloom with shafts", level.size, post)
+        shafts = .Some(ShaftTargets {
+            dragged, over
+            reads: [
+                post_group(mut held, mut core, uniforms, level.target.view, level.target.view)
+                post_group(mut held, mut core, uniforms, dragged.view, level.target.view)
+            ]
+            up: post_group(mut held, mut core, uniforms, bloom_up[2].target.view, over.view)
+        })
+    }
+
     // (Not on the Flat path, which has no float target: its stills are one sample.)
     let accumulation: Option<Accumulation> = .None
     if still && core.caps.float {
@@ -201,14 +250,13 @@ pub fn Targets.new(mut core: Core, uniforms: Uniforms, output: Size) -> Targets 
             composite: post_group(mut held, mut core, uniforms, target.view, bloom.view)
         })
     }
+    let sharpened = s.sharpen > 0.0
+    let upscaled = output != size && ((sharpened && !temporal) || still)
     let scaled: Option<Scaled> = .None
-    if output != size && ((s.sharpen > 0.0 && !temporal) || still) {
-        let low = held.target(mut core, "scaled composite", size, SCALED_FORMAT)
-        let full = held.target(mut core, "upscaled", output, SCALED_FORMAT)
-        scaled = .Some(Scaled {
-            low, low_reads: post_group(mut held, mut core, uniforms, low.view, low.view)
-            full, full_reads: post_group(mut held, mut core, uniforms, full.view, full.view)
-        })
+    if upscaled || (sharpened && temporal) {
+        let low: Option<ScaledPicture> = .None
+        if upscaled { low = .Some(scaled_picture(mut held, mut core, uniforms, "scaled composite", size)) }
+        scaled = .Some(Scaled { low, full: scaled_picture(mut held, mut core, uniforms, "upscaled", output) })
     }
     let layers: Option<Layers> = if core.image && s.layers {
         let to = ig.gpu.TextureUsage.COPY_DST
@@ -219,11 +267,36 @@ pub fn Targets.new(mut core: Core, uniforms: Uniforms, output: Size) -> Targets 
     } else {
         .None
     }
+    let ao_view: Option<ig.gpu.TextureView> = .None
+    if screen is .Some(layers) {
+        ao_view = .Some(if core.pipelines.variant().screen { layers.array.view } else { layers.occlusion })
+    } else if !core.pipelines.variant().screen && ao is .Some(ao) {
+        ao_view = .Some(ao.blurred.view)
+    }
     Targets {
-        size, output, samples, format, msaa, depth, hdr, prepass, ao, bloom_down, bloom_up, accumulation, focus, scaled
-        layers, ao_view: if ao is .Some(ao) { ao.blurred.view } else { nothing.view }, bloom_view: bloom.view
+        size, output, samples, format, msaa, depth, hdr, prepass, ao, screen, bloom_down, bloom_up, shafts, accumulation
+        focus, scaled, layers, ao_view, bloom_view: bloom.view
         composite: post_group(mut held, mut core, uniforms, hdr.view, bloom.view), temporal, held
     }
+}
+
+priv fn screen_layers(mut held: Held, mut core: Core, size: Size) -> ScreenLayers {
+    let levels = std.num.min(PICTURE_LEVELS, 32 - std.num.max(std.num.min(size.width, size.height), 1).leading_zeros())
+    let array = held.texture(mut core, .{
+        label: "screen light", width: size.width, height: size.height, layers: PICTURE_LAYER + 1, mips: levels
+        format: FLOAT_FORMAT, usage: ig.gpu.TextureUsage.RENDER_ATTACHMENT | ig.gpu.TextureUsage.TEXTURE_BINDING
+    })
+    ScreenLayers {
+        array, levels, occlusion: held.view(mut core, array.texture, .{ layers: .Some(1), mips: .Some(1) })
+        bounce: held.view(mut core, array.texture, .{ base_layer: 1, layers: .Some(1), mips: .Some(1) })
+    }
+}
+
+priv fn scaled_picture(
+    mut held: Held, mut core: Core, uniforms: Uniforms, label: str, size: Size,
+) -> ScaledPicture {
+    let target = held.target(mut core, label, size, SCALED_FORMAT)
+    ScaledPicture { target, reads: post_group(mut held, mut core, uniforms, target.view, target.view) }
 }
 
 /// Makes them anew for `output` and the settings and pipelines drawn with.
@@ -256,6 +329,9 @@ pub struct TargetKey {
     scaled: bool
     prepass: bool
     ao: bool
+    screen: bool
+    bounce: bool
+    motion_blur: bool
     bloom: bool
     shadows: bool
     temporal: bool
@@ -269,9 +345,9 @@ pub struct TargetKey {
 pub fn TargetKey.of(s: Settings) -> TargetKey {
     TargetKey {
         flat: s.flat, msaa: s.msaa, volumetrics: s.volumetrics, reflections: s.reflections, render_scale: s.render_scale
-        scaled: s.sharpen > 0.0 && !s.temporal
-        prepass: s.ambient_occlusion || s.contact_shadows || s.occlusion_culling
-        ao: s.ambient_occlusion || s.contact_shadows, bloom: s.bloom, shadows: s.shadows, temporal: s.temporal
+        scaled: s.sharpen > 0.0, prepass: s.screen_occlusion() || s.occlusion_culling, ao: s.screen_occlusion()
+        screen: s.screen_light(), bounce: s.bounce != .Off, motion_blur: s.motion_blur > 0.0, bloom: s.bloom
+        shadows: s.shadows, temporal: s.temporal
         distortion: s.distortion, vfx_resolution: s.vfx_resolution, volumes: s.vfx_volumes != .Off, tags: s.tags
         layers: s.layers
     }

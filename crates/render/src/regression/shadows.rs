@@ -326,14 +326,21 @@ fn cascades_cut_down_to_what_is_looked_up_draw_the_same_picture() {
 
 /// The edge of a shadow lying aslant over the map's texels fades alike all along it, and evenly across:
 /// the ground under a straight edge, seen from right above, so that a column of the picture is a
-/// line as far from the edge, and what light it lets by is that of the same picture without it. (Three by
+/// line as far from the edge, and what light it lets by is that of the same picture without it (neither
+/// through a tone curve, whose steep parts stretch what is uneven). (Three by
 /// three comparisons weighed without regard to where between texels the point lies made it a row of steps:
 /// 0.19 of the shadow's depth from one to the next.)
 #[test]
 fn a_straight_edge_casts_a_smooth_shadow() {
     const SIDE: usize = 192;
-    let settings =
-        Settings { shadows: true, cascades: 1, shadow_resolution: 256, image_samples: 1, ..all_off(Settings::default()) };
+    let settings = Settings {
+        shadows: true,
+        cascades: 1,
+        shadow_resolution: 256,
+        image_samples: 1,
+        tone_mapping: ToneMapping::Linear,
+        ..all_off(Settings::default())
+    };
     let Ok(mut renderer) = pollster::block_on(Renderer::headless(SIDE as u32, SIDE as u32, settings)) else {
         return eprintln!("skipped: no adapter");
     };

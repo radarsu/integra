@@ -264,7 +264,9 @@ pub(crate) async fn create_pipelines(
         b.full(&post_layout, module, fragment, format).await
     };
     let mut composite = HashMap::new();
-    let formats: Vec<_> = previous.map(|p| p.composite.keys().copied().collect()).unwrap_or_default();
+    // (What was composited to be sharpened goes with the sharpening.)
+    let kept = |format: &wgpu::TextureFormat| *format != SCALED_FORMAT || want.sharpened;
+    let formats: Vec<_> = previous.map(|p| p.composite.keys().copied().filter(kept).collect()).unwrap_or_default();
     for format in formats.into_iter().chain([format]) {
         if let std::collections::hash_map::Entry::Vacant(slot) = composite.entry(format) {
             slot.insert(CompositePipelines {
@@ -1727,11 +1729,16 @@ pub(crate) async fn create_pipelines(
         } else {
             None
         },
-        ssao: if want.ao { Some(full("fs_ssao", post_target).await) } else { None },
-        ao_blur: if want.ao { Some(full("fs_ao_blur", post_target).await) } else { None },
+        ssao: if want.ao && !want.bounce { Some(full("fs_ssao", post_target).await) } else { None },
+        ao_blur: if want.ao && !want.bounce { Some(full("fs_ao_blur", post_target).await) } else { None },
         bloom_first: if want.bloom { Some(full("fs_bloom_first", post_target).await) } else { None },
         bloom_down: if want.bloom { Some(full("fs_bloom_down", post_target).await) } else { None },
         bloom_up: if want.bloom { Some(full("fs_bloom_up", post_target).await) } else { None },
+        shafts: if want.shafts {
+            Some([full("fs_shafts", post_target).await, full("fs_shafts_over", post_target).await])
+        } else {
+            None
+        },
         accumulate: if want.image { Some(full("fs_accumulate", post_target).await) } else { None },
         copy: if want.image { Some(full("fs_copy", IMAGE_FORMAT).await) } else { None },
         copy_scaled: if want.image { Some(full("fs_copy", SCALED_FORMAT).await) } else { None },

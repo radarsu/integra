@@ -31,7 +31,9 @@ const CLOUD_FAR: f32 = 3.5;
 // Distance over which far clouds fade into the haze, metres.
 const CLOUD_HAZE: f32 = 14000.0;
 // How far billows push the amount of cloud (so a cloud's outline and top) out or in.
-const CLOUD_BILLOW: f32 = 0.55;
+const CLOUD_BILLOW: f32 = 1.05;
+// How much of its size each finer octave of billows keeps: heaps on heaps, as a cumulus is.
+const CLOUD_ROUGH: f32 = 0.6;
 
 // Value noise in -1..1, cheaper than `noise` (one hash per corner, cubic blend).
 fn cloud_noise(p: vec2<f32>) -> f32 {
@@ -162,7 +164,7 @@ fn cloud_billows(p: vec2<f32>, h: f32, rel: f32, octaves: i32, footprint: f32, n
     var sum = 0.0;
     var amplitude = 0.55;
     // The amplitude of the octaves still to come.
-    var rest = 0.55 * (1.0 - pow(0.55, f32(octaves))) / 0.45;
+    var rest = 0.55 * (1.0 - pow(CLOUD_ROUGH, f32(octaves))) / (1.0 - CLOUD_ROUGH);
     var frequency = 2.6;
     for (var i = 0; i < octaves; i = i + 1) {
         // Out of reach of `need` even if every octave left heaped as high as it can: stop (the
@@ -181,7 +183,7 @@ fn cloud_billows(p: vec2<f32>, h: f32, rel: f32, octaves: i32, footprint: f32, n
         let crease = sqrt(n * n + 0.01 + blur * blur);
         sum = sum + mix(0.5 * n, crease * 1.1 - 0.4, heap) * amplitude * fade;
         rest = rest - amplitude;
-        amplitude = amplitude * 0.55;
+        amplitude = amplitude * CLOUD_ROUGH;
         frequency = frequency * 2.2;
         q = vec3<f32>(0.8 * q.x - 0.6 * q.z, q.y, 0.6 * q.x + 0.8 * q.z) * 2.2
             + vec3<f32>(3.1, 1.7, -2.3);
@@ -248,9 +250,9 @@ fn cloud_light(d: vec3<f32>) -> CloudLight {
 fn cloud_scatter(light: CloudLight, optical: f32, up: f32, buried: f32) -> vec3<f32> {
     // Single scattering, and the light scattered on through the cloud (more evenly, reaching
     // deeper: even the thickest cloud's base glows a little, never leaden).
-    let single = exp(-optical) * light.phase.x;
-    let multiple = (exp(-optical * 0.35) * light.phase.y
-        + exp(-optical * 0.06) * light.phase.z * 0.5) * 3.4;
+    let single = exp(-optical) * light.phase.x * 1.25;
+    let multiple = (exp(-optical * 0.4) * light.phase.y
+        + exp(-optical * 0.09) * light.phase.z * 0.5) * 3.3;
     // Sky light: from above near the tops, from the ground below near the base, less deep
     // inside the column.
     let ambient = mix(light.sky_below * 1.6 + light.sky_above * 0.35, light.sky_above * 1.2, up)

@@ -1,6 +1,7 @@
 /// What the lens does to a frame's light: at `High` the eye meters the scene and adapts (exposure.wgsl), the look (the
-/// tone curve and the saturation) is baked into a table, bright light blooms, and a still may have a depth of field.
-/// The composite and bloom's first level read the first two (lens_high.wgsl).
+/// tone curve and the saturation) is baked into a table, each part of the picture may be exposed by its own light,
+/// bright light blooms with the sun's shafts through it, and a still may have a depth of field. The composite and
+/// bloom's first level read the first three (lens_high.wgsl).
 namespace ig.render
 
 /// The metering's histogram: from this many stops, over so many.
@@ -18,8 +19,22 @@ priv const LOOK_SIDE: u32 = 32
 /// The longest the eye adapts in a frame, seconds.
 priv const LONGEST_STEP: f32 = 0.25
 /// What blooms: from this brightness, softly from the knee below it.
-pub const BLOOM_THRESHOLD: f32 = 1.1
-pub const BLOOM_KNEE: f32 = 0.6
+pub const BLOOM_THRESHOLD: f32 = 0.95
+pub const BLOOM_KNEE: f32 = 0.7
+/// How strong the sun's shafts are in the clearest air, and how much stronger in a mist that glows with it.
+priv const SHAFTS_CLEAR: f32 = 0.017
+priv const SHAFTS_MIST: f32 = 0.072
+/// How far off the picture (screen heights) the sun may stand and still throw shafts into it.
+priv const SHAFTS_OFF: f32 = 0.45
+/// The bilateral grid of the scene's luminance (`Settings.local_exposure`): its tiles across and down, and its levels
+/// of brightness over the metering's span (two stops apart: the contrast within that is a surface's own, and kept).
+priv const LOCAL_ACROSS: u32 = 40
+priv const LOCAL_DOWN: u32 = 24
+priv const LOCAL_LEVELS: u32 = 8
+/// How far the shade is lifted towards the picture's mean, and what is bright held back, as shares of the stops between
+/// them.
+priv const LOCAL_SHADE: f32 = 0.42
+priv const LOCAL_BRIGHT: f32 = 0.22
 
 /// `Meter` in exposure.wgsl.
 @derive(Copy, ig.gpu.Packed)
@@ -58,7 +73,14 @@ pub struct EyeAndLook {
 }
 
 @derive(Copy)
-priv struct LensMaps { adapted: Tex, look: Tex, histogram: ig.gpu.Buffer }
+priv struct LensMaps {
+    adapted: Tex
+    look: Tex
+    /// Each part of the picture's own brightness; one texel where the settings expose it all alike.
+    grid: Tex
+    local: bool
+    histogram: ig.gpu.Buffer
+}
 
 pub fn EyeAndLook.new(mut core: Core) -> EyeAndLook {
     EyeAndLook { block: UniformBuffer.new(mut core, "meter", ig.gpu.Packed.size<MeterUniform>()) }
@@ -76,18 +98,24 @@ pub fn EyeAndLook.resize(mut e: EyeAndLook, mut core: Core, targets: Targets, te
         e.group = .None
         return
     }
-    let maps = e.maps ?? e.make_maps(mut core)
+    let local = core.settings.local_exposure && core.pipelines.want().local_exposure
+    let held = if e.maps is .Some(maps) { maps.local == local } else { false }
+    if !held {
+        e.held.release(mut core)
+        e.maps = .None
+    }
+    let maps = e.maps ?? e.make_maps(mut core, local)
     let metered: Vec<ig.gpu.TextureView> = [targets.hdr.view]
     if temporal.histories() is .Some(histories) { metered = [histories[0].view, histories[1].view] }
     for view in metered {
         e.meters.push(e.sized.group(mut core, "meter", .Meter, [
             view_at(0, view), buffer_at(1, maps.histogram), maps.adapted.at(2), buffer_at(3, e.block.buffer)
-            maps.look.at(4)
+            maps.look.at(4), maps.grid.at(5)
         ]))
     }
 }
 
-priv fn EyeAndLook.make_maps(mut e: EyeAndLook, mut core: Core) -> LensMaps {
+priv fn EyeAndLook.make_maps(mut e: EyeAndLook, mut core: Core, local: bool) -> LensMaps {
     let usage = ig.gpu.TextureUsage.STORAGE_BINDING | ig.gpu.TextureUsage.TEXTURE_BINDING
     let maps = LensMaps {
         adapted: e.held.texture(mut core, .{
@@ -97,8 +125,15 @@ priv fn EyeAndLook.make_maps(mut e: EyeAndLook, mut core: Core) -> LensMaps {
             label: "look table", width: LOOK_SIDE, height: LOOK_SIDE, layers: LOOK_SIDE, dimension: .D3
             format: FLOAT_FORMAT, usage
         })
+        grid: e.held.texture(mut core, .{
+            label: "luminance grid", width: if local { LOCAL_ACROSS } else { 1 }
+            height: if local { LOCAL_DOWN } else { 1 }
+            layers: if local { LOCAL_LEVELS } else { 1 }, dimension: .D3, format: FLOAT_FORMAT, usage
+        })
+        local
+        // The bins, then the correction, whether it was metered and the mean it was at.
         histogram: e.held.buffer(core.gpu.create_buffer(.{
-            label: "exposure histogram", size: (64 + 2) * 4, usage: ig.gpu.BufferUsage.STORAGE
+            label: "exposure histogram", size: (64 + 3) * 4, usage: ig.gpu.BufferUsage.STORAGE
         }))
     }
     write_unadapted(mut core, maps.adapted.texture)
@@ -106,7 +141,9 @@ priv fn EyeAndLook.make_maps(mut e: EyeAndLook, mut core: Core) -> LensMaps {
     e.baked = .None
     e.last = .None
     e.maps = .Some(maps)
-    e.group = .Some(e.held.group(mut core, "lens", .Lens, [maps.adapted.at(0), maps.look.at(1)]))
+    e.group = .Some(e.held.group(mut core, "lens", .Lens, [
+        maps.adapted.at(0), maps.look.at(1), maps.grid.at(2)
+    ]))
     maps
 }
 
@@ -147,7 +184,7 @@ pub fn EyeAndLook.encode(
     mut e: EyeAndLook, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets,
     into: Option<u64>,
 ) {
-    if e.maps is .None { return }
+    let maps = e.maps ?? return
     let group = e.meters[into ?? 0]
     if e.bake {
         let kernel = core.kernel(.LensLook)
@@ -168,9 +205,36 @@ pub fn EyeAndLook.encode(
         pass.dispatch(div_up(div_up(size.width, METER_STRIDE), 16), div_up(div_up(size.height, METER_STRIDE), 16))
         pass.set_pipeline(adapt)
         pass.dispatch(1)
+        if maps.local {
+            pass.set_pipeline(core.kernel(.LensLocal))
+            pass.dispatch(LOCAL_ACROSS, LOCAL_DOWN)
+        }
         pass.end(mut encoder)
     }
 }
+
+/// `PostUniform.local` for the frame: with the metering, or not at all.
+pub fn EyeAndLook.local_exposure(e: EyeAndLook, core: Core) -> ig.math.Vec4 {
+    let maps = e.maps ?? return ig.math.Vec4 {}
+    if !maps.local || !e.meter || core.settings.tone_mapping != .AgX { return ig.math.Vec4 {} }
+    vec4(LOCAL_SHADE, LOCAL_BRIGHT, METER_FLOOR, METER_SPAN)
+}
+
+/// The sun's shafts over a picture of the shape `aspect` seen by `view_proj` from `eye` (post.wgsl `fs_shafts`): where
+/// the sun is on it (uv), how strong they are and the shape. Strength 0: none, the sun behind the camera or too far off
+/// the picture, or the moon.
+pub fn shafts_over(view_proj: ig.math.Mat4, eye: ig.math.Vec3, lighting: Lighting, aspect: f32) -> ig.math.Vec4 {
+    let at = view_proj.transform(extended(eye.add(lighting.sun.direction.normalize_or_zero()), 1.0))
+    if at.w <= 0.001 || lighting.sun.intensity <= 0.0 { return ig.math.Vec4 {} }
+    let u = at.x / at.w * 0.5 + 0.5
+    let v = 0.5 - at.y / at.w * 0.5
+    let off = off_picture(u).max(off_picture(v) / aspect.max(0.001)) * aspect
+    let fade = (1.0 - off / SHAFTS_OFF).clamp(0.0, 1.0)
+    let clear = SHAFTS_CLEAR + SHAFTS_MIST * lighting.fog.sun_glow
+    vec4(u, v, clear * (1.0 - lighting.grade.night) * fade * fade, aspect)
+}
+
+priv fn off_picture(x: f32) -> f32 { (x - x.clamp(0.0, 1.0)).abs() }
 
 pub fn EyeAndLook.walk(e: EyeAndLook, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
     e.held.walk(mut walk, gpu, .Tables)
@@ -178,10 +242,11 @@ pub fn EyeAndLook.walk(e: EyeAndLook, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
 }
 
 /// The scene's bright light spread out level by level and brought back up: `first` is what the first level reads
-/// (`Targets.bloom_down`'s own, or the resolved picture's).
+/// (`Targets.bloom_down`'s own, or the resolved picture's). With `shafts` the sun's are laid over the second level on
+/// the way up from it.
 pub fn encode_bloom(
     mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets,
-    lens: Option<ig.gpu.BindGroup>, first: Option<ig.gpu.BindGroup>,
+    lens: Option<ig.gpu.BindGroup>, first: Option<ig.gpu.BindGroup>, shafts: bool,
 ) {
     for i in 0..targets.bloom_down.len() {
         let level = targets.bloom_down[i]
@@ -190,8 +255,16 @@ pub fn encode_bloom(
         post_pass(mut encoder, mut profiler, "bloom down", level.target.view, pipe, reads, lens)
     }
     for back in 0..targets.bloom_up.len() {
-        let level = targets.bloom_up[targets.bloom_up.len() - 1 - back]
-        post_pass(mut encoder, mut profiler, "bloom up", level.target.view, core.pipe(.BloomUp), level.reads, lens)
+        let i = targets.bloom_up.len() - 1 - back
+        let level = targets.bloom_up[i]
+        let reads = level.reads
+        if shafts && i == 1 && targets.shafts is .Some(s) {
+            let drag = core.pipe(.Shafts)
+            post_pass(mut encoder, mut profiler, "sun shafts", s.dragged.view, drag, s.reads[0], lens)
+            post_pass(mut encoder, mut profiler, "sun shafts", s.over.view, core.pipe(.ShaftsOver), s.reads[1], lens)
+            reads = s.up
+        }
+        post_pass(mut encoder, mut profiler, "bloom up", level.target.view, core.pipe(.BloomUp), reads, lens)
     }
 }
 

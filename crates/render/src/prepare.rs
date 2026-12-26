@@ -58,6 +58,8 @@ pub(crate) struct Plan {
     /// Per cascade, the texels of its tile this frame looks up (`shadow::Receivers`).
     pub(crate) receivers: Vec<[u32; 4]>,
     pub(crate) bloom: bool,
+    /// The sun is where it throws shafts over the picture (`post::shafts`).
+    pub(crate) shafts: bool,
     pub(crate) outlines: bool,
     pub(crate) clear_sky: bool,
     /// The HDR clear replaces a spatially constant sky.
@@ -95,6 +97,12 @@ pub(crate) struct Plan {
     /// The scene resolved into the history at the output's size (`temporal`): what the eye, bloom
     /// and the composite read.
     pub(crate) temporal: Option<temporal::TemporalWork>,
+    /// The light on screen (screen_light.rs): gathered from the last picture where light bounces,
+    /// this frame's kept for the next.
+    pub(crate) screen: Option<screen_light::ScreenWork>,
+    /// The resolved picture is blurred along its motion (motion_blur.rs), which bloom and the
+    /// composite then read.
+    pub(crate) blurred: bool,
 }
 
 /// Exact dependencies of an unchanged retained scene. Time is included in the uniforms;
@@ -167,14 +175,17 @@ impl Renderer {
     /// it drew straight to the output is gone), nor under temporal anti-aliasing (`temporal`: its
     /// samples move every frame), nor while there is more to draw of the same scene: `clouds`
     /// carried over from the frames before until every pixel of them was marched for it
-    /// (clouds.rs), the map's ground until all of it in reach is baked (`ground_cache`).
-    fn keeps(&mut self, frame: &Frame, clouds: bool, temporal: bool) -> bool {
+    /// (clouds.rs), the light on `screen` until what bounces has settled (screen_light.rs), the
+    /// map's ground until all of it in reach is baked (`ground_cache`).
+    fn keeps(&mut self, frame: &Frame, clouds: bool, screen: bool, temporal: bool) -> bool {
         let key = self.scene_key(frame);
         let drawn = match (&key, &self.scene_key) {
             (Some(key), Some((last, drawn))) if key == last => *drawn,
             _ => 0,
         };
-        let enough = if clouds { clouds::CYCLE } else { 1 };
+        let enough = [(clouds, clouds::CYCLE), (screen, screen_light::SETTLES)]
+            .into_iter()
+            .fold(1, |enough, (on, frames)| if on { enough.max(frames) } else { enough });
         let baked = self.ground_cache.as_ref().is_none_or(ground_cache::GroundCache::settled);
         let kept = drawn >= enough && baked && !self.pipelines.want.flat && !temporal;
         self.scene_key = key.map(|key| (key, if kept { drawn } else { drawn.saturating_add(1) }));
@@ -395,16 +406,60 @@ impl Renderer {
         if panorama.is_some() {
             scene.air[0][0] = -1.0; // sky_view_map holds a panorama instead of the atmosphere's sky view.
         }
-        let air_plan = match &mut self.air {
-            Some(tables) if drawn => tables.plan(lighting, camera.eye[1], volume),
-            _ => air::AirPlan::default(),
+        // (An inset has the world's tables and none of its environment: `inset_settings`.)
+        let mapped = self.settings.environment;
+        let (air_plan, levels) = match &mut self.air {
+            Some(tables) => (
+                tables.plan(lighting, camera.eye, volume, still, mapped),
+                if mapped { tables.environment_levels() } else { 0 },
+            ),
+            None => (air::AirPlan::default(), 0),
         };
-        // Ambient occlusion and contact shadows once their targets and pipelines are there.
-        let ao_ready = self.targets.ao.is_some() && self.pipelines.ssao.is_some();
+        // What turns the dithers of the shadows and of the light on screen, which temporal
+        // anti-aliasing averages: 1 to 8, 0 without it.
+        let turn = match &self.targets.temporal {
+            Some(targets) if temporal_on => targets.turn(),
+            _ => 0,
+        };
+        scene.detail =
+            [SUN_TANGENT, levels as f32, if self.settings.surface_detail { 1.0 } else { 0.0 }, turn as f32];
+        // The prepass, for whatever reads it, once its targets and pipelines are there.
+        let depth_ready = self.targets.prepass.is_some() && self.pipelines.box_pre.is_some();
+        // Ambient occlusion and contact shadows once their targets and pipelines are there: gathered
+        // with the light on screen where that bounces.
+        let gathers = self.targets.screen.as_ref().is_some_and(screen_light::ScreenTargets::gathers);
+        let ao_ready = depth_ready && (gathers || (self.targets.ao.is_some() && self.pipelines.ssao.is_some()));
         let ambient_occlusion = ao_ready && self.settings.ambient_occlusion && lighting.ambient_occlusion > 0.0;
         // Contact shadows where the sun casts them (and the scene has float targets for them).
         let contact_shadows = ao_ready && self.settings.contact_shadows && shadows && self.caps.float;
         scene.look[1] = if contact_shadows { 1.0 } else { 0.0 };
+        scene.ground_water = [lighting.puddles.clamp(0.0, 1.0), 0.0, 0.0, 0.0];
+        let contact =
+            if contact_shadows { [dot(sun, right), dot(sun, up), -dot(sun, forward), CONTACT_LENGTH] } else { [0.0; 4] };
+        let contact_fade =
+            [CONTACT_FADE[0], CONTACT_FADE[1], CONTACT_THICKNESS, if ambient_occlusion { 1.0 } else { 0.0 }];
+        // The light on screen: what bounces and what surfaces mirror, from the last picture.
+        let radius = lighting.occlusion_radius.max(0.01);
+        let on_screen = match &mut self.targets.screen {
+            Some(targets) if depth_ready => Some(targets.plan(
+                &self.queue,
+                temporal::Seen { view_proj, eye: camera.eye, forward, settings: self.settings },
+                screen_light::Gathering {
+                    lens: [projection.0[0][0], projection.0[1][1]],
+                    view,
+                    occlusion: ambient_occlusion.then_some(radius),
+                    contact,
+                    contact_fade,
+                    bounce: self.settings.bounce,
+                    turn: turn as f32 / 8.0,
+                },
+                still,
+            )),
+            _ => None,
+        };
+        if let Some(work) = &on_screen {
+            (scene.previous, scene.screen) = work.uniform(&self.settings);
+        }
         scene.params = [
             if ambient_occlusion { 1.0 } else { 0.0 },
             lighting.ambient_occlusion.clamp(0.0, 1.0),
@@ -477,21 +532,22 @@ impl Renderer {
         let bloom = self.settings.bloom && grade.bloom > 0.0;
         let balance = lighting::white_balance(grade.temperature, grade.tint);
         // (Resolved temporally, the picture is at the output's size already.)
-        let scaled = self.targets.scaled.is_some() && !temporal_on;
+        let scaled = !temporal_on && self.targets.scaled.as_ref().is_some_and(|s| s.low.is_some());
+        let sharpened = temporal_on && self.sharpens();
         let accumulating = still && self.targets.accumulation.is_some();
-        // Under a render scale the composite goes into the display-encoded picture upscaled;
-        // jittered samples of a still accumulate linear light, and their copy goes there.
-        let composite_encodes = if scaled && !accumulating { true } else { encode_srgb };
+        // Under a render scale the composite goes into the display-encoded picture upscaled, as it
+        // does to be sharpened; jittered samples of a still accumulate linear light, and their copy
+        // goes there.
+        let composite_encodes = if (scaled && !accumulating) || sharpened { true } else { encode_srgb };
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         let focus = frame.lens.focus.filter(|f| f.aperture > 0.0 && f.distance > 0.0 && f.distance.is_finite());
         let dof = focus.is_some() && self.targets.dof.is_some() && self.caps.float;
-        // The prepass, for whatever reads it, once its targets and pipelines are there.
-        let depth_ready = self.targets.prepass.is_some() && self.pipelines.box_pre.is_some();
         let collision_depth = depth_ready
             && self.settings.vfx_compute
             && self.pipelines.vfx_compute.is_some()
             && frame.vfx.sim.layers.iter().any(|layer| layer.depth != 0);
-        let needs_depth = depth_ready && (ambient_occlusion || contact_shadows || dof || collision_depth);
+        let needs_depth =
+            depth_ready && (ambient_occlusion || contact_shadows || on_screen.is_some() || dof || collision_depth);
         let exposure = 2f32.powf(grade.exposure);
         let flat = self.pipelines.want.flat;
         scene.display = [exposure, grade.contrast.max(0.1), grade.saturation.max(0.0), 0.0];
@@ -509,7 +565,19 @@ impl Renderer {
             )
         });
         let (edge, edge_tint) = frame.edge.uniform();
+        // What the shafts add is laid over a level of bloom: over its share of the picture.
+        let levels = self.targets.bloom_down.len() as f32;
+        let mut shafts = match &self.targets.shafts {
+            Some(_) if bloom && sky.sun_disc => post::shafts(&view_proj, camera.eye, lighting, aspect),
+            _ => [0.0; 4],
+        };
+        shafts[2] *= levels / grade.bloom.clamp(1e-3, 1.0);
+        // (Metered by the lens as the eye adapts: with the rest of it, or not at all.)
+        let local = self.settings.local_exposure
+            && lens.is_some_and(|work| work.meter)
+            && self.settings.tone_mapping == ToneMapping::AgX;
         let mut post = PostUniform {
+            local: if local { post::LOCAL_EXPOSURE } else { [0.0; 4] },
             lens: [
                 post::BLOOM_THRESHOLD,
                 post::BLOOM_KNEE,
@@ -522,10 +590,10 @@ impl Renderer {
                 grade.contrast.max(0.1),
                 grade.saturation.max(0.0),
                 grade.vignette.max(0.0),
-                self.targets.bloom_down.len() as f32,
+                levels,
             ],
             balance: scene.balance,
-            ao: [projection.0[0][0], projection.0[1][1], lighting.occlusion_radius.max(0.01), 0.0],
+            ao: [projection.0[0][0], projection.0[1][1], radius, 0.0],
             speed: [
                 frame.speed.amount.clamp(0.0, 1.0),
                 frame.speed.focus[0],
@@ -533,7 +601,7 @@ impl Renderer {
                 frame.speed.lines.clamp(0.0, 1.0),
             ],
             rush: [frame.speed.flash.clamp(0.0, 1.0), frame.time, frame.speed.keep[0], frame.speed.keep[1]],
-            tint: [frame.speed.tint[0], frame.speed.tint[1], frame.speed.tint[2], 0.0],
+            tint: [frame.speed.tint[0], frame.speed.tint[1], frame.speed.tint[2], self.settings.grain],
             engulf: [
                 frame.engulf.tint[0].max(0.0),
                 frame.engulf.tint[1].max(0.0),
@@ -552,13 +620,10 @@ impl Renderer {
             impact_chroma: [0.0; 4],
             edge,
             edge_tint,
-            contact: if contact_shadows {
-                [dot(sun, right), dot(sun, up), -dot(sun, forward), CONTACT_LENGTH]
-            } else {
-                [0.0; 4]
-            },
+            contact,
             dim: lighting::night_dim(grade),
-            contact_fade: [CONTACT_FADE[0], CONTACT_FADE[1], CONTACT_THICKNESS, flag(ambient_occlusion)],
+            shafts,
+            contact_fade,
         };
         for (i, impact) in frame.impacts.iter().enumerate() {
             let (place, look, chroma) = impact.uniform();
@@ -883,7 +948,7 @@ impl Renderer {
         }
         self.profiler.mark("prepare shadow plan");
         // (Of a scene kept no shadow map is drawn: what each tile holds stays as it was.)
-        let kept = self.keeps(frame, clouds.is_some(), temporal_on);
+        let kept = self.keeps(frame, clouds.is_some(), on_screen.is_some(), temporal_on);
         let shadow_work = match kept {
             true => shadow_cache::ShadowWork::default(),
             false => self.plan_shadows(&cascades, &moving, &hero_lists, still),
@@ -907,6 +972,10 @@ impl Renderer {
                 velocities,
             )),
             _ => None,
+        };
+        let blurred = match (&mut self.targets.blur, &temporal) {
+            (Some((blur, _)), Some(work)) => blur.plan(&self.queue, self.settings.motion_blur, frame.time, work.moving),
+            _ => false,
         };
         let water = match (&self.water, &self.targets.water, &self.pipelines.water_screen) {
             (Some(passes), Some(target), Some(_))
@@ -951,6 +1020,7 @@ impl Renderer {
             shadow_work,
             receivers,
             bloom,
+            shafts: shafts[2] > 0.0,
             outlines: frame.outlines,
             clear_sky: scene.clouds[0] <= 0.0,
             background,
@@ -967,11 +1037,19 @@ impl Renderer {
             transparent: self.transparent,
             kept,
             temporal,
+            screen: on_screen,
+            blurred,
             shelter: shelter_list,
             rain: self.weather_count(weather.counts().0),
             snow: self.weather_count(weather.counts().1),
             air: air_plan,
         }
+    }
+
+    /// Whether a picture resolved temporally is sharpened on its way out, its targets and pipelines
+    /// there for it.
+    pub(crate) fn sharpens(&self) -> bool {
+        self.targets.scaled.is_some() && self.pipelines.upscale.is_some()
     }
 
     /// The share of `count` rain streaks or snowflakes the settings draw, none without the

@@ -1,0 +1,161 @@
+/// The sky's environment map (`Settings.environment`, `High`; environment.wgsl): image-based light for what surfaces
+/// reflect.
+///
+/// What the sky shows, whatever it is drawn from (the atmosphere's tables, a panorama, the gradient sky) and with its
+/// clouds, is captured in HDR into the first of `ENVIRONMENT_LEVELS` layers, equirectangular; each layer after it is
+/// the one before gathered over a GGX lobe, so layer `k` is the sky as a surface of roughness
+/// `k / (ENVIRONMENT_LEVELS - 1)` reflects it. A surface samples the two layers either side of its roughness. Where
+/// something on screen is in the way of the reflection, its ray finds that first (`screen_light.blood`).
+///
+/// A frame redoes one layer, going round them as the clouds drift and the sun moves; all of them at once where there is
+/// nothing to go on from (the first frame, a still, a cut) or the sky changed at once (another place, a flash's end).
+///
+/// The layers share a texture array with the air's transmittance table (`air.blood`), whose size they take: the scene's
+/// group 0 has no room for another texture.
+namespace ig.render
+
+/// The map's layers: the sky as it is, then for rougher and rougher surfaces, evenly spaced to a roughness of 1.
+pub const ENVIRONMENT_LEVELS: u32 = 6
+/// Between the lobes' blocks: the offset alignment of a uniform.
+priv const LOBE_STRIDE: u64 = 256
+/// How far a light may turn (the cosine) and how much the sky's colours may change (their share) from the frame the
+/// map was begun for, before all of it is redone at once.
+priv const SKY_TURNED: f32 = 0.996
+priv const SKY_CHANGED: f32 = 0.25
+
+/// What of the map a frame redoes: all, or one layer.
+@derive(Copy, Eq, Show)
+pub enum Refresh { All, Step(u32) }
+
+/// What the sky is as the map is begun.
+@derive(Copy, Eq)
+pub struct EnvironmentKey {
+    sun: ig.math.Vec3
+    zenith: ig.math.Vec3
+    horizon: ig.math.Vec3
+    clouds: f32
+    panorama: bool
+}
+
+pub fn EnvironmentKey.of(lighting: Lighting, panorama: bool) -> EnvironmentKey {
+    let sky = lighting.sky
+    EnvironmentKey {
+        sun: lighting.sun.direction.normalize_or_zero(), zenith: sky.zenith, horizon: sky.horizon
+        clouds: sky.clouds.coverage, panorama
+    }
+}
+
+/// Whether `next` is another sky, not this one a moment later.
+pub fn EnvironmentKey.jumps(k: EnvironmentKey, next: EnvironmentKey) -> bool {
+    k.panorama != next.panorama || k.sun.dot(next.sun) < SKY_TURNED || sky_differs(k.zenith, next.zenith)
+        || sky_differs(k.horizon, next.horizon) || (k.clouds - next.clouds).abs() > SKY_CHANGED
+}
+
+priv fn sky_differs(a: ig.math.Vec3, b: ig.math.Vec3) -> bool {
+    channel_differs(a.x, b.x) || channel_differs(a.y, b.y) || channel_differs(a.z, b.z)
+}
+
+priv fn channel_differs(a: f32, b: f32) -> bool { (a - b).abs() > SKY_CHANGED * a.abs().max(b.abs()).max(0.0001) }
+
+/// The lobe (GGX alpha) that takes the layer before `level` to `level`: what the two roughnesses' own differ by, their
+/// widths adding as squares.
+pub fn environment_lobe(level: u32) -> f32 {
+    let wide = level_alpha(level)
+    let narrow = level_alpha(level - 1)
+    (wide * wide - narrow * narrow).max(0.0).sqrt()
+}
+
+/// The GGX alpha of the roughness `level` is for.
+pub fn level_alpha(level: u32) -> f32 {
+    let roughness = level.to_f32() / (ENVIRONMENT_LEVELS - 1).to_f32()
+    roughness * roughness
+}
+
+/// The map's passes, and what it was last made for.
+pub struct Environment {
+    priv gpu: Option<EnvironmentGpu> = .None
+    priv begun: Option<EnvironmentKey> = .None
+    /// Where the last frame's camera stood.
+    priv eye: Option<ig.math.Vec3> = .None
+    priv next: u32 = 0
+}
+
+/// Writes the first layer; layer `k + 1` from layer `k`.
+@derive(Copy)
+priv struct EnvironmentGpu { size: Size, capturing: ig.gpu.BindGroup, gathering: [ig.gpu.BindGroup; 5] }
+
+/// The map in `maps`, after its first layer, each `size`; `sampler` goes round the azimuth. What it makes is `held`'s.
+pub fn Environment.new(
+    mut core: Core, mut held: Held, maps: ig.gpu.Texture, size: Size, sampler: ig.gpu.Sampler,
+) -> Environment {
+    let lobes = held.buffer(core.gpu.create_buffer(.{
+        label: "environment lobes", size: LOBE_STRIDE * (ENVIRONMENT_LEVELS - 1).to_u64()
+        usage: ig.gpu.BufferUsage.UNIFORM | ig.gpu.BufferUsage.COPY_DST
+    }))
+    let from = held.view(mut core, maps, .{ dimension: .Some(.D2), base_layer: 1, layers: .Some(1) })
+    let capturing = held.group(mut core, "environment capture", .SkyCapture, [view_at(2, from)])
+    let gathering: [ig.gpu.BindGroup; 5] = [capturing; 5]
+    for level: u32 in 1..ENVIRONMENT_LEVELS {
+        let at = (level - 1).to_u64()
+        core.write(lobes, LOBE_STRIDE * at, [environment_lobe(level), 0.0, 0.0, 0.0])
+        let into = held.view(mut core, maps, .{ dimension: .Some(.D2), base_layer: 1 + level, layers: .Some(1) })
+        gathering[at] = held.group(mut core, "environment filter", .SkyFilter, [
+            sampler_of(0, sampler), view_at(1, from), view_at(2, into)
+            .{ binding: 3, resource: lobes.range(LOBE_STRIDE * at, 16) }
+        ])
+        from = into
+    }
+    Environment { gpu: .Some(EnvironmentGpu { size, capturing, gathering }) }
+}
+
+/// The layers the scene reads (0: there is no map).
+pub fn Environment.levels(e: Environment) -> u32 { if e.gpu is .Some(_) { ENVIRONMENT_LEVELS } else { 0 } }
+
+/// The next frame has no map to go on from.
+pub fn Environment.forget(mut e: Environment) { e.begun = .None }
+
+/// What this frame redoes for a sky of `key` seen from `eye`, remembered as done; all of it for a `still`, which must
+/// not depend on the frames before it.
+pub fn Environment.decide(mut e: Environment, key: EnvironmentKey, eye: ig.math.Vec3, still: bool) -> Refresh {
+    // A jump of the camera (another place, under other clouds) is a cut, as it is to the history.
+    let jumped = still
+    if e.eye is .Some(last) { if stepped_away(last, eye) { jumped = true } } else { jumped = true }
+    if e.begun is .Some(begun) { if begun.jumps(key) { jumped = true } } else { jumped = true }
+    e.eye = .Some(eye)
+    if jumped {
+        e.begun = .Some(key)
+        e.next = 0
+        return .All
+    }
+    let step = e.next
+    if step == 0 { e.begun = .Some(key) }
+    e.next = (step + 1) % ENVIRONMENT_LEVELS
+    .Step(step)
+}
+
+/// Redoes what `refresh` says, the sky read through `sky` (`Group.Skylight`).
+pub fn Environment.encode(
+    e: Environment, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, refresh: Refresh,
+    sky: ig.gpu.BindGroup,
+) {
+    let gpu = e.gpu ?? return
+    let first: u32 = 0
+    let end = ENVIRONMENT_LEVELS
+    if refresh is .Step(step) {
+        first = step
+        end = step + 1
+    }
+    let pass = encoder.compute_pass(.{ label: "environment", timestamps: profiler.pass("environment") })
+    for step: u32 in first..end {
+        if step == 0 {
+            pass.set_pipeline(core.kernel(.SkyCapture))
+            pass.set_bind_group(0, sky)
+            pass.set_bind_group(1, gpu.capturing)
+        } else {
+            pass.set_pipeline(core.kernel(.SkyFilter))
+            pass.set_bind_group(1, gpu.gathering[(step - 1).to_u64()])
+        }
+        pass.dispatch(div_up(gpu.size.width, AIR_GROUP), div_up(gpu.size.height, AIR_GROUP))
+    }
+    pass.end(mut encoder)
+}

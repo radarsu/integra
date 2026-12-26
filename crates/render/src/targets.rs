@@ -18,6 +18,9 @@ pub(crate) struct Targets {
     pub(crate) prepass: Option<(Tex, wgpu::TextureView)>,
     /// Ambient occlusion (and contact shadows): each pixel's own slice of it and the blur over them, with their groups.
     pub(crate) ao: Option<AoTargets>,
+    /// The light on screen, while [`Settings::bounce`] or [`Settings::surface_reflections`] is on
+    /// (screen_light.rs): the array the occlusion is then a layer of.
+    pub(crate) screen: Option<crate::screen_light::ScreenTargets>,
     pub(crate) bloom_down: Vec<Tex>,
     pub(crate) bloom_up: Vec<Tex>,
     /// Still images: this frame's display colour, and the running sum (ping-pong).
@@ -28,6 +31,9 @@ pub(crate) struct Targets {
     pub(crate) ao_view: wgpu::TextureView,
     /// The atmosphere's volume and the bind groups its passes read the frame with (`High`).
     pub(crate) air: Option<air::FrameAir>,
+    /// Bloom's second level with the sun shafts over it, while they are drawn
+    /// (`Settings::sun_shafts`).
+    pub(crate) shafts: Option<ShaftTargets>,
     pub(crate) bloom_down_groups: Vec<wgpu::BindGroup>,
     pub(crate) bloom_up_groups: Vec<wgpu::BindGroup>,
     pub(crate) composite_group: wgpu::BindGroup,
@@ -49,6 +55,9 @@ pub(crate) struct Targets {
     /// on (temporal.rs): made anew with the rest, so no history survives a resize or a change of
     /// settings.
     pub(crate) temporal: Option<crate::temporal::TemporalTargets>,
+    /// The resolved picture blurred along its motion, while [`Settings::motion_blur`] is on
+    /// (motion_blur.rs), with what bloom's first level and the composite read of it.
+    pub(crate) blur: Option<(crate::motion_blur::BlurTargets, [wgpu::BindGroup; 2])>,
     /// The scene's copy the distortions read, while [`Settings::distortion`] is on (distortion.rs).
     pub(crate) distortion: Option<crate::distortion::DistortionTarget>,
     /// The soft sprites drawn at half resolution and their depth, while
@@ -69,17 +78,30 @@ pub(crate) struct Targets {
 
 pub(crate) struct AoTargets {
     pub(crate) raw: Tex,
-    pub(crate) ao: Tex,
+    /// The blurred result: a target of its own, or a layer of the light on screen's.
+    pub(crate) ao: wgpu::TextureView,
+    own: Option<wgpu::Texture>,
     pub(crate) ssao_group: wgpu::BindGroup,
     pub(crate) blur_group: wgpu::BindGroup,
 }
 
-/// The pictures a render scale goes through, display-encoded.
+/// The sun shafts' (post.wgsl).
+pub(crate) struct ShaftTargets {
+    /// The first pass's, then bloom's second level with the shafts over it.
+    pub(crate) dragged: Tex,
+    pub(crate) over: Tex,
+    /// What each of the two passes reads, and what bloom's way up reads at that level instead.
+    pub(crate) groups: [wgpu::BindGroup; 2],
+    pub(crate) up_group: wgpu::BindGroup,
+}
+
+/// The pictures a render scale and the sharpen go through, display-encoded.
 pub(crate) struct Scaled {
-    /// The composite, at the scene's size, and its group for the upscale.
-    pub(crate) low: Tex,
-    pub(crate) low_group: wgpu::BindGroup,
-    /// The upscale, at the output's size, and its group for the sharpen.
+    /// Under a render scale the composite, at the scene's size, and its group for the upscale (none
+    /// where the temporal resolve upscales, or the sizes are the same).
+    pub(crate) low: Option<(Tex, wgpu::BindGroup)>,
+    /// The upscale, or the composite of a picture resolved temporally, at the output's size, and
+    /// its group for the sharpen.
     pub(crate) full: Tex,
     pub(crate) full_group: wgpu::BindGroup,
 }
@@ -109,6 +131,10 @@ pub(crate) struct TargetInputs<'a> {
     pub(crate) water: Option<&'a water::WaterPasses>,
     /// Temporal anti-aliasing's layouts, while [`Settings::temporal`] is on.
     pub(crate) temporal: Option<&'a crate::temporal::TemporalGpu>,
+    /// The light on screen's passes, while it is drawn (screen_light.rs).
+    pub(crate) screen: Option<&'a crate::screen_light::ScreenLight>,
+    /// Motion blur's, while [`Settings::motion_blur`] is on.
+    pub(crate) blur: Option<&'a crate::motion_blur::MotionBlur>,
     /// What the scene is drawn into ([`scene_format`]).
     pub(crate) scene_format: wgpu::TextureFormat,
     /// The scene's group 0 as the installed pipelines bind it, and their variant, which says
@@ -218,11 +244,30 @@ pub(crate) fn create_targets(
     let prepass = (key.prepass || (image && !settings.flat)).then(|| {
         (Tex::new(device, "prepass", half, post_format, 1), Tex::new(device, "prepass depth", half, DEPTH_FORMAT, 1))
     });
-    let ao_texs = key
-        .ao
-        .then(|| ["ao raw", "ao"].map(|label| Tex::with_usage(device, label, half, post_format, READ_BY_TESTS)));
     // What the scene's bindings name for a feature that is off: nothing samples it.
     let stand_in = Tex::new(device, "stand-in", (1, 1), wgpu::TextureFormat::Rgba8Unorm, 1);
+    let temporal = inputs.temporal.filter(|_| temporal_on).map(|gpu| {
+        let scene = crate::temporal::SceneReads { colour: &hdr.view, depth: &depth, sampler: inputs.linear_sampler };
+        crate::temporal::TemporalTargets::new(device, gpu, scene, inputs.scene_format, full, output)
+    });
+    // The light on screen: the occlusion is a layer of it, and what bounces is gathered with it.
+    let bounce = settings.bounce != ScreenDetail::Off;
+    let screen = inputs.screen.zip(prepass.as_ref()).filter(|_| settings.screen_light()).map(|(gpu, (normals, _))| {
+        // (A still is not resolved temporally: it reads the scene itself.)
+        let histories = temporal.iter().flat_map(|t| t.history.iter());
+        let pictures: Vec<_> = histories.map(|h| &h.view).chain([&hdr.view]).collect();
+        crate::screen_light::ScreenTargets::new(gpu, half, &normals.view, &pictures, bounce)
+    });
+    let ao_texs = (key.ao && !screen.as_ref().is_some_and(|s| s.gathers())).then(|| {
+        let raw = Tex::with_usage(device, "ao raw", half, post_format, READ_BY_TESTS);
+        match &screen {
+            Some(screen) => (raw, screen.occlusion.clone(), None),
+            None => {
+                let ao = Tex::with_usage(device, "ao", half, post_format, READ_BY_TESTS);
+                (raw, ao.view, Some(ao.texture))
+            }
+        }
+    });
 
     let mut bloom_down = Vec::new();
     // Under temporal anti-aliasing bloom spreads the resolved picture, at the output's size.
@@ -273,7 +318,18 @@ pub(crate) fn create_targets(
             grid,
         )
     });
-    let ao_view = ao_texs.as_ref().map_or(&stand_in.view, |[_, ao]| &ao.view).clone();
+    // As the installed pipelines bind it: the whole array with the light on screen, else the
+    // occlusion alone.
+    let ao_view = match (inputs.view_b.1.screen, &screen, &ao_texs) {
+        (true, Some(screen), _) => screen.view.clone(),
+        (true, None, _) => stand_in.texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        }),
+        (false, Some(screen), _) => screen.occlusion.clone(),
+        (false, None, Some((_, ao, _))) => ao.clone(),
+        (false, None, None) => stand_in.view.clone(),
+    };
     let view_b = scene_group(device, &inputs, &ao_view, air.as_ref(), inputs.view_buffer, "view and lighting");
     let bloom_down_groups = (0..bloom_down.len())
         .map(|i| {
@@ -287,6 +343,18 @@ pub(crate) fn create_targets(
             post_group(coarser, &bloom_down[i].view)
         })
         .collect();
+    let shafts = (settings.sun_shafts() && bloom_up.len() > 2).then(|| {
+        let level = &bloom_down[1];
+        let size = (level.texture.width(), level.texture.height());
+        let [dragged, over] =
+            ["sun shafts", "bloom with shafts"].map(|label| Tex::new(device, label, size, post_format, 1));
+        ShaftTargets {
+            groups: [post_group(&level.view, &level.view), post_group(&dragged.view, &level.view)],
+            up_group: post_group(&bloom_up[2].view, &over.view),
+            dragged,
+            over,
+        }
+    });
     let bloom_result = bloom_up.first().or(bloom_down.first()).unwrap_or(&stand_in);
     let composite_group = post_group(&hdr.view, &bloom_result.view);
     let (accumulate_groups, copy_groups) = match &accumulation {
@@ -303,22 +371,27 @@ pub(crate) fn create_targets(
         let composite = post_group(&dof.view, &bloom_result.view);
         (dof, group, composite)
     });
-    let scaled = (output != full && ((settings.sharpen > 0.0 && !temporal_on) || (image && !settings.flat))).then(|| {
-        let low = Tex::new(device, "scaled composite", full, SCALED_FORMAT, 1);
+    let sharpened = settings.sharpen > 0.0;
+    let upscaled = output != full && ((sharpened && !temporal_on) || (image && !settings.flat));
+    let scaled = (upscaled || (sharpened && temporal_on)).then(|| {
         let up = Tex::new(device, "upscaled", output, SCALED_FORMAT, 1);
         Scaled {
-            low_group: post_group(&low.view, &low.view),
+            low: upscaled.then(|| {
+                let low = Tex::new(device, "scaled composite", full, SCALED_FORMAT, 1);
+                let group = post_group(&low.view, &low.view);
+                (low, group)
+            }),
             full_group: post_group(&up.view, &up.view),
-            low,
             full: up,
         }
     });
     let ao = match (ao_texs, &prepass) {
-        (Some([raw, ao]), Some((pre_color, _))) => Some(AoTargets {
+        (Some((raw, ao, own)), Some((pre_color, _))) => Some(AoTargets {
             ssao_group: post_group(&pre_color.view, &pre_color.view),
             blur_group: post_group(&raw.view, &pre_color.view),
             raw,
             ao,
+            own,
         }),
         _ => None,
     };
@@ -327,22 +400,31 @@ pub(crate) fn create_targets(
         .as_ref()
         .filter(|_| settings.cloud_reuse)
         .map(|[layout, march]| clouds::CloudTargets::new(device, [layout, march], inputs.linear_sampler, full));
-    let temporal = inputs.temporal.filter(|_| temporal_on).map(|gpu| {
-        let scene = crate::temporal::SceneReads { colour: &hdr.view, depth: &depth, sampler: inputs.linear_sampler };
-        let mut targets = crate::temporal::TemporalTargets::new(device, gpu, scene, inputs.scene_format, full, output);
+    let temporal = temporal.map(|mut targets| {
         // What reads the resolved picture, for each history it is written into.
         targets.bloom_first = targets.history.iter().map(|h| post_group(&h.view, &h.view)).collect();
         targets.composite = targets.history.iter().map(|h| post_group(&h.view, &bloom_result.view)).collect();
         targets
     });
+    let blur = inputs.blur.zip(temporal.as_ref()).filter(|_| settings.motion_blur > 0.0).map(|(gpu, temporal)| {
+        let blur = crate::motion_blur::BlurTargets::new(gpu, temporal, output);
+        let picture = &blur.blurred.view;
+        let groups = [post_group(picture, picture), post_group(picture, &bloom_result.view)];
+        (blur, groups)
+    });
     let mut textures = vec![depth_texture, hdr.texture.clone(), stand_in.texture.clone()];
     textures.extend(msaa_texture);
     textures.extend(prepass.iter().flat_map(|(c, d)| [c.texture.clone(), d.texture.clone()]));
-    textures.extend(ao.iter().flat_map(|a| [a.raw.texture.clone(), a.ao.texture.clone()]));
+    textures.extend(ao.iter().flat_map(|a| std::iter::once(a.raw.texture.clone()).chain(a.own.clone())));
+    textures.extend(screen.iter().flat_map(crate::screen_light::ScreenTargets::textures).cloned());
+    textures.extend(blur.iter().flat_map(|(b, _)| b.textures()).cloned());
     textures.extend(bloom_down.iter().chain(&bloom_up).map(|t| t.texture.clone()));
+    textures.extend(shafts.iter().flat_map(|s| [&s.dragged, &s.over]).map(|t| t.texture.clone()));
     textures.extend(accumulation.iter().flat_map(|(f, s)| [&f.texture, &s[0].texture, &s[1].texture]).cloned());
     textures.extend(dof.iter().map(|(t, _, _)| t.texture.clone()));
-    textures.extend(scaled.iter().flat_map(|s| [s.low.texture.clone(), s.full.texture.clone()]));
+    textures.extend(
+        scaled.iter().flat_map(|s| s.low.iter().map(|(low, _)| low).chain([&s.full])).map(|t| t.texture.clone()),
+    );
     textures.extend(clouds.iter().flat_map(clouds::CloudTargets::textures).cloned());
     textures.extend(temporal.iter().flat_map(crate::temporal::TemporalTargets::textures).cloned());
     textures.extend(distortion.iter().flat_map(|d| [d.copy.texture.clone(), d.pushes.texture.clone()]));
@@ -351,6 +433,8 @@ pub(crate) fn create_targets(
     textures.extend(layers.iter().flat_map(crate::layers::Layers::textures));
     Targets {
         temporal,
+        screen,
+        blur,
         tags,
         layers,
         clouds,
@@ -372,6 +456,7 @@ pub(crate) fn create_targets(
         ao_view,
         air,
         bloom_down_groups,
+        shafts,
         bloom_up_groups,
         composite_group,
         accumulate_groups,
@@ -466,6 +551,9 @@ pub(crate) struct TargetKey {
     pub(crate) scaled: bool,
     pub(crate) prepass: bool,
     pub(crate) ao: bool,
+    pub(crate) screen: bool,
+    pub(crate) bounce: bool,
+    pub(crate) motion_blur: bool,
     pub(crate) bloom: bool,
     pub(crate) shadows: bool,
     pub(crate) cloud_reuse: bool,
@@ -485,9 +573,12 @@ impl TargetKey {
             volumetrics: settings.volumetrics,
             reflections: settings.reflections,
             render_scale: settings.render_scale.to_bits(),
-            scaled: settings.sharpen > 0.0 && !settings.temporal,
-            prepass: settings.ambient_occlusion || settings.contact_shadows || settings.occlusion_culling,
-            ao: settings.ambient_occlusion || settings.contact_shadows,
+            scaled: settings.sharpen > 0.0,
+            prepass: settings.screen_occlusion() || settings.occlusion_culling,
+            ao: settings.screen_occlusion(),
+            screen: settings.screen_light(),
+            bounce: settings.bounce != ScreenDetail::Off,
+            motion_blur: settings.motion_blur > 0.0,
             bloom: settings.bloom,
             shadows: settings.shadows,
             cloud_reuse: settings.cloud_reuse,
@@ -545,6 +636,12 @@ impl Targets {
         }
         if let Some(temporal) = &self.temporal {
             temporal.walk(walk);
+        }
+        if let Some(screen) = &self.screen {
+            screen.walk(walk);
+        }
+        if let Some((blur, _)) = &self.blur {
+            blur.walk(walk);
         }
     }
 }

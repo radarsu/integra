@@ -157,6 +157,17 @@ struct Scene {
     // The volumes' shadows on the scene (`volumes_shadow`, volume.rs `casters`): x how many.
     caster_info: vec4<f32>,
     casters: array<VolumeCaster, 8>,
+    // The light on screen (screen_light.wgsl): world → clip space as the last picture was seen; x the
+    // steps of a surface's reflection (0: none), y the roughest surface that reflects, z how strongly
+    // the picture's light bounces (0: none), w 1 while there is a picture.
+    previous: mat4x4<f32>,
+    screen: vec4<f32>,
+    // x: how fast a shadow softens with its caster's distance (shadows_soft.wgsl); y: the
+    // environment map's levels (0: none, `env_specular`); z: 1 with fine relief on plain surfaces
+    // (`Settings::surface_detail`); w: what turns the dithers averaged over frames (0: nothing does).
+    detail: vec4<f32>,
+    // x: how much of the ground's hollows stands under water (lighting.rs `puddles`).
+    ground_water: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -513,12 +524,23 @@ fn sky_occlusion(sky: f32, world: vec3<f32>, n: vec3<f32>) -> f32 {
     return mix(sky, 1.0, probe_cover(world, n));
 }
 
-// Specular light from the sky for a reflection direction: the sharp gradient for smooth
-// surfaces, blending to the diffuse irradiance for rough ones (a cheap prefiltered sky).
+// Specular light from the sky for a reflection direction: the environment map prefiltered for that
+// roughness (environment.rs, `High`), or without one the sharp sky for smooth surfaces blending to
+// its diffuse irradiance for rough ones.
 fn env_specular(r: vec3<f32>, roughness: f32) -> vec3<f32> {
+    if (TIER == TIER_HIGH && scene.detail.y > 0.5) {
+        return environment_light(r, roughness);
+    }
     let sharp = sky_radiance(r, false);
     let blurry = sh_irradiance(r);
     return mix(sharp, blurry, smoothstep(0.0, 0.75, roughness));
+}
+
+// The way most of what a rough surface facing `n` reflects comes from: `r`, leaning towards the
+// normal the rougher it is (Lagarde, "Moving Frostbite to PBR").
+fn reflected_way(n: vec3<f32>, r: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let smoothness = 1.0 - roughness;
+    return normalize(mix(n, r, smoothness * (sqrt(smoothness) + roughness)));
 }
 
 // ---- shadows ------------------------------------------------------------------------------------
@@ -585,7 +607,7 @@ fn volumes_shadow(world: vec3<f32>) -> f32 {
 // How much sunlight reaches `world` (1 lit, 0 shadowed): the shadow maps (cascades blended at
 // their ends, fading out towards the shadow distance), the clouds and the volumes.
 fn sun_shadow(world: vec3<f32>, n: vec3<f32>, distance: f32) -> f32 {
-    return map_shadow(world, n, distance) * cloud_shadow(world) * volumes_shadow(world);
+    return map_shadow(world, n, distance, true) * cloud_shadow(world) * volumes_shadow(world);
 }
 
 // How much sunlight reaches `world`, a point in the air `depth` before the eye: the shadow maps
@@ -610,7 +632,7 @@ fn air_shadow_bare(world: vec3<f32>, depth: f32) -> f32 {
     if (count <= 0 || any(abs(p.xy) > vec2<f32>(1.0)) || p.z < 0.0) {
         return cloud_shadow(world);
     }
-    return map_shadow(world, vec3<f32>(0.0, 1.0, 0.0), depth) * cloud_shadow(world);
+    return map_shadow(world, vec3<f32>(0.0, 1.0, 0.0), depth, false) * cloud_shadow(world);
 }
 
 // ---- surface shading ----------------------------------------------------------------------------
@@ -759,8 +781,10 @@ fn shade_surface(s: Surface, world: vec3<f32>, ao: f32, sun_shadow_amount: f32) 
         irradiance = irradiance * cloud_ambient(world);
     }
     let diffuse_ao = mix(occlusion, sqrt(occlusion), s.subsurface * 0.6);
+    // And what the surfaces on screen round it bounce onto it, in place of the sky they hide.
     let through = under_the_surface(specular_albedo(s.roughness, n_v));
-    color = color + s.base * (1.0 - s.metalness) * through * irradiance * diffuse_ao;
+    color = color + s.base * (1.0 - s.metalness) * through
+        * (irradiance * diffuse_ao + screen_bounce(world) * s.occlusion);
     if (FLAT) {
         // The sky's reflection as its diffuse light seen the mirrored way (no prefiltered map),
         // so metal and gloss still read.
@@ -770,17 +794,21 @@ fn shade_surface(s: Surface, world: vec3<f32>, ao: f32, sun_shadow_amount: f32) 
         color = color + s.base * 0.5 * rim_light * fresnel * s.rim * scene.params.z * occlusion;
         return color + point_lights(s, world, v) + s.emissive;
     }
-    // Specular sky reflections, with horizon and specular occlusion, dimmed as the probes see
-    // less of the sky that way.
-    let r = reflect(-v, n);
+    // Reflections: of what is on screen where a ray finds it, else of the sky (with horizon and
+    // specular occlusion), as much of it as the probes see that way, and of what they see in its
+    // place.
+    let r = reflected_way(n, reflect(-v, n), s.roughness);
     let horizon = clamp(1.0 + dot(r, s.geometric), 0.0, 1.0);
     let spec_occlusion = clamp(pow(n_v + occlusion, exp2(-16.0 * s.roughness - 1.0)) - 1.0 + occlusion, 0.0, 1.0);
     let open_sky = dot(sh_irradiance(r), vec3<f32>(0.2126, 0.7152, 0.0722));
-    let seen_sky = dot(ambient_light(probe, r), vec3<f32>(0.2126, 0.7152, 0.0722));
+    let around = ambient_light(probe, r);
+    let seen_sky = dot(around, vec3<f32>(0.2126, 0.7152, 0.0722));
     let reflected = select(1.0, clamp(seen_sky / max(open_sky, 1e-4), 0.0, 1.0), probe.cover > 0.0);
-    var env = env_specular(r, s.roughness) * env_brdf(f0, s.roughness, n_v) * reflected;
-    env = mix(env, env * 0.5, s.anisotropy);
-    color = color + env * horizon * horizon * spec_occlusion;
+    let throws = env_brdf(f0, s.roughness, n_v) * (1.0 - 0.5 * s.anisotropy);
+    let open = env_specular(r, s.roughness) * reflected
+        + max(around - sh_irradiance(r) * reflected, vec3<f32>(0.0)) * step(1e-6, probe.cover);
+    let found = screen_reflection(world, s.geometric, r, s.roughness, max(throws.r, max(throws.g, throws.b)));
+    color = color + mix(open * horizon * horizon * spec_occlusion, found.rgb * s.occlusion, found.a) * throws;
     if (s.coat > 0.0) {
         let coat_env = env_specular(r, s.coat_roughness) * env_brdf(vec3<f32>(COAT_F0), s.coat_roughness, n_v);
         color = color + coat_env * s.coat * horizon * horizon * spec_occlusion;
@@ -1249,6 +1277,38 @@ fn specular_aa(n: vec3<f32>, roughness: f32) -> f32 {
     let kernel = min(2.0 * variance, 0.18);
     let a = roughness * roughness;
     return sqrt(sqrt(clamp(a * a + kernel, 0.0, 1.0)));
+}
+
+// The fine grain of a surface that is drawn with none of its own (`Settings::surface_detail`):
+// smudges a few decimetres across worn smoother or duller, and grain down to a few millimetres
+// leaning the normal. `p` is the point on the thing itself (so the grain moves with it), `footprint`
+// how much of it a pixel covers, `relief` how much of the grain it has. Laid out in one plane seen
+// aslant from every axis: no seams where a surface turns, and one lookup a level.
+struct Grain {
+    n: vec3<f32>,
+    roughness: f32,
+    tone: f32,
+};
+
+fn surface_grain(p: vec3<f32>, n: vec3<f32>, roughness: f32, footprint: f32, relief: f32) -> Grain {
+    if (scene.detail.z < 0.5) {
+        return Grain(n, roughness, 1.0);
+    }
+    let across = vec3<f32>(0.83, 0.31, -0.46);
+    let along = vec3<f32>(0.11, 0.74, 0.66);
+    let q = vec2<f32>(dot(p, across), dot(p, along));
+    let smudge = fbm_seen(q * 2.7, 3, footprint * 2.7);
+    var leans = n;
+    var fine = 0.0;
+    if (relief > 0.0) {
+        let g = fbm_d(q * 46.0 + 3.7, 3, footprint * 46.0);
+        fine = g.x;
+        let slope = across * g.y + along * g.z;
+        leans = normalize(n - (slope - n * dot(n, slope)) * (0.11 * relief));
+    }
+    // What is smooth shows a smudge more than what is rough anyway.
+    let worn = (0.24 * smudge + 0.12 * fine * relief) * (1.0 - 0.6 * roughness);
+    return Grain(leans, clamp(roughness + worn, 0.04, 1.0), 1.0 + (0.10 * smudge + 0.12 * fine * relief));
 }
 
 // Set by the pipelines of what leaves out no fragment (static_mesh.rs, *Solid draws*): the discards

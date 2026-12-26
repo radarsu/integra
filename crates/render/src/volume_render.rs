@@ -348,7 +348,11 @@ fn a_volume_draws_where_it_stands_and_not_at_all_with_the_setting_off() {
 /// nothing where it meets it (its march stops at the ground: none of what is buried shows).
 #[test]
 fn a_volume_is_hidden_behind_a_wall_and_cut_softly_by_the_ground() {
-    let Some(mut renderer) = marching(SIZE, |_| {}) else { return };
+    // (With no bloom and no light on screen: the smoke would light the wall beside it.)
+    let alone = |s: &mut Settings| {
+        (s.bloom, s.bounce, s.surface_reflections) = (false, ScreenDetail::Off, ScreenDetail::Off);
+    };
+    let Some(mut renderer) = marching(SIZE, alone) else { return };
     let lighting = Lighting::daylight([0.5, 0.7, 0.5]);
     // The wall stands between the eye and the left half of the ball.
     let scene = [back_wall()[0], Instance::new([-1.5, 1.0, 1.2], [1.5, 2.0, 0.05], [0.4, 0.3, 0.2]).with_pattern(Pattern::Plain, 1.0)];

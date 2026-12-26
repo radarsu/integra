@@ -48,6 +48,12 @@ impl Readback {
         self.state.store(RESERVED, Ordering::Release);
     }
 
+    /// Whether it is held and nothing was copied into it yet: a frame encoded more than once (a
+    /// still's samples) is read back from its first.
+    pub(crate) fn is_reserved(&self) -> bool {
+        self.is(RESERVED)
+    }
+
     /// Free it if it is held ([`Readback::reserve`]) and was never copied into.
     pub(crate) fn release(&self) {
         let _ = self.state.compare_exchange(RESERVED, FREE, Ordering::AcqRel, Ordering::Acquire);

@@ -8,7 +8,8 @@ pub fn run(directory: &str) {
         shadows: false, contact_shadows: false, ambient_occlusion: false, occlusion_culling: false, probes: false,
         bloom: false, image_samples: 1, volumetrics: Volumetrics::Off, auto_exposure: false, lights: 0,
         hero_shadows: 0, reflections: Reflections::Off, clouds: CloudDetail::Off, weather: 0.0, strands: 0.0,
-        distortion: false, vfx_volumes: VolumeDetail::Off, gpu_timing: false, ..Settings::default()
+        distortion: false, vfx_volumes: VolumeDetail::Off, bounce: ScreenDetail::Off,
+        surface_reflections: ScreenDetail::Off, environment: false, gpu_timing: false, ..Settings::default()
     };
     let mut renderer = pollster::block_on(Renderer::headless(SIZE, SIZE, settings)).expect("a device");
     renderer.capture_errors();

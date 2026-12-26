@@ -4,10 +4,11 @@
 ///
 /// The model is `atmosphere.blood`'s, which lights both tiers. A table is made again only when what it is made of
 /// changed: the air for the first two, the sun, the moon and the eye's height for the sky's, the view for the rest.
+/// What surfaces reflect of the sky goes with them (`environment.blood`).
 namespace ig.render
 
-/// Texels of each table.
-priv const TRANSMITTANCE_SIZE: Size = Size { width: 256, height: 64 }
+/// Texels of each table. (The environment map shares the first's array, and so its size.)
+priv const TRANSMITTANCE_SIZE: Size = Size { width: 256, height: 128 }
 priv const MULTIPLE_SIZE: Size = Size { width: 32, height: 32 }
 priv const SKY_VIEW_SIZE: Size = Size { width: 256, height: 128 }
 priv const AERIAL_SIDE: u32 = 32
@@ -24,7 +25,14 @@ priv const AIR_ROWS: u64 = 13
 
 /// What of the air a frame draws.
 @derive(Copy, Eq, Show)
-pub struct AirPlan { tables: bool = false, sky: bool = false, aerial: bool = false, volume: bool = false }
+pub struct AirPlan {
+    tables: bool = false
+    sky: bool = false
+    aerial: bool = false
+    volume: bool = false
+    /// What of the environment map is redone (none: it is off).
+    environment: Option<Refresh> = .None
+}
 
 @derive(Copy, Eq)
 priv struct AirSkyKey { medium: AirMedium, sun: AirBody, moon: AirBody, eye: i32 }
@@ -32,6 +40,7 @@ priv struct AirSkyKey { medium: AirMedium, sun: AirBody, moon: AirBody, eye: i32
 pub struct AirPasses {
     /// Shown instead of the atmosphere.
     panorama: Option<Panorama> = .None
+    environment: Environment = Environment {}
     /// This frame's.
     plan: AirPlan = AirPlan {}
     /// How far this frame's volumetric light reaches, metres (0: none).
@@ -46,13 +55,19 @@ pub struct AirPasses {
     priv held: Held = Held {}
     /// What is as large as the picture.
     priv sized: Held = Held {}
+    /// What the environment map captures the sky from, while there is one.
+    priv skylight: Option<ig.gpu.BindGroup> = .None
 }
 
 /// The tables, and what the passes that make them bind.
 @derive(Copy)
 priv struct AirGpu {
     sampler: ig.gpu.Sampler
+    /// The transmittance table and the environment map's layers after it, as the scene reads them; the table alone, as
+    /// one of its layers and as an array of it.
+    maps: ig.gpu.TextureView
     transmittance: Tex
+    transmittance_alone: ig.gpu.TextureView
     multiple: Tex
     sky_view: Tex
     aerial: Tex
@@ -69,16 +84,49 @@ priv struct AirView { scene: ig.gpu.BindGroup, volume: Tex, making: Option<ig.gp
 pub fn AirPasses.new(mut core: Core) -> AirPasses {
     let fog = UniformBuffer.new(mut core, "fog", 16 + MAX_FOG * ig.gpu.Packed.size<FogBlob>())
     let a = AirPasses { fog }
-    if !core.is_high() { return a }
-    let transmittance = air_table(mut a.held, mut core, "air transmittance", TRANSMITTANCE_SIZE)
+    if core.is_high() { a.make_tables(mut core) }
+    a
+}
+
+/// Makes the tables with an environment map or without one, as the settings say; whether that was needed. What reads
+/// them is to be made anew.
+pub fn AirPasses.follow(mut a: AirPasses, mut core: Core) -> bool {
+    if a.gpu is .None || core.settings.environment == (a.environment_levels() > 0) { return false }
+    a.held.release(mut core)
+    a.make_tables(mut core)
+    true
+}
+
+/// The layers of the sky's environment map the scene reads (0: there is none).
+pub fn AirPasses.environment_levels(a: AirPasses) -> u32 { a.environment.levels() }
+
+priv fn AirPasses.make_tables(mut a: AirPasses, mut core: Core) {
+    let mapped = core.settings.environment
+    let first = a.held.texture(mut core, .{
+        label: "air transmittance", width: TRANSMITTANCE_SIZE.width, height: TRANSMITTANCE_SIZE.height
+        layers: if mapped { 1 + ENVIRONMENT_LEVELS } else { 1 }, format: FLOAT_FORMAT, usage: AIR_USAGE
+    })
+    let transmittance = Tex {
+        texture: first.texture
+        view: a.held.view(mut core, first.texture, .{ dimension: .Some(.D2), layers: .Some(1) })
+    }
     let multiple = air_table(mut a.held, mut core, "air multiple scattering", MULTIPLE_SIZE)
     let sky_view = air_table(mut a.held, mut core, "air sky view", SKY_VIEW_SIZE)
     let aerial = air_volume(mut a.held, mut core, "air aerial perspective", [AERIAL_SIDE, AERIAL_SIDE, AERIAL_SIDE])
     // The sky view's azimuth goes round; every other way is held at the edges by its reader.
     let sampler = core.gpu.create_sampler(.{ label: "air", address_u: .Repeat, mag: .Linear, min: .Linear })
+    a.environment = if mapped {
+        Environment.new(mut core, mut a.held, first.texture, TRANSMITTANCE_SIZE, sampler)
+    } else {
+        Environment {}
+    }
+    a.medium = .None
+    a.sky = .None
     let read = [sampler_of(0, sampler), transmittance.at(1)]
     a.gpu = .Some(AirGpu {
         sampler, transmittance, multiple, sky_view, aerial
+        maps: a.held.view(mut core, first.texture, .{ dimension: .Some(.D2Array) })
+        transmittance_alone: a.held.view(mut core, first.texture, .{ dimension: .Some(.D2Array), layers: .Some(1) })
         making_transmittance: a.held.group(mut core, "air transmittance", .AirFirst, [transmittance.at(3)])
         // (It has no use for what it makes, so the sky view is named in its place.)
         making_multiple: a.held.group(mut core, "air multiple scattering", .AirTables, [
@@ -91,7 +139,6 @@ pub fn AirPasses.new(mut core: Core) -> AirPasses {
             read[0], read[1], multiple.at(2), aerial.at(4), buffer_at(5, a.fog.buffer)
         ])
     })
-    a
 }
 
 priv const AIR_USAGE: u32 = ig.gpu.TextureUsage.STORAGE_BINDING | ig.gpu.TextureUsage.TEXTURE_BINDING
@@ -133,14 +180,35 @@ pub fn AirPasses.resize(
         ]))
     }
     a.view = .Some(AirView { scene, volume, making, size: cells })
+    a.bind_skylight(mut core, uniforms)
+}
+
+/// Binds the sky as it is now for the environment map: after a panorama was set or taken away, too.
+pub fn AirPasses.bind_skylight(mut a: AirPasses, mut core: Core, uniforms: Uniforms) {
+    if a.skylight is .Some(old) { core.gpu.release(old) }
+    a.skylight = .None
+    let gpu = a.gpu ?? return
+    if a.environment_levels() == 0 { return }
+    let entries: Vec<ig.gpu.BindEntry> = []
+    uniforms.bind(mut entries)
+    entries.push(sampler_of(9, gpu.sampler))
+    // The table's layer alone, of the array the capture writes another of.
+    entries.push(view_at(10, gpu.transmittance_alone))
+    entries.push(view_at(11, a.sky_shown(gpu)))
+    a.skylight = .Some(core.group("environment sky", .Skylight, entries))
+}
+
+/// What the sky is read from: its view, or a panorama in its place.
+priv fn AirPasses.sky_shown(a: AirPasses, gpu: AirGpu) -> ig.gpu.TextureView {
+    if a.panorama is .Some(p) { p.picture.view } else { gpu.sky_view.view }
 }
 
 /// Bindings 9 to 13.
 pub fn AirPasses.bind(a: AirPasses, mut entries: Vec<ig.gpu.BindEntry>) {
     let gpu = a.gpu ?? return
     entries.push(sampler_of(9, gpu.sampler))
-    entries.push(gpu.transmittance.at(10))
-    entries.push(if a.panorama is .Some(p) { p.picture.at(11) } else { gpu.sky_view.at(11) })
+    entries.push(view_at(10, gpu.maps))
+    entries.push(view_at(11, a.sky_shown(gpu)))
     entries.push(gpu.aerial.at(12))
     if a.view is .Some(view) { entries.push(view.volume.at(13)) }
 }
@@ -180,7 +248,8 @@ pub fn air_rows(
 /// Decides what of the air a frame draws and writes the scene's rows of it. `shadowed` is how far this frame's sun
 /// shadows reach, metres (0: none).
 pub fn AirPasses.prepare(
-    mut a: AirPasses, mut models: AirModels, lighting: Lighting, camera: Camera, shadowed: f32, mut scene: SceneUniform,
+    mut a: AirPasses, mut models: AirModels, lighting: Lighting, camera: Camera, shadowed: f32, still: bool,
+    mut scene: SceneUniform,
 ) {
     let pictured = a.panorama is .Some(_)
     let volume = !pictured && shadowed > 0.0 && a.has_volume()
@@ -193,6 +262,10 @@ pub fn AirPasses.prepare(
     if drawn && lighting.sky.air is .Some(air) {
         a.decide(models.of(air, lighting.fog.haze), camera.eye.y, volume)
     }
+    if a.environment_levels() > 0 {
+        a.plan.environment = .Some(a.environment.decide(EnvironmentKey.of(lighting, pictured), camera.eye, still))
+    }
+    scene.detail.y = a.environment_levels().to_f32()
 }
 
 pub fn AirPasses.decide(mut a: AirPasses, m: AirModel, eye_y: f32, volume: bool) {
@@ -238,6 +311,16 @@ pub fn AirPasses.send_fog(
 
 /// Makes what the frame's plan says, once the shadow maps are drawn.
 pub fn AirPasses.encode(a: AirPasses, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler) {
+    a.encode_tables(mut core, mut encoder, mut profiler)
+    // After the sky it captures.
+    if a.plan.environment is .Some(refresh) && a.skylight is .Some(sky) {
+        a.environment.encode(mut core, mut encoder, mut profiler, refresh, sky)
+    }
+}
+
+priv fn AirPasses.encode_tables(
+    a: AirPasses, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler,
+) {
     let plan = a.plan
     let gpu = a.gpu ?? return
     let view = a.view ?? return
@@ -268,5 +351,6 @@ pub fn AirPasses.walk(a: AirPasses, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
     a.held.walk(mut walk, gpu, .Tables)
     a.sized.walk(mut walk, gpu, .Targets)
     if a.panorama is .Some(p) { walk.texture(gpu, .Tables, p.picture.texture) }
+    if a.skylight is .Some(group) { walk.groups.push(group) }
     walk.buffer(gpu, .Frame, a.fog.buffer)
 }

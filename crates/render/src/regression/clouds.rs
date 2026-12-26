@@ -72,14 +72,14 @@ fn reused_clouds_draw_what_the_full_march_draws() {
     // (Bloom and the eye adapting spread the sky's light over the box, and the light shafts the
     // box's shadow over the sky: off, so the box's pixels are its own shading alone and the
     // sky's are the sky.)
-    let base = Settings {
+    let base = on_its_own(Settings {
         shadow_resolution: 64,
         image_samples: 1,
         bloom: false,
         auto_exposure: false,
         volumetrics: Volumetrics::Off,
         ..Settings::default()
-    };
+    });
     let open = |settings: Settings| match pollster::block_on(Renderer::headless(width as u32, height as u32, settings)) {
         Ok(renderer) => {
             renderer.capture_errors();

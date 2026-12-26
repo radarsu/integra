@@ -1,0 +1,136 @@
+/// Motion blur (`Settings.motion_blur`, under `Settings.temporal`; motion_blur.wgsl): the resolved picture smeared
+/// along each pixel's motion, between the temporal resolve and bloom, so a bright thing blooms along its streak.
+///
+/// The motion is what temporal anti-aliasing already knows: the camera's move from the picture's depth, the models' own
+/// from the velocity target. A character the camera follows stands still in the picture and stays sharp while the world
+/// streams past it.
+///
+/// The blur is a share of a film frame's (24 a second), not of the frame drawn: as long at 30 frames a second as at
+/// 144. A frame in which nothing moves draws none of it and is composited from the history as without it; nor does the
+/// frame after a cut. The history itself is never blurred: only what bloom and the composite read.
+namespace ig.render
+
+/// The furthest anything smears, as a share of the picture's height, and never more than this many pixels (a tile's
+/// side: the gather looks one tile each way).
+priv const MOST_BLUR: f32 = 0.03
+priv const MOST_BLUR_PIXELS: f32 = 40.0
+/// Film's frames a second, and the frame times (seconds) the shutter is worked out for: a hitch is no longer an
+/// exposure.
+priv const FILM_RATE: f32 = 24.0
+priv const SHORTEST_FRAME: f32 = 1.0 / 240.0
+priv const LONGEST_FRAME: f32 = 1.0 / 24.0
+
+pub struct MotionBlur {
+    /// This frame is blurred.
+    drawn: bool = false
+    /// How long the shutter is open, frames; the furthest a pixel smears, a tile's side; the frame's place among eight.
+    priv block: UniformBuffer
+    priv sampler: ig.gpu.Sampler
+    priv made: Option<BlurTargets> = .None
+    /// When the last frame was drawn, seconds, and how many were.
+    priv last: Option<f32> = .None
+    priv frame: u32 = 0
+    priv held: Held = Held {}
+}
+
+@derive(Copy)
+priv struct BlurTargets {
+    tiles: ig.gpu.TextureView
+    neighbours: ig.gpu.TextureView
+    blurred: ig.gpu.TextureView
+    /// What the tiles and the blur read, by the history that was resolved; what the neighbours read.
+    reads: [ig.gpu.BindGroup; 2]
+    spreading: ig.gpu.BindGroup
+    /// What bloom's first level and the composite read of the blurred picture.
+    bloom: ig.gpu.BindGroup
+    composite: ig.gpu.BindGroup
+    most: f32
+    side: f32
+}
+
+pub fn MotionBlur.new(mut core: Core) -> MotionBlur {
+    MotionBlur {
+        block: UniformBuffer.new(mut core, "motion blur", 16)
+        sampler: core.gpu.create_sampler(.{ label: "motion blur" })
+    }
+}
+
+/// Follows new targets, once `temporal` did.
+pub fn MotionBlur.resize(
+    mut b: MotionBlur, mut core: Core, uniforms: Uniforms, targets: Targets, temporal: Temporal,
+) {
+    b.held.release(mut core)
+    b.made = .None
+    b.drawn = false
+    b.last = .None
+    if core.settings.motion_blur <= 0.0 { return }
+    let histories = temporal.histories() ?? return
+    let velocity = temporal.velocity() ?? return
+    let output = targets.output
+    let most = (output.height.to_f32() * MOST_BLUR).min(MOST_BLUR_PIXELS)
+    let side = most.ceil().max(8.0).to_u32()
+    let size = Size { width: div_up(output.width, side), height: div_up(output.height, side) }
+    let tiles = b.held.target(mut core, "motion tiles", size, VELOCITY_FORMAT)
+    let neighbours = b.held.target(mut core, "motion neighbours", size, VELOCITY_FORMAT)
+    let blurred = b.held.target(mut core, "blurred picture", output, HISTORY_FORMAT)
+    // (A pass writing the tiles names another of them where it reads none.)
+    let groups: Vec<ig.gpu.BindGroup> = []
+    for (picture, read) in [(histories[0], neighbours), (histories[1], neighbours), (histories[0], tiles)] {
+        groups.push(b.held.group(mut core, "motion blur", .MotionBlur, [
+            picture.at(0), velocity.at(1), read.at(2), sampler_of(3, b.sampler), buffer_at(4, temporal.block.buffer)
+            buffer_at(5, b.block.buffer)
+        ]))
+    }
+    b.made = .Some(BlurTargets {
+        tiles: tiles.view, neighbours: neighbours.view, blurred: blurred.view, reads: [groups[0], groups[1]]
+        spreading: groups[2], bloom: post_group(mut b.held, mut core, uniforms, blurred.view, blurred.view)
+        composite: post_group(mut b.held, mut core, uniforms, blurred.view, targets.bloom_view), most
+        side: side.to_f32()
+    })
+}
+
+/// Decides whether a frame drawn at `time` is blurred; `moving`: something in it moved since the last. A still is not,
+/// nor is it a frame the next one counts from.
+pub fn MotionBlur.prepare(mut b: MotionBlur, mut core: Core, time: f32, moving: bool, still: bool) {
+    b.drawn = false
+    let made = b.made ?? return
+    if still { return }
+    let since: Option<f32> = if b.last is .Some(last) { .Some(time - last) } else { .None }
+    let shutter = shutter_of(core.settings.motion_blur, since)
+    b.last = .Some(time)
+    b.frame = b.frame.wrapping_add(1)
+    if !moving || shutter <= 0.0 { return }
+    b.block.write(mut core, 0, vec4(shutter, made.most, made.side, (b.frame % 8).to_f32()))
+    b.drawn = true
+}
+
+/// How long the shutter is open, in frames `elapsed` seconds apart, for `amount` of a film frame (0: no blur: no frame
+/// before, or time that stood still or ran back).
+pub fn shutter_of(amount: f32, elapsed: Option<f32>) -> f32 {
+    let since = elapsed ?? return 0.0
+    if since > 0.0 { amount / FILM_RATE / since.clamp(SHORTEST_FRAME, LONGEST_FRAME) } else { 0.0 }
+}
+
+/// Blurs the picture resolved into history `from`.
+pub fn MotionBlur.encode(
+    b: MotionBlur, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, from: u64,
+) {
+    let made = b.made ?? return
+    if !b.drawn { return }
+    let reads = made.reads[from]
+    post_pass(mut encoder, mut profiler, "motion blur", made.tiles, core.pipe(.MotionTiles), reads, .None)
+    let spread = core.pipe(.MotionNeighbours)
+    post_pass(mut encoder, mut profiler, "motion blur", made.neighbours, spread, made.spreading, .None)
+    post_pass(mut encoder, mut profiler, "motion blur", made.blurred, core.pipe(.MotionBlur), reads, .None)
+}
+
+/// What the composite reads of a blurred frame, and what bloom's first level does.
+pub fn MotionBlur.reads(b: MotionBlur) -> Option<(ig.gpu.BindGroup, ig.gpu.BindGroup)> {
+    let made = b.made ?? return .None
+    .Some((made.composite, made.bloom))
+}
+
+pub fn MotionBlur.walk(b: MotionBlur, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
+    b.held.walk(mut walk, gpu, .Targets)
+    walk.buffer(gpu, .Frame, b.block.buffer)
+}

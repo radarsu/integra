@@ -3,14 +3,16 @@
 /// ```text
 /// culling and skinning, the ground's bakes, the emitters        compute, and what the camera's move uncovered
 ///   -> shadow cache, shadows, shelter, hero shadows             depth only
-///   -> the atmosphere's tables and its volume                   compute
-///   -> prepass, what it hides culled, prepass retry, ssao       at half resolution
+///   -> the atmosphere's tables, its volume, the sky's map       compute
+///   -> prepass, what it hides culled, prepass retry             at half resolution
+///   -> bounce, or ssao                                          the occlusion, with what light bounces or alone
 ///   -> cloud march, clouds
 ///   -> scene                                                    everything solid, then the sky
 ///   -> water, over, soft half, soft after, distortion           each continuing it, only where there are any
 ///   -> tags
 ///   -> velocity, temporal
-///   -> the lens: metering, bloom, depth of field
+///   -> picture                                                  kept for the next frame to be lit and mirrored by
+///   -> the lens: motion blur, metering, bloom and shafts, depth of field
 ///   -> composite, upscale, sharpen
 /// ```
 namespace ig.render
@@ -39,7 +41,7 @@ fn Renderer.encode(
         r.light.air.encode(mut r.core, mut encoder, mut r.profiler)
         encode_prepass(
             mut r.core, mut encoder, mut r.profiler, r.depth, r.targets, mut r.meshes, r.overlays.shatter, r.shapes
-            r.light.lens.group, plan
+            r.light, plan
         )
         r.light.clouds.encode(mut r.core, mut encoder, mut r.profiler, scene)
         encode_scene(
@@ -52,8 +54,10 @@ fn Renderer.encode(
         )
         encode_tags(mut r.core, mut encoder, mut r.profiler, r.depth, mut r.meshes.models, r.overlays)
         encode_history(mut r.core, mut encoder, mut r.profiler, mut r.light.temporal, r.targets, r.meshes.models)
+        let resolved = r.light.temporal.resolved()
+        r.light.screen.encode_picture(mut r.core, mut encoder, mut r.profiler, resolved)
         let group = r.light.encode_lens(
-            mut r.core, mut encoder, mut r.profiler, r.targets, plan.bloom, plan.focus
+            mut r.core, mut encoder, mut r.profiler, r.targets, plan.bloom, plan.shafts, plan.focus
         )
         r.kept.composite = .Some(group)
         if direct.is_some() { return }
@@ -83,7 +87,7 @@ priv fn encode_maps(
 /// The half-resolution normals and depth, what they hide culled on the GPU, and the ambient occlusion they give.
 priv fn encode_prepass(
     mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, depth: ig.gpu.BindGroup, targets: Targets
-    mut meshes: Meshes, shatter: Shatters, shapes: Shapes, lens: Option<ig.gpu.BindGroup>, plan: FramePlan,
+    mut meshes: Meshes, shatter: Shatters, shapes: Shapes, light: Light, plan: FramePlan,
 ) {
     let .Some(pre) = targets.prepass else {
         let _ = meshes.encode_culling(mut core, mut encoder, mut profiler, false)
@@ -117,9 +121,12 @@ priv fn encode_prepass(
         again.end(mut encoder)
         meshes.encode_complete(mut core, mut encoder, mut profiler)
     }
-    if plan.occludes && targets.ao is .Some(ao) {
+    if light.screen.work is .Some(_) && light.screen.gathers_occlusion() {
+        light.screen.encode_gather(mut core, mut encoder, mut profiler)
+    } else if plan.occludes && targets.ao is .Some(ao) {
         let sample = core.pipe(.Ssao)
         let blur = core.pipe(.AoBlur)
+        let lens = light.lens.group
         post_pass(mut encoder, mut profiler, "ssao", ao.raw.view, sample, ao.sampling, lens)
         post_pass(mut encoder, mut profiler, "ao blur", ao.blurred.view, blur, ao.blurring, lens)
     }
@@ -284,7 +291,8 @@ priv fn encode_history(
 }
 
 /// Grades, tone maps and lays the frame's effects over the scene's light, onto `onto`: under a render scale into the
-/// picture that is upscaled, at the scene's size and display-encoded. (Resolved, it is at the output's already.)
+/// picture that is upscaled, at the scene's size and display-encoded; resolved, it is at the output's already and only
+/// sharpened.
 priv fn Renderer.encode_composite(
     mut r: Renderer, mut encoder: ig.gpu.Encoder, onto: ig.gpu.TextureView, format: ig.gpu.TextureFormat
     upscales: bool,
@@ -292,11 +300,18 @@ priv fn Renderer.encode_composite(
     let pipe: Pipe = if r.plan.laid_over { .Composite } else { .CompositeStill }
     let group = r.kept.composite ?? r.targets.composite
     let lens = r.light.lens.group
-    if upscales && !r.plan.resolves && r.targets.scaled is .Some(scaled) && r.core.has(.Upscale) {
-        let made = r.core.pipelines.output(mut r.core.gpu, pipe, SCALED_FORMAT)
-        post_pass(mut encoder, mut r.profiler, "composite", scaled.low.view, made, group, lens)
-        r.encode_upscale(mut encoder, onto, format)
-        return
+    if upscales && r.targets.scaled is .Some(scaled) && r.core.has(.Upscale) {
+        let into: Option<ScaledPicture> = if r.plan.resolves { .Some(scaled.full) } else { scaled.low }
+        if into is .Some(into) {
+            let made = r.core.pipe(if r.plan.laid_over { .CompositeScaled } else { .CompositeStillScaled })
+            post_pass(mut encoder, mut r.profiler, "composite", into.target.view, made, group, lens)
+            if r.plan.resolves {
+                r.encode_sharpen(mut encoder, onto, format)
+            } else {
+                r.encode_upscale(mut encoder, onto, format)
+            }
+            return
+        }
     }
     let made = r.core.pipelines.output(mut r.core.gpu, pipe, format)
     post_pass(mut encoder, mut r.profiler, "composite", onto, made, group, lens)
@@ -308,9 +323,19 @@ fn Renderer.encode_upscale(
     mut r: Renderer, mut encoder: ig.gpu.Encoder, onto: ig.gpu.TextureView, format: ig.gpu.TextureFormat,
 ) {
     let scaled = r.targets.scaled ?? return
-    let lens = r.light.lens.group
+    let low = scaled.low ?? return
     let upscale = r.core.pipe(.Upscale)
+    post_pass(
+        mut encoder, mut r.profiler, "upscale", scaled.full.target.view, upscale, low.reads, r.light.lens.group
+    )
+    r.encode_sharpen(mut encoder, onto, format)
+}
+
+/// Sharpens the display-encoded picture at the output's size (`Scaled.full`) into `onto`.
+priv fn Renderer.encode_sharpen(
+    mut r: Renderer, mut encoder: ig.gpu.Encoder, onto: ig.gpu.TextureView, format: ig.gpu.TextureFormat,
+) {
+    let scaled = r.targets.scaled ?? return
     let sharpen = r.core.pipelines.output(mut r.core.gpu, .Sharpen, format)
-    post_pass(mut encoder, mut r.profiler, "upscale", scaled.full.view, upscale, scaled.low_reads, lens)
-    post_pass(mut encoder, mut r.profiler, "sharpen", onto, sharpen, scaled.full_reads, lens)
+    post_pass(mut encoder, mut r.profiler, "sharpen", onto, sharpen, scaled.full.reads, r.light.lens.group)
 }

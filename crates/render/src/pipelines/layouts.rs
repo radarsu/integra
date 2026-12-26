@@ -74,7 +74,18 @@ pub(crate) fn view_b_entries(tier: Tier, variant: Variant) -> Vec<wgpu::BindGrou
             visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
             ..sampler_entry(3, wgpu::SamplerBindingType::Comparison)
         }),
-        variant.ao.then(|| texture_entry(4, float)),
+        // With the light on screen, an array: the occlusion, then what it bounces and the picture.
+        variant.ao.then(|| wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Texture {
+                sample_type: float,
+                view_dimension: match variant.screen {
+                    true => wgpu::TextureViewDimension::D2Array,
+                    false => wgpu::TextureViewDimension::D2,
+                },
+                multisampled: false,
+            },
+            ..texture_entry(4, float)
+        }),
         // Where the grass is burnt (`Burns`): blades are placed by it, in the vertex stage alone,
         // so it takes none of the fragment stage's textures (`scan_entries`).
         Some(wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX, ..texture_entry(5, float) }),
@@ -105,7 +116,7 @@ pub(crate) fn view_b_entries(tier: Tier, variant: Variant) -> Vec<wgpu::BindGrou
 
 /// Whether two variants bind the scene's group 0 alike ([`view_b_layout`]).
 pub(crate) fn same_bindings(a: Variant, b: Variant) -> bool {
-    (a.shadows, a.ao, a.shelter) == (b.shadows, b.ao, b.shelter)
+    (a.shadows, a.ao, a.screen, a.shelter) == (b.shadows, b.ao, b.screen, b.shelter)
 }
 
 /// A scan's group (`scenery.rs`), the textured pipelines' group 1: its maps, their sampler and

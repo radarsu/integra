@@ -776,6 +776,8 @@ impl Renderer {
             lights: self.local.gpu.as_ref(),
             water: self.water.as_ref(),
             temporal: None,
+            screen: None,
+            blur: None,
             scene_format,
             view_b: (&self.pipelines.view_b, self.pipelines.want.variant(self.caps.tier)),
         };

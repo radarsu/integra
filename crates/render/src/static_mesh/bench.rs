@@ -318,7 +318,8 @@ fn two_phase_occlusion_recovers_same_frame_images() {
     assert!(!renderer.meshes.two_phase_occlusion(), "resize invalidates the old pyramid");
     renderer.render_image(&covered).expect("still image draws independently");
     assert!(!renderer.meshes.two_phase_occlusion());
-    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+    let errors = renderer.take_errors();
+    assert!(errors.is_empty(), "{errors:?}");
 }
 
 #[test]

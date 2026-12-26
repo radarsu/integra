@@ -147,6 +147,8 @@ pub(crate) struct TemporalWork {
     pub(crate) into: usize,
     /// Models' motion is drawn ([`Moved`]).
     pub(crate) velocities: bool,
+    /// Something in the picture moved since the frame before (and there was one to move from).
+    pub(crate) moving: bool,
     seen: Seen,
 }
 
@@ -429,6 +431,11 @@ impl TemporalTargets {
         jitter(self.frame, phases(render, output))
     }
 
+    /// The frame's place in a cycle of eight, from 1: what turns the dithers it averages.
+    pub(crate) fn turn(&self) -> u32 {
+        self.frame % 8 + 1
+    }
+
     /// The next frame starts afresh.
     pub(crate) fn cut(&mut self) {
         self.cut = true;
@@ -476,7 +483,8 @@ impl TemporalTargets {
             depth: [frame.depth[0], frame.depth[1], density, 0.0],
         };
         self.uniform.write(queue, 0, bytemuck::bytes_of(&uniform));
-        TemporalWork { into: 1 - self.written, velocities, seen }
+        let moving = history && (velocities || previous != seen.view_proj);
+        TemporalWork { into: 1 - self.written, velocities, moving, seen }
     }
 
     /// `work` was drawn: its history is the next frame's.

@@ -86,7 +86,14 @@ fn all_off(settings: Settings) -> Settings {
         msaa: false,
         shadows: false,
         contact_shadows: false,
+        soft_shadows: false,
         ambient_occlusion: false,
+        bounce: ScreenDetail::Off,
+        surface_reflections: ScreenDetail::Off,
+        environment: false,
+        surface_detail: false,
+        motion_blur: 0.0,
+        grain: 0.0,
         occlusion_culling: false,
         probes: false,
         bloom: false,
@@ -106,6 +113,12 @@ fn all_off(settings: Settings) -> Settings {
         vfx_volumes: VolumeDetail::Off,
         ..settings
     }
+}
+
+/// `settings` with every frame drawn from its own scene alone: nothing reflected or bounced out of
+/// the picture before it, no map of the sky gone round over frames.
+fn on_its_own(settings: Settings) -> Settings {
+    Settings { bounce: ScreenDetail::Off, surface_reflections: ScreenDetail::Off, environment: false, ..settings }
 }
 
 fn mean_difference(a: &[u8], b: &[u8]) -> f32 {

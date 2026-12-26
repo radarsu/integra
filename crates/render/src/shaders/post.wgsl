@@ -1,6 +1,6 @@
 // Full-screen passes after the scene: screen-space ambient occlusion (from the prepass's view
 // normals and depths), bloom (the light above a soft knee, a 13-tap downsample chain and a
-// tent-filtered upsample chain, added back in place of the light it spread), depth of field for
+// tent-filtered upsample chain, added back in place of the light it spread), sun shafts through it, depth of field for
 // still images, the final composite (the impression of speed, a tint engulfing the picture or
 // time slowed, blows landing and being struck from one side, exposure and the eye's correction of it, white balance, AgX tone mapping with
 // contrast, the look, vignette, speed lines, dither, sRGB), the upscale of a picture drawn at a
@@ -56,6 +56,14 @@ struct Post {
     // The night's grade of dim light (`night_dim` in tone.wgsl): rgb its white balance at full
     // dimness over the grade's own, w the saturation lost there
     dim: vec4<f32>,
+    // The sun shafts: xy where the sun is (uv, may be off the picture), z their strength (0: none), w
+    // the picture's width over its height
+    shafts: vec4<f32>,
+    // The exposure of each part of the picture by its own light (`local_exposure`, `High`). x: how far
+    // the shade is lifted towards the mean, y: how far what is bright is held back (shares of the
+    // stops between them; 0, 0: none), z, w: the lowest log2 luminance of the grid's levels and the
+    // span they cover
+    local: vec4<f32>,
 };
 
 @group(0) @binding(0) var tex_a: texture_2d<f32>;
@@ -158,6 +166,54 @@ fn fs_bloom_up(in: FullOut) -> @location(0) vec4<f32> {
     }
     let own = textureSampleLevel(tex_b, linear_sampler, in.uv, 0.0).rgb;
     return vec4<f32>(sum + own, 1.0);
+}
+
+// ---- sun shafts --------------------------------------------------------------------------------
+//
+// What blooms round the sun, dragged out away from it: light through the air that whatever stands
+// before the sun cuts into shafts (Mitchell, "Volumetric Light Scattering as a Post-Process"). Two
+// passes over bloom's second level, the second's steps filling the gaps between the first's, so a
+// few taps each reach all the way.
+
+// Taps a pass.
+const SHAFT_TAPS: i32 = 10;
+// How far round the sun what is bright throws shafts, and how far they carry (screen heights).
+const SHAFT_SOURCE: f32 = 0.42;
+const SHAFT_REACH: f32 = 0.95;
+
+// `tex_a` along the way from `uv` to the sun, `share` of it in even steps, weighted by how near the
+// sun it is where `source` holds.
+fn shaft_walk(uv: vec2<f32>, share: f32, source: bool) -> vec3<f32> {
+    let step = (post.shafts.xy - uv) * (share / f32(SHAFT_TAPS));
+    var sum = vec3<f32>(0.0);
+    for (var i = 0; i < SHAFT_TAPS; i = i + 1) {
+        let at = uv + step * (f32(i) + 0.5);
+        if (any(at < vec2<f32>(0.0)) || any(at > vec2<f32>(1.0))) {
+            continue;
+        }
+        var w = 1.0;
+        if (source) {
+            let off = length((at - post.shafts.xy) * vec2<f32>(post.shafts.w, 1.0)) / SHAFT_SOURCE;
+            w = max(1.0 - off * off, 0.0);
+        }
+        // (The sun itself is a thousand times the sky round it: no brighter here than a glare.)
+        sum = sum + min(textureSampleLevel(tex_a, linear_sampler, at, 0.0).rgb, vec3<f32>(6.0)) * w;
+    }
+    return sum / f32(SHAFT_TAPS);
+}
+
+@fragment
+fn fs_shafts(in: FullOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(shaft_walk(in.uv, 1.0, true), 1.0);
+}
+
+// The shafts over bloom's own second level (`tex_b`), for the way up to spread.
+@fragment
+fn fs_shafts_over(in: FullOut) -> @location(0) vec4<f32> {
+    let off = length((in.uv - post.shafts.xy) * vec2<f32>(post.shafts.w, 1.0)) / SHAFT_REACH;
+    let carried = exp(-1.6 * off * off) * post.shafts.z;
+    let shafts = shaft_walk(in.uv, 1.0 / f32(SHAFT_TAPS), false) * carried;
+    return vec4<f32>(textureSampleLevel(tex_b, linear_sampler, in.uv, 0.0).rgb + shafts, 1.0);
 }
 
 // ---- composite ----------------------------------------------------------------------------------
@@ -436,12 +492,12 @@ fn edge_hold(uv: vec2<f32>, p: vec2<f32>) -> f32 {
     return amount * arc * rim;
 }
 
-fn grade_color(color: vec3<f32>) -> vec3<f32> {
+fn grade_color(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
     if (FLAT) {
         // Graded by the scene already (`encode_hdr`).
         return color;
     }
-    let exposed = color * exposure();
+    let exposed = local_exposure(color, uv) * exposure();
     let dim = night_dim(exposed, post.dim);
     if (post.balance.w > 0.5) {
         return linear_grade(exposed * post.balance.rgb * dim.rgb, dim.w, post.grade.y);
@@ -471,6 +527,18 @@ fn scene_cover(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(decode_hdr(stored.rgb), 1.0);
 }
 
+// Film grain over a display-encoded colour (`Settings::grain`): a new speckle every film frame,
+// the same in every channel, strongest in the middle tones and gone in black and white.
+fn grain(c: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
+    let turn = floor(fract(post.rush.y) * 24.0);
+    var p = fract(vec3<f32>(pixel.xyx) * vec3<f32>(0.1031, 0.1030, 0.0973) + turn * 0.0719);
+    p = p + dot(p, p.yzx + 33.33);
+    let a = fract((p.x + p.y) * p.z);
+    let b = fract((p.x + p.z) * p.y);
+    let l = luma(c);
+    return saturate(c + (a + b - 1.0) * post.tint.w * 4.0 * l * (1.0 - l));
+}
+
 // The picture written: `color` clamped, dithered where the shader encodes it, and `cover` as its
 // alpha, premultiplied in what is displayed (sRGB, as a page composites it: an sRGB target encodes
 // what is written, so the premultiplied encoding is written decoded).
@@ -478,10 +546,16 @@ fn composite_output(color: vec3<f32>, pixel: vec2<f32>, cover: f32) -> vec4<f32>
     var c = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
     if (post.a.z > 0.5) {
         c = srgb_encode(c);
+        if (post.tint.w > 0.0) {
+            c = grain(c, pixel);
+        }
         // Triangular dither of half a step against banding in 8-bit output.
         let r = fract(sin(dot(pixel, vec2<f32>(12.9898, 78.233))) * 43758.5453) + fract(sin(dot(pixel, vec2<f32>(39.3468, 11.135))) * 24634.6345) - 1.0;
         c = c + vec3<f32>(r / 255.0);
         return vec4<f32>(c * cover, cover);
+    }
+    if (post.tint.w > 0.0) {
+        c = srgb_decode(grain(srgb_encode(c), pixel));
     }
     if (cover < 1.0) {
         c = srgb_decode(srgb_encode(c) * cover);
@@ -493,7 +567,7 @@ fn composite_output(color: vec3<f32>, pixel: vec2<f32>, cover: f32) -> vec4<f32>
 @fragment
 fn fs_composite_still(in: FullOut) -> @location(0) vec4<f32> {
     let scene = scene_cover(in.uv);
-    var c = grade_color(with_bloom(scene.rgb, in.uv));
+    var c = grade_color(with_bloom(scene.rgb, in.uv), in.uv);
     // No vignette on the Flat path: its frames without a screen effect skip the composite.
     let d = in.uv - 0.5;
     let rim = select(dot(d, d) * 1.6, 0.0, FLAT);
@@ -552,7 +626,7 @@ fn fs_composite(in: FullOut) -> @location(0) vec4<f32> {
         let here = scene_at(uv);
         c = max(c + vec3<f32>(scene_at(uv - split).r - here.r, 0.0, scene_at(uv + split).b - here.b), vec3<f32>(0.0));
     }
-    c = grade_color(with_bloom(c, uv));
+    c = grade_color(with_bloom(c, uv), uv);
     // Where blows land, the picture lifts towards their tint, with the bright edge of each ring.
     for (var i = 0u; i < 2u; i = i + 1u) {
         let shape = select(blow_a, blow_b, i == 1u);

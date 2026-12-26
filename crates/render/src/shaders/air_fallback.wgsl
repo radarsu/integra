@@ -6,6 +6,10 @@ fn panorama_sky(d: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(0.0);
 }
 
+fn environment_light(r: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return vec3<f32>(0.0);
+}
+
 fn air_sky(d: vec3<f32>, disc: bool) -> vec3<f32> {
     return vec3<f32>(0.0);
 }

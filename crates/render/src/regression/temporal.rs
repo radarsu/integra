@@ -260,6 +260,57 @@ fn a_moving_model_leaves_no_trail() {
     assert!(trail < settled * 2.0 + 2.0, "a trail: column {trail} against {settled}");
 }
 
+/// What moves is smeared along its way, as an open shutter shows it (`Settings::motion_blur`), what
+/// stands still round it stays as sharp as without, and once it stands nothing is.
+#[test]
+fn what_moves_is_blurred_and_what_stands_is_not() {
+    let boxes = detail();
+    let picture = |motion_blur: f32, stops: bool| {
+        let mut renderer = open(Settings { temporal: true, motion_blur, ..on_its_own(base()) })?;
+        if motion_blur > 0.0 && renderer.targets.blur.is_none() {
+            return None;
+        }
+        let model = ball(&mut renderer);
+        let mut last = Vec::new();
+        for k in 0..if stops { 24 } else { 12 } {
+            let mut transform = IDENTITY;
+            transform[3] = [-1.4 + 0.12 * k.min(11) as f32, 0.0, -1.0, 1.0];
+            let models = [ModelInstance {
+                model,
+                transform,
+                bones: Shared::from(vec![integra_model::Rigid::IDENTITY]),
+                tints: Tints::NONE,
+                cloth: Shared::EMPTY,
+                flash: ModelInstance::NO_FLASH,
+                dissolve: ModelInstance::SOLID,
+            }];
+            let at = Frame { camera: camera([0.3, 1.3, 2.2]), boxes: &boxes, time: k as f32 / 60.0, ..frame(&models) };
+            last = draw(&mut renderer, &at);
+        }
+        let errors = renderer.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        Some(last)
+    };
+    let Some(blurred) = picture(1.0, false) else { return };
+    let (sharp, stood) = (picture(0.0, false).unwrap(), picture(1.0, true).unwrap());
+    write_images("INTEGRA_TEMPORAL_IMAGES", &[("motion-sharp", &sharp), ("motion-blurred", &blurred)], SIZE.0, SIZE.1);
+    let differ = |a: &[u8], b: &[u8], columns: std::ops::Range<usize>| {
+        a.chunks(4)
+            .zip(b.chunks(4))
+            .enumerate()
+            .filter(|(i, (p, q))| {
+                columns.contains(&(i % SIZE.0 as usize)) && p.iter().zip(*q).any(|(a, b)| a.abs_diff(*b) > 6)
+            })
+            .count()
+    };
+    let (width, third) = (SIZE.0 as usize, SIZE.0 as usize / 4);
+    let (smeared, still) = (differ(&blurred, &sharp, third..width - third), differ(&blurred, &sharp, width - third..width));
+    assert!(smeared > 40, "the ball's rims smear: {smeared} pixels differ");
+    assert_eq!(still, 0, "what stands still is as sharp as without");
+    let settled = picture(0.0, true).unwrap();
+    assert_eq!(differ(&stood, &settled, 0..width), 0, "nothing is blurred once it stands");
+}
+
 /// The most any column of picture `a` is off `b` (the mean over its pixels, levels of 255): a
 /// trail is a band of what moved behind it.
 fn worst_column(a: &[u8], b: &[u8]) -> f32 {

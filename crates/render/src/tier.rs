@@ -126,8 +126,14 @@ pub struct Variant {
     pub clouds: CloudDetail,
     /// The sun's shadow maps (shadows.wgsl, else shadows_off.wgsl).
     pub shadows: bool,
+    /// The sun's shadows soft with the distance to what casts them (shadows_soft.wgsl, `High` only),
+    /// else one filter for all of them (shadows_hard.wgsl).
+    pub soft: bool,
     /// Ambient occlusion or contact shadows, from the prepass (ao.wgsl, else ao_off.wgsl).
     pub ao: bool,
+    /// The light of what is on screen: reflections and bounced light read from the last frame's
+    /// picture (screen_light.wgsl, `High` only, with `ao`), else none (screen_light_off.wgsl).
+    pub screen: bool,
     /// The shelter map, while rain or snow may fall (shelter.wgsl, else shelter_off.wgsl).
     pub shelter: bool,
     /// The lens's resources at `High` (lens_high.wgsl: the eye's adaptation and the look table),
@@ -151,7 +157,9 @@ impl Variant {
         flat: false,
         clouds: CloudDetail::Marched,
         shadows: true,
+        soft: true,
         ao: true,
+        screen: true,
         shelter: true,
         lens: true,
         effects: EffectDetail::Full,
@@ -167,11 +175,15 @@ impl Variant {
         let full = Variant::FULL;
         let lens = self.lens && tier >= Tier::High;
         let skin = self.skin && tier >= Tier::High;
+        let soft = self.soft && tier >= Tier::High;
+        let screen = self.screen && tier >= Tier::High;
         Variant {
             flat: self.flat,
             clouds: if asks(Field::Clouds) { self.clouds } else { full.clouds },
             shadows: if asks(Field::Shadows) { self.shadows } else { full.shadows },
+            soft: if asks(Field::Soft) { soft } else { full.soft },
             ao: if asks(Field::Ao) { self.ao } else { full.ao },
+            screen: if asks(Field::Screen) { screen } else { full.screen },
             shelter: if asks(Field::Shelter) { self.shelter } else { full.shelter },
             lens: if asks(Field::Lens) { lens } else { full.lens },
             effects: if asks(Field::Effects) { self.effects } else { full.effects },
@@ -186,7 +198,9 @@ enum Field {
     Flat,
     Clouds,
     Shadows,
+    Soft,
     Ao,
+    Screen,
     Shelter,
     Lens,
     Effects,
@@ -203,7 +217,9 @@ enum When {
     Cloudy,
     Clouds(CloudDetail),
     Shadows(bool),
+    Soft(bool),
     Ao(bool),
+    Screen(bool),
     Shelter(bool),
     Lens(bool),
     Effects(EffectDetail),
@@ -219,7 +235,9 @@ impl When {
             When::Cloudy => v.clouds != CloudDetail::Off,
             When::Clouds(detail) => v.clouds == detail,
             When::Shadows(on) => v.shadows == on,
+            When::Soft(on) => v.soft == on,
             When::Ao(on) => v.ao == on,
+            When::Screen(on) => v.screen == on,
             When::Shelter(on) => v.shelter == on,
             When::Lens(on) => v.lens == on,
             When::Effects(detail) => v.effects == detail,
@@ -234,7 +252,9 @@ impl When {
             When::Flat(_) => Some(Field::Flat),
             When::Cloudy | When::Clouds(_) => Some(Field::Clouds),
             When::Shadows(_) => Some(Field::Shadows),
+            When::Soft(_) => Some(Field::Soft),
             When::Ao(_) => Some(Field::Ao),
+            When::Screen(_) => Some(Field::Screen),
             When::Shelter(_) => Some(Field::Shelter),
             When::Lens(_) => Some(Field::Lens),
             When::Effects(_) => Some(Field::Effects),
@@ -259,6 +279,19 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// Its WGSL: what was compiled in, or in a native debug build with `INTEGRA_SHADERS` naming this
+    /// crate's `src/shaders`, the file there as it is now, so a shader is tuned without a rebuild.
+    fn code(&self) -> &'static str {
+        #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+        if let Some(folder) = std::env::var_os("INTEGRA_SHADERS") {
+            let path = std::path::Path::new(&folder).join(self.name);
+            let code = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            // Kept for the process's life, as what is compiled in is: a module is assembled once.
+            return Box::leak(code.into_boxed_str());
+        }
+        self.code
+    }
+
     fn for_tier(&self, tier: Tier) -> bool {
         self.only.is_none_or(|t| t == tier)
     }
@@ -323,8 +356,12 @@ macro_rules! scene {
             wgsl!("clouds_off.wgsl").when(When::Clouds(CloudDetail::Off)),
             wgsl!("shadows.wgsl").when(When::Shadows(true)),
             wgsl!("shadows_off.wgsl").when(When::Shadows(false)),
+            wgsl!("shadows_soft.wgsl", Tier::High).when(When::Soft(true)),
+            wgsl!("shadows_hard.wgsl").when(When::Soft(false)),
             wgsl!("ao.wgsl").when(When::Ao(true)),
             wgsl!("ao_off.wgsl").when(When::Ao(false)),
+            wgsl!("screen_light.wgsl", Tier::High).when(When::Screen(true)),
+            wgsl!("screen_light_off.wgsl").when(When::Screen(false)),
             wgsl!("shelter.wgsl").when(When::Shelter(true)),
             wgsl!("shelter_off.wgsl").when(When::Shelter(false)),
             wgsl!("weathered.wgsl").when(When::Flat(false)),
@@ -381,6 +418,7 @@ const POST: &[Source] = &[
     wgsl!("hdr.wgsl"),
     wgsl!("tone.wgsl"),
     wgsl!("look.wgsl"),
+    wgsl!("contact.wgsl"),
     wgsl!("post.wgsl"),
     wgsl!("occlusion.wgsl"),
     wgsl!("lens_fallback.wgsl").when(When::Lens(false)),
@@ -516,6 +554,13 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
     ("post", BOTH, POST),
     ("post still", BOTH, POST),
     ("exposure", &[Tier::High], &[wgsl!("hdr.wgsl"), wgsl!("look.wgsl"), wgsl!("exposure.wgsl")]),
+    // The light on screen (screen_light.rs): the occlusion and bounced light gathered, and the
+    // picture kept for the next frame.
+    (crate::screen_light::MODULE, &[Tier::High], &[wgsl!("contact.wgsl"), wgsl!("screen_gather.wgsl")]),
+    // The sky's environment map (environment.rs): compute, so `High` only.
+    (crate::environment::MODULE, &[Tier::High], scene![wgsl!("environment.wgsl")]),
+    // What moves blurred along its way (motion_blur.rs).
+    (crate::motion_blur::MODULE, &[Tier::High], &[wgsl!("motion_blur.wgsl")]),
     // Temporal anti-aliasing and upscaling (temporal.rs): the resolve, and the models' motion.
     (crate::temporal::MODULE, &[Tier::High], &[wgsl!("hdr.wgsl"), wgsl!("temporal.wgsl")]),
     (crate::temporal::VELOCITY_MODULE, &[Tier::High], &[wgsl!("velocity.wgsl")]),
@@ -674,13 +719,20 @@ struct Assembled {
 /// order), the tier's constants, then the declarations of the used sources, in order, that its
 /// entry points reach (`reached`), without comments or blank lines.
 fn assemble(tier: Tier, variant: Variant, label: &str, sources: &[Source]) -> Assembled {
-    // Only `High` has the lens's resources, and compute skinning.
-    let variant = Variant { lens: variant.lens && tier >= Tier::High, skin: variant.skin && tier >= Tier::High, ..variant };
+    // Only `High` has the lens's resources, compute skinning, soft shadows and the light on screen.
+    let high = tier >= Tier::High;
+    let variant = Variant {
+        lens: variant.lens && high,
+        skin: variant.skin && high,
+        soft: variant.soft && high,
+        screen: variant.screen && high,
+        ..variant
+    };
     let sources: Vec<&Source> = sources.iter().filter(|s| s.used(tier, variant)).collect();
     let mut directives: Vec<(&str, (&'static str, usize))> = Vec::new();
     let mut body: Vec<(&str, (&'static str, usize))> = Vec::new();
     for source in &sources {
-        for (n, line) in source.code.lines().enumerate() {
+        for (n, line) in source.code().lines().enumerate() {
             if is_directive(line) {
                 if !directives.iter().any(|(d, _)| *d == line.trim()) {
                     directives.push((line.trim(), (source.name, n + 1)));
@@ -911,7 +963,9 @@ mod tests {
             flat: false,
             clouds: CloudDetail::Off,
             shadows: false,
+            soft: false,
             ao: false,
+            screen: false,
             shelter: false,
             lens: false,
             effects: EffectDetail::Low,
@@ -922,7 +976,9 @@ mod tests {
             Variant { flat: true, ..full },
             Variant { clouds: CloudDetail::Off, ..full },
             Variant { shadows: false, ..full },
-            Variant { ao: false, ..full },
+            Variant { soft: false, ..full },
+            Variant { ao: false, screen: false, ..full },
+            Variant { screen: false, ..full },
             Variant { shelter: false, ..full },
             Variant { lens: false, ..full },
             Variant { effects: EffectDetail::Low, ..full },
@@ -945,11 +1001,13 @@ mod tests {
         let mut out = Vec::new();
         for flat in [false, true] {
             for clouds in [CloudDetail::Off, CloudDetail::Flat, CloudDetail::Marched] {
-                for bits in 0..64u32 {
+                for bits in 0..256u32 {
                     for effects in [EffectDetail::Low, EffectDetail::Full] {
                         out.push(Variant {
                             skin: bits & 16 != 0,
                             packed: bits & 32 != 0,
+                            soft: bits & 64 != 0,
+                            screen: bits & 128 != 0,
                             flat,
                             clouds,
                             shadows: bits & 1 != 0,

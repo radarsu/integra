@@ -1,5 +1,6 @@
-// Screen-space ambient occlusion and contact shadows, from the view normals and depths of the prepass
-// at half the scene's resolution, and the blur both go through.
+// Screen-space ambient occlusion and contact shadows (contact.wgsl), from the view normals and depths
+// of the prepass at half the scene's resolution, and the blur both go through. Where light bounces on
+// screen (`Settings::bounce`) screen_gather.wgsl finds both in its place.
 //
 // Occlusion is how much of a surface's hemisphere, weighted by the cosine, is shut within `post.ao.z`
 // metres. It is integrated slice by slice through the view vector as ground-truth ambient occlusion
@@ -22,12 +23,6 @@ const FALLOFF: f32 = 0.84;
 // The most a radius spans, pixels: closer up it shrinks in metres instead, so a close-up stays cheap.
 const MOST_RADIUS: f32 = 72.0;
 
-// Where in view space the prepass's pixel at `uv` lies, `depth` metres before the eye.
-fn view_position(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-    let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    return vec3<f32>(ndc.x * depth / post.ao.x, ndc.y * depth / post.ao.y, -depth);
-}
-
 // The first `n` of 32 bits.
 fn first_bits(n: u32) -> u32 {
     return select((1u << (n & 31u)) - 1u, 0xffffffffu, n >= 32u);
@@ -47,7 +42,7 @@ struct Slice {
 fn shut_by(s: Slice, pixel: vec2<i32>, size: vec2<i32>, side: f32) -> u32 {
     let inside = all(pixel >= vec2<i32>(0)) && all(pixel < size);
     let held = clamp(pixel, vec2<i32>(0), size - 1);
-    let to = view_position((vec2<f32>(held) + 0.5) / vec2<f32>(size), textureLoad(tex_a, held, 0).w) - s.p;
+    let to = view_position((vec2<f32>(held) + 0.5) / vec2<f32>(size), textureLoad(tex_a, held, 0).w, post.ao.xy) - s.p;
     // Along the view vector (its front, its back) and aside of it.
     let toward = dot(to, s.v);
     let far2 = dot(to, to);
@@ -101,47 +96,6 @@ fn slice_open(p: vec3<f32>, n: vec3<f32>, at: vec2<f32>, size: vec2<i32>, noise:
     return vec2<f32>(1.0 - 0.25 * (dot(near, shut_near) + dot(far, shut_far)) / whole, share * whole * 0.25);
 }
 
-// Steps of a contact shadow's march.
-const CONTACT_STEPS: i32 = 12;
-
-// Contact shadows: how much of the sun reaches view-space point `p` (normal `n`, `depth` metres
-// away) past what the prepass's depth holds between it and the sun, a short march away (`post.contact`):
-// 1 lit, 0 shadowed. A sample nearer the eye than the ray, by no more than a depth sample's
-// thickness, blocks it; the march starts a step off the surface, `dither` of a step further.
-fn contact_shadow(p: vec3<f32>, n: vec3<f32>, depth: f32, size: vec2<i32>, dither: f32) -> f32 {
-    let toward = post.contact.xyz;
-    let length = post.contact.w;
-    let fade = 1.0 - smoothstep(post.contact_fade.x, post.contact_fade.y, depth);
-    // Facing away from the sun, the surface's own shading is dark already.
-    if (length <= 0.0 || fade <= 0.0 || dot(n, toward) <= 0.0) {
-        return 1.0;
-    }
-    // Off the surface by about a half-resolution pixel's footprint, so it does not shadow itself.
-    let pixel_m = 2.0 * depth / (post.ao.y * f32(size.y));
-    let start = p + n * pixel_m;
-    let step = length / f32(CONTACT_STEPS);
-    let bias = pixel_m + 0.002 * depth;
-    for (var i = 0; i < CONTACT_STEPS; i = i + 1) {
-        let q = start + toward * step * (f32(i) + dither);
-        if (q.z > -0.05) {
-            break;
-        }
-        let ndc = vec2<f32>(q.x * post.ao.x / -q.z, q.y * post.ao.y / -q.z);
-        let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
-            break;
-        }
-        let seen = textureLoad(tex_a, clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - 1), 0).w;
-        let behind = -q.z - seen;
-        if (behind > bias && behind < post.contact_fade.z + bias) {
-            // Softer the further along the march it is blocked.
-            let along = (f32(i) + dither) / f32(CONTACT_STEPS);
-            return 1.0 - fade * (1.0 - along * along);
-        }
-    }
-    return 1.0;
-}
-
 // r: how much of one slice of the hemisphere is open, g: view depth, b: how much of the sun a short march
 // lets by, a: the slice's share of the hemisphere.
 @fragment
@@ -156,12 +110,13 @@ fn fs_ssao(in: FullOut) -> @location(0) vec4<f32> {
     // Sixteen turns in 4×4 pixels, and four offsets: every row and column of them has each (Jimenez 2016).
     let turn = f32((((pixel.x + pixel.y) & 3) << 2u) + (pixel.x & 3)) / 16.0;
     let offset = f32((pixel.y - pixel.x) & 3) * 0.25 + 0.125;
-    let contact = contact_shadow(view_position(in.uv, g.w), n, g.w, size, turn);
+    let p = view_position(in.uv, g.w, post.ao.xy);
+    let contact = contact_shadow(tex_a, post.contact, post.contact_fade.xyz, post.ao.xy, p, n, g.w, size, turn);
     if (post.contact_fade.w < 0.5) {
         return vec4<f32>(1.0, g.w, contact, 1.0);
     }
     // A step of the depth's 11 bits nearer, so a flat surface does not shut its own sky.
-    let open = slice_open(view_position(in.uv, g.w * 0.9992), n, in.clip.xy, size, vec2<f32>(turn, offset));
+    let open = slice_open(p * 0.9992, n, in.clip.xy, size, vec2<f32>(turn, offset));
     return vec4<f32>(open.x, g.w, contact, open.y);
 }
 
@@ -178,7 +133,7 @@ fn fs_ao_blur(in: FullOut) -> @location(0) vec4<f32> {
     // How far along the normal a metre of depth goes at a pixel (its ray against the normal): here, and
     // the change from one pixel to the next.
     let n = normalize(textureLoad(tex_b, pixel, 0).xyz);
-    let rise = dot(n, view_position(in.uv, 1.0));
+    let rise = dot(n, view_position(in.uv, 1.0, post.ao.xy));
     let across = vec2<f32>(n.x, -n.y) * 2.0 / (post.ao.xy * vec2<f32>(size));
     let near = 1.0 / (0.01 * depth + 0.01);
     var open = 0.0;

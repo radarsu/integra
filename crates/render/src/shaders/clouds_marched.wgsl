@@ -177,7 +177,7 @@ fn cloud_near(
         // missed sample by sample.
         let soft = detail * 0.2;
         // (The finest billows only at the skin, where they show.)
-        let field = cloud_field(amount, p, h, select(2, 3, taken < 3), detail) + soft;
+        let field = cloud_field(amount, p, h, select(3, 5, taken < 3), detail) + soft;
         // Inside, step by how deep in the field says the point is (finely near the skin).
         let span = clamp(field * thickness * 0.3, least, min(inner * 5.0, dt));
         if (field <= 0.0) {

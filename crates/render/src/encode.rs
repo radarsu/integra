@@ -5,6 +5,10 @@ use crate::bound::Bound;
 use crate::shadow_cache::TileWork;
 use crate::static_mesh::Layer;
 
+/// Samples a still draws before the ones it keeps, for the picture they reflect and gather light
+/// from (screen_light.rs).
+const SCREEN_SETTLES: u32 = 2;
+
 /// A picture on its way back from the GPU ([`Renderer::start_reading`]).
 pub struct Reading {
     buffer: wgpu::Buffer,
@@ -153,6 +157,14 @@ impl Renderer {
             self.encode(encoder, plan, target, format, true);
             self.clouds_drawn(plan);
             self.temporal_drawn(plan);
+            self.screen_drawn(plan);
+        }
+    }
+
+    /// The frame `plan` was encoded: its picture is what the next one reflects (screen_light.rs).
+    pub(crate) fn screen_drawn(&mut self, plan: &Plan) {
+        if let (Some(work), Some(targets)) = (&plan.screen, &mut self.targets.screen) {
+            targets.drawn(work);
         }
     }
 
@@ -263,7 +275,11 @@ impl Renderer {
             // Geometry, culling, lighting and all uploads are identical between samples.
             // Only the main view's subpixel offset changes; the shadow atlas is drawn once.
             let mut plan = self.prepare(frame, [0.0; 2], false, 1.0 / samples as f32, true, true);
-            for i in 0..samples {
+            // The light on screen is the last picture's: frames of it that are not taken come first.
+            let settle = if plan.screen.is_some() { SCREEN_SETTLES } else { 0 };
+            for i in 0..settle + samples {
+                let settled = i.checked_sub(settle);
+                let i = settled.unwrap_or(i);
                 let jitter = if samples == 1 { [0.0, 0.0] } else { [halton(i + 1, 2) - 0.5, halton(i + 1, 3) - 0.5] };
                 let camera = &frame.camera;
                 let (w, h) = self.render_size();
@@ -280,14 +296,20 @@ impl Renderer {
                 let mut encoder =
                     self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("image sample") });
                 let Some((current, sums)) = &self.targets.accumulation else { unreachable!() };
-                if i == 0 {
+                if settled == Some(0) {
                     clear(&mut encoder, &sums[0].view);
                 }
                 self.encode(&mut encoder, &plan, &current.view, FLOAT_FORMAT, false);
                 plan.shadows = false;
                 plan.skin = false;
-                (plan.air.tables, plan.air.sky) = (false, false);
+                (plan.air.tables, plan.air.sky, plan.air.environment) = (false, false, None);
                 plan.lens = plan.lens.map(|work| post::LensWork { bake: false, ..work });
+                if settled.is_none() {
+                    self.queue.submit([encoder.finish()]);
+                    self.meshes.submitted();
+                    self.read_picture(&mut plan);
+                    continue;
+                }
                 let from = (i % 2) as usize;
                 let to = &sums[1 - from].view;
                 self.fullscreen(
@@ -301,12 +323,21 @@ impl Renderer {
                 self.meshes.submitted();
             }
         } else {
-            let plan = self.prepare(frame, [0.0, 0.0], false, 1.0, true, true);
-            let mut encoder =
-                self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("image") });
-            self.encode(&mut encoder, &plan, &image_view, IMAGE_FORMAT, true);
-            self.queue.submit([encoder.finish()]);
-            self.meshes.submitted();
+            let mut plan = self.prepare(frame, [0.0, 0.0], false, 1.0, true, true);
+            let settle = if plan.screen.is_some() { SCREEN_SETTLES } else { 0 };
+            for _ in 0..=settle {
+                let mut encoder =
+                    self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("image") });
+                self.encode(&mut encoder, &plan, &image_view, IMAGE_FORMAT, true);
+                self.queue.submit([encoder.finish()]);
+                self.meshes.submitted();
+                self.read_picture(&mut plan);
+            }
+        }
+
+        // What the light on screen holds is the still's, not the last frame's.
+        if let Some(screen) = &mut self.targets.screen {
+            screen.forget();
         }
 
         let mut encoder =
@@ -314,12 +345,12 @@ impl Renderer {
         if accumulate {
             let last = (samples % 2) as usize;
             let group = &self.targets.copy_groups[last];
-            match &self.targets.scaled {
-                Some(scaled) => {
+            match self.targets.scaled.as_ref().and_then(|s| s.low.as_ref()) {
+                Some((low, _)) => {
                     self.fullscreen(
                         &mut encoder,
                         "copy",
-                        &scaled.low.view,
+                        &low.view,
                         self.pipelines.copy_scaled.as_ref().expect(IMAGE_PIPELINES),
                         group,
                     );
@@ -337,6 +368,19 @@ impl Renderer {
         // The UI goes on once, over the averaged frame (it is pixel-aligned: no jitter).
         self.encode_ui(&mut encoder, &image_view, IMAGE_FORMAT, frame.ui.as_ref());
         self.read_back(encoder, &texture)
+    }
+
+    /// A still's next sample reads the picture the last one of `plan` left, seen as it is.
+    fn read_picture(&mut self, plan: &mut Plan) {
+        let (Some(work), Some(targets)) = (&mut plan.screen, &mut self.targets.screen) else { return };
+        targets.go_on(&self.queue, work);
+        let (previous, screen) = work.uniform(&self.settings);
+        let part = [previous[0], previous[1], previous[2], previous[3], screen];
+        self.scene_buffer.write(
+            &self.queue,
+            std::mem::offset_of!(SceneUniform, previous) as u64,
+            bytemuck::bytes_of(&part),
+        );
     }
 
     /// Draw `paint` (if any) over what `target` already holds.
@@ -761,7 +805,7 @@ impl Renderer {
             tables.encode(encoder, &plan.air, frame, &self.profiler);
         }
 
-        // 2. Ambient occlusion: half-resolution normals and depth (also depth of field's), SAO,
+        // 2. Ambient occlusion: half-resolution normals and depth (also depth of field's), the occlusion,
         // blur.
         if let (true, Some((pre_color, pre_depth))) = (plan.prepass, &t.prepass) {
             let two_phase = self.meshes.two_phase_occlusion();
@@ -831,11 +875,18 @@ impl Renderer {
                 drop(pass);
                 self.meshes.complete_occlusion(encoder, &self.profiler);
             }
-            if let (true, Some(ao), Some(ssao), Some(blur)) =
-                (plan.ambient_occlusion || plan.contact_shadows, &t.ao, &p.ssao, &p.ao_blur)
-            {
-                self.fullscreen(encoder, "ssao", &ao.raw.view, ssao, &ao.ssao_group);
-                self.fullscreen(encoder, "ao blur", &ao.ao.view, blur, &ao.blur_group);
+            match (&plan.screen, &t.screen, &self.screen) {
+                (Some(work), Some(targets), Some(gpu)) if work.bounces() => {
+                    targets.encode_gather(encoder, &self.profiler, gpu);
+                }
+                _ => {
+                    if let (true, Some(ao), Some(ssao), Some(blur)) =
+                        (plan.ambient_occlusion || plan.contact_shadows, &t.ao, &p.ssao, &p.ao_blur)
+                    {
+                        self.fullscreen(encoder, "ssao", &ao.raw.view, ssao, &ao.ssao_group);
+                        self.fullscreen(encoder, "ao blur", &ao.ao, blur, &ao.blur_group);
+                    }
+                }
             }
         } else {
             self.meshes.encode_occlusion_cull(encoder, &self.profiler, false);
@@ -974,6 +1025,21 @@ impl Renderer {
             _ => None,
         };
 
+        // The picture kept for the next frame to reflect and gather light from (screen_light.rs).
+        if let (Some(_), Some(targets), Some(gpu)) = (&plan.screen, &t.screen, &self.screen) {
+            targets.encode_picture(encoder, &self.profiler, gpu, resolved.map(|(into, _)| into));
+        }
+
+        // The resolved picture blurred along its motion (motion_blur.rs): what bloom and the
+        // composite read from here on.
+        let blurred = match (resolved, &t.blur, &self.blur) {
+            (Some((into, _)), Some((targets, groups)), Some(gpu)) if plan.blurred => {
+                targets.encode(encoder, &self.profiler, gpu, into);
+                Some(groups)
+            }
+            _ => None,
+        };
+
         // The eye meters the scene and adapts (`High`): bloom's knee and the composite read it.
         if let (Some(lens), Some(work)) = (&self.lens, plan.lens) {
             match resolved {
@@ -986,14 +1052,23 @@ impl Renderer {
         if let (true, Some(first), Some(down), Some(up)) = (plan.bloom, &p.bloom_first, &p.bloom_down, &p.bloom_up) {
             for (i, level) in t.bloom_down.iter().enumerate() {
                 let pipeline = if i == 0 { first } else { down };
-                let group = match resolved {
-                    Some((into, targets)) if i == 0 => &targets.bloom_first[into],
+                let group = match (resolved, blurred) {
+                    (_, Some([first, _])) if i == 0 => first,
+                    (Some((into, targets)), _) if i == 0 => &targets.bloom_first[into],
                     _ => &t.bloom_down_groups[i],
                 };
                 self.fullscreen(encoder, "bloom down", &level.view, pipeline, group);
             }
+            // The sun's shafts over the second level, on the way up from it.
+            let shafts = t.shafts.as_ref().zip(p.shafts.as_ref()).filter(|_| plan.shafts);
             for i in (0..t.bloom_up.len()).rev() {
-                self.fullscreen(encoder, "bloom up", &t.bloom_up[i].view, up, &t.bloom_up_groups[i]);
+                let mut group = &t.bloom_up_groups[i];
+                if let (1, Some((s, [drag, over]))) = (i, shafts) {
+                    self.fullscreen(encoder, "sun shafts", &s.dragged.view, drag, &s.groups[0]);
+                    self.fullscreen(encoder, "sun shafts", &s.over.view, over, &s.groups[1]);
+                    group = &s.up_group;
+                }
+                self.fullscreen(encoder, "bloom up", &t.bloom_up[i].view, up, group);
             }
         }
 
@@ -1430,21 +1505,19 @@ impl Renderer {
     ) {
         // Under a render scale the composite goes into the picture upscaled; without one it draws
         // straight into `target`, sampling the scene at whatever size it was drawn. Resolved
-        // temporally, the picture is at the output's size already.
+        // temporally, the picture is at the output's size already, and only sharpened.
         let resolved = plan.temporal.as_ref().zip(self.targets.temporal.as_ref());
-        let scaled = self
-            .targets
-            .scaled
-            .as_ref()
-            .filter(|_| upscale && self.pipelines.upscale.is_some() && resolved.is_none());
-        let (into, into_format) = match scaled {
-            Some(scaled) => (&scaled.low.view, SCALED_FORMAT),
-            None => (target, format),
+        let scaled = self.targets.scaled.as_ref().filter(|_| upscale && self.sharpens());
+        let (into, into_format) = match (scaled, resolved) {
+            (Some(Scaled { full, .. }), Some(_)) => (&full.view, SCALED_FORMAT),
+            (Some(Scaled { low: Some((low, _)), .. }), None) => (&low.view, SCALED_FORMAT),
+            _ => (target, format),
         };
         let composite = &self.pipelines.composite[&into_format];
-        let group = match (&self.targets.dof, plan.dof, resolved) {
-            (_, _, Some((work, targets))) => &targets.composite[work.into],
-            (Some((_, _, composite)), true, _) => composite,
+        let group = match (&self.targets.dof, plan.dof, resolved, &self.targets.blur) {
+            (_, _, Some(_), Some((_, [_, blurred]))) if plan.blurred => blurred,
+            (_, _, Some((work, targets)), _) => &targets.composite[work.into],
+            (Some((_, _, composite)), true, _, _) => composite,
             _ => &self.targets.composite_group,
         };
         self.fullscreen(
@@ -1454,8 +1527,23 @@ impl Renderer {
             if plan.post_effects { &composite.effects } else { &composite.still },
             group,
         );
-        if scaled.is_some() {
-            self.encode_upscale(encoder, target, format);
+        match (scaled, resolved) {
+            (Some(scaled), Some(_)) => self.encode_sharpen(encoder, scaled, target, format),
+            (Some(Scaled { low: Some(_), .. }), None) => self.encode_upscale(encoder, target, format),
+            _ => {}
+        }
+    }
+
+    /// The display-encoded picture at the output's size ([`Scaled::full`]), sharpened into `target`.
+    fn encode_sharpen(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        scaled: &Scaled,
+        target: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+    ) {
+        if let Some(sharpen) = &self.pipelines.composite[&format].sharpen {
+            self.fullscreen(encoder, "sharpen", target, sharpen, &scaled.full_group);
         }
     }
 
@@ -1467,13 +1555,13 @@ impl Renderer {
         target: &wgpu::TextureView,
         format: wgpu::TextureFormat,
     ) {
-        let (Some(scaled), Some(upscale), Some(sharpen)) =
-            (&self.targets.scaled, &self.pipelines.upscale, &self.pipelines.composite[&format].sharpen)
+        let (Some(scaled @ Scaled { low: Some((_, low)), .. }), Some(upscale)) =
+            (&self.targets.scaled, &self.pipelines.upscale)
         else {
             return;
         };
-        self.fullscreen(encoder, "upscale", &scaled.full.view, upscale, &scaled.low_group);
-        self.fullscreen(encoder, "sharpen", target, sharpen, &scaled.full_group);
+        self.fullscreen(encoder, "upscale", &scaled.full.view, upscale, low);
+        self.encode_sharpen(encoder, scaled, target, format);
     }
 
     /// A full-screen pass of the post module, its draw counted and its time taken.

@@ -7,6 +7,7 @@
 //! | multiple scattering | [`MULTIPLE`] | the medium changes | one thread a texel, `MULTIPLE_RAYS` × `MULTIPLE_STEPS` samples |
 //! | sky view | [`SKY_VIEW`] | the medium, the sun or moon, or the eye's height (by [`EYE_STEP`]) changes | one thread a texel, `SKY_STEPS` samples, two bodies |
 //! | aerial perspective | [`AERIAL`] | every frame (it follows the camera) | one thread a column, `AERIAL_STEPS` samples a slice, two bodies |
+//! | the sky's environment map | [`TRANSMITTANCE`], [`environment::LEVELS`](crate::environment::LEVELS) layers | every frame, a layer (`environment.rs`) | one thread a texel |
 //! | volume | [`Volumetrics`]'s grid | every frame, when on | one thread a column, a sample a slice: one shadow tap, the local lights, the fog it passes through |
 //!
 //! The volume reaches as far as the shadows do ([`Lighting::shadow_distance`](crate::Lighting)),
@@ -26,11 +27,13 @@
 use integra_math::ease::smoothstep;
 
 use crate::atmosphere::{self, Model};
+use crate::environment::{self, Environment, Refresh};
 use crate::lighting::Lighting;
 use crate::math::Vec3;
 use crate::uploads;
 
-pub(crate) const TRANSMITTANCE: (u32, u32) = (256, 64);
+/// (The sky's environment map shares its array, `environment.rs`, and so its size.)
+pub(crate) const TRANSMITTANCE: (u32, u32) = (256, 128);
 pub(crate) const MULTIPLE: (u32, u32) = (32, 32);
 pub(crate) const SKY_VIEW: (u32, u32) = (256, 128);
 pub(crate) const AERIAL: [u32; 3] = [32, 32, 32];
@@ -133,6 +136,8 @@ pub(crate) struct AirPlan {
     pub(crate) sky: bool,
     pub(crate) aerial: bool,
     pub(crate) volume: bool,
+    /// What of the sky's environment map is redone (none: it is off).
+    pub(crate) environment: Option<Refresh>,
 }
 
 /// What a sky view was made for.
@@ -176,7 +181,11 @@ pub(crate) struct AirTables {
     device: wgpu::Device,
     pipeline_cache: Option<wgpu::PipelineCache>,
     sampler: wgpu::Sampler,
+    /// The transmittance table, and in the layers after it the sky's environment map while there is
+    /// one: what the scene binds, and the table alone.
+    maps: wgpu::TextureView,
     transmittance: Table,
+    environment: Option<Environment>,
     multiple: Table,
     sky_view: Table,
     pub(crate) panorama: Option<crate::panorama::Panorama>,
@@ -202,12 +211,14 @@ pub(crate) struct AirTables {
 /// frame's view, scene and shadows.
 pub(crate) struct FrameAir {
     scene_group: wgpu::BindGroup,
+    /// What the environment map's capture reads the sky from, while there is one.
+    sky_group: Option<wgpu::BindGroup>,
     volume: Option<(Table, wgpu::BindGroup, [u32; 3])>,
     /// A 1×1×1 stand-in the scene reads when there is no volume.
     empty: Option<Table>,
 }
 
-fn storage(binding: u32, dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn storage(binding: u32, dimension: wgpu::TextureViewDimension) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -220,7 +231,7 @@ fn storage(binding: u32, dimension: wgpu::TextureViewDimension) -> wgpu::BindGro
     }
 }
 
-fn sampled(
+pub(crate) fn sampled(
     binding: u32,
     dimension: wgpu::TextureViewDimension,
     stages: wgpu::ShaderStages,
@@ -237,7 +248,7 @@ fn sampled(
     }
 }
 
-fn sampler_at(binding: u32, stages: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn sampler_at(binding: u32, stages: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: stages,
@@ -246,7 +257,7 @@ fn sampler_at(binding: u32, stages: wgpu::ShaderStages) -> wgpu::BindGroupLayout
     }
 }
 
-fn uniform_at(binding: u32) -> wgpu::BindGroupLayoutEntry {
+pub(crate) fn uniform_at(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::COMPUTE,
@@ -264,21 +275,44 @@ pub(crate) fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     let stages = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
     [
         sampler_at(9, stages),
-        sampled(10, wgpu::TextureViewDimension::D2, stages),
+        sampled(10, wgpu::TextureViewDimension::D2Array, stages),
         sampled(11, wgpu::TextureViewDimension::D2, stages),
         sampled(12, wgpu::TextureViewDimension::D3, stages),
         sampled(13, wgpu::TextureViewDimension::D3, stages),
     ]
 }
 
-fn entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+pub(crate) fn entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
     wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) }
 }
 
 impl AirTables {
-    pub(crate) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> AirTables {
+    /// The tables, with the sky's environment map if `reflected` ([`Settings::environment`](crate::Settings)).
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+        reflected: bool,
+    ) -> AirTables {
         let d2 = wgpu::TextureDimension::D2;
-        let transmittance = table(device, "air transmittance", [TRANSMITTANCE.0, TRANSMITTANCE.1, 1], d2);
+        let layers = if reflected { environment::LEVELS } else { 0 };
+        let maps = table(device, "air transmittance", [TRANSMITTANCE.0, TRANSMITTANCE.1, 1 + layers], d2);
+        let texture = maps.view.texture();
+        let layer = |layer: u32| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("air transmittance"),
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        };
+        let transmittance = Table { view: layer(0) };
+        let layers: Vec<_> = (0..layers).map(|k| layer(1 + k)).collect();
+        let maps = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
         let multiple = table(device, "air multiple scattering", [MULTIPLE.0, MULTIPLE.1, 1], d2);
         let sky_view = table(device, "air sky view", [SKY_VIEW.0, SKY_VIEW.1, 1], d2);
         let aerial = table(device, "air aerial perspective", AERIAL, wgpu::TextureDimension::D3);
@@ -291,6 +325,9 @@ impl AirTables {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
+        });
+        let environment = reflected.then(|| {
+            Environment::new(device, queue, pipeline_cache.clone(), &layers, TRANSMITTANCE, &sampler)
         });
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
@@ -373,7 +410,9 @@ impl AirTables {
             device: device.clone(),
             pipeline_cache,
             sampler,
+            maps,
             transmittance,
+            environment,
             multiple,
             sky_view,
             panorama: None,
@@ -397,6 +436,14 @@ impl AirTables {
 
     pub(crate) fn prewarm(&self) {
         self.pipelines();
+        if let Some(environment) = &self.environment {
+            environment.prewarm();
+        }
+    }
+
+    /// The environment map's layers the scene reads (0: none).
+    pub(crate) fn environment_levels(&self) -> u32 {
+        if self.environment.is_some() { environment::LEVELS } else { 0 }
     }
 
     fn pipelines(&self) -> &AirPipelines {
@@ -470,6 +517,7 @@ impl AirTables {
         lights: &crate::lights::Gpu,
         grid: Option<[u32; 3]>,
     ) -> FrameAir {
+        let sky_group = self.sky_group(view.clone(), scene);
         let scene_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("air scene"),
             layout: &self.scene_layout,
@@ -499,7 +547,30 @@ impl AirTables {
             (volume, group, size)
         });
         let empty = volume.is_none().then(|| table(device, "air no volume", [1, 1, 1], wgpu::TextureDimension::D3));
-        FrameAir { scene_group, volume, empty }
+        FrameAir { scene_group, sky_group, volume, empty }
+    }
+
+    /// What the environment map's capture reads the sky from (none: there is no map).
+    fn sky_group(&self, view: wgpu::BindGroupEntry<'_>, scene: &wgpu::Buffer) -> Option<wgpu::BindGroup> {
+        let environment = self.environment.as_ref()?;
+        // The table's layer alone, of the array the capture writes another of.
+        let transmittance = self.transmittance.view.texture().create_view(&wgpu::TextureViewDescriptor {
+            label: Some("air transmittance"),
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        Some(environment.sky_group(view, scene, &self.sampler, &transmittance, self.sky()))
+    }
+
+    /// `frame` with the sky as it is now: a panorama was set or taken away.
+    pub(crate) fn rebind_sky(&self, frame: &mut FrameAir, view: wgpu::BindGroupEntry<'_>, scene: &wgpu::Buffer) {
+        frame.sky_group = self.sky_group(view, scene);
+    }
+
+    /// What the scene reads the sky from: the sky view, or the panorama in its place.
+    fn sky(&self) -> &wgpu::TextureView {
+        self.panorama.as_ref().map_or(&self.sky_view.view, |p| &p.view)
     }
 
     /// The scene shaders' bindings of the atmosphere (`layout_entries`).
@@ -511,27 +582,59 @@ impl AirTables {
         };
         [
             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            entry(10, &self.transmittance.view),
-            entry(11, self.panorama.as_ref().map_or(&self.sky_view.view, |p| &p.view)),
+            entry(10, &self.maps),
+            entry(11, self.sky()),
             entry(12, &self.aerial.view),
             entry(13, volume),
         ]
     }
 
-    /// What to redo for `lighting` seen from height `eye_y`; remembers it as done.
-    pub(crate) fn plan(&mut self, lighting: &Lighting, eye_y: f32, volume: bool) -> AirPlan {
-        let Some(air) = &lighting.sky.air else { return AirPlan::default() };
+    /// The next frame's environment map is made afresh ([`Environment::forget`](environment::Environment::forget)).
+    pub(crate) fn forget(&mut self) {
+        if let Some(environment) = &mut self.environment {
+            environment.forget();
+        }
+    }
+
+    /// What to redo for `lighting` seen from `eye`; remembers it as done. A `still`
+    /// redoes all the environment map it reads.
+    pub(crate) fn plan(
+        &mut self,
+        lighting: &Lighting,
+        eye: [f32; 3],
+        volume: bool,
+        still: bool,
+        mapped: bool,
+    ) -> AirPlan {
+        let panorama = self.panorama.is_some();
+        let environment = self.environment.as_mut().filter(|_| mapped).map(|e| e.plan(lighting, eye, panorama, still));
+        let alone = AirPlan { environment, ..AirPlan::default() };
+        let Some(air) = lighting.sky.air.as_ref().filter(|_| !panorama) else { return alone };
         let m: std::sync::Arc<Model> = atmosphere::model(air, lighting.fog.haze);
         let tables = self.medium != Some(m.medium);
         self.medium = Some(m.medium);
-        let key = SkyKey { medium: m.medium, bodies: m.bodies(), eye: (eye_y / EYE_STEP).round() as i32 };
+        let key = SkyKey { medium: m.medium, bodies: m.bodies(), eye: (eye[1] / EYE_STEP).round() as i32 };
         let sky = tables || self.sky != Some(key);
         self.sky = Some(key);
-        AirPlan { tables, sky, aerial: true, volume }
+        AirPlan { tables, sky, aerial: true, volume, environment }
     }
 
     /// Compute what `plan` asks for, before the scene reads it.
     pub(crate) fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        plan: &AirPlan,
+        frame: &FrameAir,
+        profiler: &crate::timing::Profiler,
+    ) {
+        self.encode_tables(encoder, plan, frame, profiler);
+        // After the sky it captures.
+        if let (Some(refresh), Some(environment), Some(sky)) = (plan.environment, &self.environment, &frame.sky_group) {
+            environment.encode(encoder, profiler, refresh, sky);
+        }
+    }
+
+    fn encode_tables(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         plan: &AirPlan,
@@ -577,6 +680,9 @@ impl FrameAir {
 
 impl AirTables {
     pub(crate) fn walk(&self, walk: &mut crate::memory::Walk) {
+        if let Some(environment) = &self.environment {
+            environment.walk(walk);
+        }
         for table in [&self.transmittance, &self.multiple, &self.sky_view, &self.aerial] {
             walk.view(crate::GpuUse::Tables, &table.view);
         }

@@ -38,7 +38,7 @@ and everything written for a tier may use what it promises without checking agai
   multisampling:
   - Lines thinner than a pixel fade while the camera steps past them. Their locks hold them only
     where the camera's move takes them with the surface behind.
-  - Fine texture softens in motion.
+  - Fine texture softens in motion (the resolve's sharpening, `Settings::sharpen`, gives some back).
   - What moves by itself without a skinned model's motion (wind sway, rigid and shattered
     pieces) is reprojected as if only the camera moved, so grass close by blurs in the wind.
 
@@ -70,6 +70,32 @@ and everything written for a tier may use what it promises without checking agai
   mirror (Fdez-Agüera 2019). A module that lights a surface by itself (mesh_directional.wgsl) says
   it the same way: `directional_clear_matches_general_lighting_after_layout_changes`.
   `a_rough_metal_loses_no_light` holds the fits to the integrals.
+- **What light does on screen is `High`'s**, each part a setting of its own, off unless asked for:
+  - **The sky's environment map** (`Settings::environment`, `environment.rs`): the sky with its clouds,
+    or the panorama in its place, captured in HDR and prefiltered for every roughness (GGX), a
+    layer a frame as the sky drifts. Every surface's specular light reads it; without it they
+    reflect the sky's plain colours blended towards its diffuse light.
+  - **Reflections of the picture** (`Settings::surface_reflections`, `screen_light.rs`): in every lit
+    surface smooth enough, a ray through the prepass's depth, the last frame's picture where it
+    lands (blurred by roughness), what stands at the picture's edge where it leaves in front of it,
+    and the environment map where it finds nothing. Water keeps its own trace
+    (`Settings::reflections`).
+  - **Bounced light** (`Settings::bounce`): what the last picture throws onto what is near it,
+    gathered at half resolution with how open each place is (the same mask of what is shut), in
+    place of occlusion.wgsl's passes.
+  - **Soft shadows** (`Settings::soft_shadows`): the sun's shadow edges widen with how far off what
+    casts them is.
+  - **Fine surfaces** (`Settings::surface_detail`): grain and wear in the normals and roughness of what
+    has no maps of its own.
+- **After the scene**, `High` with float targets: **motion blur** (`Settings::motion_blur`,
+  `motion_blur.rs`: a shutter open for a share of a film frame whatever the frame rate, along the
+  motion the temporal resolve reads; it needs `Settings::temporal`), **local exposure**
+  (`Settings::local_exposure`, post.rs: a 40 × 24 × 8 bilateral grid of the scene's luminance, laid out as
+  the eye meters it) and the **sun's shafts** (with bloom and `Settings::volumetrics`: the bright sky
+  round the sun dragged away from it, at bloom's half-size levels). **Film grain**
+  (`Settings::grain`) is every tier's but the Flat path's.
+- **Puddles** (`Lighting::puddles`) are the ground's own shading, on every tier: standing water in the
+  hollows of what lies level. It is only seen; nothing in the rules knows of it.
 - **Still under a moving camera.** Multisampling smooths the edges of geometry and nothing else, so what
   a shader decides per pixel must not turn on a rounding error. A count or a choice (how many boards
   fit a face, which way they run) is made only from flat inputs (`@interpolate(flat)`, the same bits

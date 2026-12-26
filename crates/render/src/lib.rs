@@ -109,21 +109,31 @@
 //! tags          ── (High, `Settings::tags`: tooling) the tagged models and guides in view drawn
 //!                  where they are as near as the scene's depth, the caller's numbers into an image
 //!                  of their own (`tags`)
+//! light on screen ── (High, `Settings::bounce`, `Settings::surface_reflections`: `screen_light`)
+//!                  before the scene, over the prepass: how open each place is and the light the
+//!                  last picture throws onto it; the scene then reflects that picture where a
+//!                  ray finds it, and the sky's map (`environment`) where none does
 //! temporal      ── (High, `Settings::temporal`) the skinned models' motion over the scene's
 //!                  depth, then the frame resolved at the output's size into the history
 //!                  (`temporal`): what follows reads the resolved picture
-//! exposure      ── (High) the HDR image metered: a luminance histogram, the eye adapting
-//! post          ── bloom (soft knee, 13-tap down, tent up, energy-conserving), depth of field
-//!                  (stills), exposure, white balance, AgX tone mapping with contrast (bright
-//!                  coloured light keeping its hue), the look (a 3D table at High), vignette,
-//!                  sRGB, dither
+//! motion blur   ── (High, `Settings::motion_blur`) the resolved picture dragged along its motion
+//!                  (`motion_blur`)
+//! exposure      ── (High) the HDR image metered: a luminance histogram, the eye adapting, and
+//!                  each part of the picture's own brightness (`Settings::local_exposure`)
+//! post          ── bloom (soft knee, 13-tap down, tent up, energy-conserving) with the sun's shafts
+//!                  through it, depth of field (stills), exposure, white balance, AgX tone mapping
+//!                  with contrast (bright coloured light keeping its hue), the look (a print's
+//!                  curve and colours; a 3D table at High), vignette, sRGB, grain, dither
+//! sharpen       ── (temporal) what the resolve softened, contrast-adaptive
 //! upscale       ── (under a render scale, not temporal) edge-adaptive upscale, then
 //!                  contrast-adaptive sharpen
 //! ```
 //!
 //! **What the lens does** (`post`): at `High` the eye adapts to the scene (exposure corrected
 //! from a histogram metered on the GPU, within limits, over time; [`Lens::exposure`]), and the
-//! grade's look is baked into a 3D table after AgX; bloom takes only the light above a soft knee
+//! grade's look is baked into a 3D table after AgX; with [`Settings::local_exposure`] the shade is
+//! lifted and the sky held back by the light of what each pixel belongs to (a bilateral grid, so no
+//! edge glows); bloom takes only the light above a soft knee
 //! and puts it back spread; stills may have depth of field ([`Lens::focus`]). At `Fallback` the
 //! grade's exposure is drawn as it is and the same look evaluated per pixel.
 //!
@@ -159,13 +169,15 @@
 //! **Doing no more than the settings ask.** A renderer is built for its [`Settings`]
 //! ([`Renderer::new`] on a [`Gpu`] opened first), and every optional feature they switch off
 //! (shadows, the prepass, ambient occlusion and contact shadows, occlusion culling, probes,
-//! bloom, volumetrics, reflections, distortion, the half-resolution soft sprites, hero shadows,
-//! the clouds, rain and snow with their shelter map, strands, the upscale and sharpen, GPU
-//! timing, the tags image and the picture's layers) has no pipeline, no target and no pass
-//! ([`Renderer::footprint`]), and those that change the shading (the Flat path, the clouds, the
-//! sun's shadow maps, ambient occlusion, the shelter map, the lens, the effects' detail) no code
-//! and no binding either: each module is assembled for its [`Variant`], from only the WGSL that
-//! variant reaches (`tier.rs`). A change of settings builds only the pipelines it changes
+//! the light and reflections on screen, the sky's environment map, temporal anti-aliasing, motion
+//! blur, bloom and the sun's shafts, volumetrics, water's reflections, distortion, the
+//! half-resolution soft sprites, hero shadows, the clouds, rain and snow with their shelter map,
+//! strands, the upscale and sharpen, GPU timing, the tags image and the picture's layers) has no
+//! pipeline, no target and no pass ([`Renderer::footprint`]), and those that change the shading
+//! (the Flat path, the clouds, the sun's shadow maps and their soft edges, ambient occlusion, the
+//! light on screen, the shelter map, the lens, the effects' detail) no code and no binding either:
+//! each module is assembled for its [`Variant`], from only the WGSL that variant reaches
+//! (`tier.rs`). A change of settings builds only the pipelines it changes
 //! ([`PipelineBuild`]), reusing every shader module whose variant it keeps, and drops the ones no
 //! longer used. Impostor bakes, decals (`High`) and the lens (`High`, while the eye adapts) hold
 //! nothing until used.
@@ -266,6 +278,7 @@ mod cull;
 mod decals;
 mod distortion;
 mod effects;
+mod environment;
 mod encode;
 pub use encode::Reading;
 #[cfg(test)]
@@ -301,6 +314,7 @@ mod leaf_cards;
 mod mipmaps;
 mod models;
 pub mod motion;
+mod motion_blur;
 pub mod shatter;
 pub use crate::shatter::{Extent, Launch, Pose, Shattered, ShatteredId};
 mod packed;
@@ -315,6 +329,7 @@ mod readback;
 #[cfg(test)]
 mod regression;
 mod scenery;
+mod screen_light;
 mod settings;
 mod shared;
 pub use crate::shared::{Shared, Tints};
@@ -501,6 +516,9 @@ const RENDER_SCALE: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 /// How far contact shadows march towards the sun, metres: what the shadow maps' texels are too
 /// coarse for.
 const CONTACT_LENGTH: f32 = 0.6;
+/// The tangent of the sun's radius as soft shadows see it (`Settings::soft_shadows`): a haze's,
+/// wider than the bare disc's 0.0047, so a roof's shadow is soft at its edge and a railing's sharp.
+const SUN_TANGENT: f32 = 0.012;
 /// The view depths contact shadows fade out between, metres (beyond, the shadow maps' texels are
 /// as fine as what they would add).
 const CONTACT_FADE: [f32; 2] = [25.0, 45.0];
@@ -666,6 +684,11 @@ pub struct Renderer {
     /// frame before, whose motion it draws (`temporal`).
     temporal: Option<temporal::TemporalGpu>,
     moved: temporal::Moved,
+    /// What gathers the light on screen and keeps the picture it is read from (`High`,
+    /// `Settings::bounce`, `Settings::surface_reflections`), and motion blur's pipelines
+    /// (`Settings::motion_blur`).
+    screen: Option<screen_light::ScreenLight>,
+    blur: Option<motion_blur::MotionBlur>,
     /// What is overhead, seen from above (`weather`): a depth map [`Renderer::shelter_size`]
     /// texels a side.
     shelter: Tex,
@@ -822,7 +845,8 @@ impl Renderer {
         });
 
         let layouts = create_layouts(&device, tier);
-        let air = (tier >= Tier::High).then(|| air::AirTables::new(&device, pipeline_cache.clone()));
+        let air = (tier >= Tier::High)
+            .then(|| air::AirTables::new(&device, &queue, pipeline_cache.clone(), settings.environment));
         let water = (tier >= Tier::High && float).then(|| water::WaterPasses::new(&device, pipeline_cache.clone()));
         let image = matches!(output, Output::Image { .. });
         let output_format = if settings.flat { srgb_view.unwrap_or(format) } else { format };
@@ -905,6 +929,10 @@ impl Renderer {
         let shelter = Tex::new(&device, "shelter", (shelter_size, shelter_size), SHADOW_FORMAT, 1);
         let burns = create_burns(&device);
         let temporal = settings.temporal.then(|| temporal::TemporalGpu::new(&device, pipeline_cache.clone()));
+        let screen =
+            settings.screen_light().then(|| screen_light::ScreenLight::new(&device, pipeline_cache.clone()));
+        let blur =
+            (settings.motion_blur > 0.0).then(|| motion_blur::MotionBlur::new(&device, pipeline_cache.clone()));
         let targets = create_targets(
             &device,
             &layouts,
@@ -930,6 +958,8 @@ impl Renderer {
                 lights: local.gpu.as_ref(),
                 water: water.as_ref(),
                 temporal: temporal.as_ref(),
+                screen: screen.as_ref(),
+                blur: blur.as_ref(),
                 scene_format: scene_format(settings.flat, output_format, caps.hdr),
                 view_b: (&pipelines.view_b, pipelines.want.variant(tier)),
             },
@@ -940,7 +970,7 @@ impl Renderer {
             .lens
             .as_ref()
             .filter(|_| pipelines.post_module.variant.lens)
-            .map(|layout| post::LensGpu::new(&device, &queue, layout, pipeline_cache.clone()));
+            .map(|layout| post::LensGpu::new(&device, &queue, layout, pipeline_cache.clone(), settings.local_exposure));
         if let Some(lens) = &mut lens {
             lens.bind(&device, &targets.metered());
         }
@@ -1038,6 +1068,8 @@ impl Renderer {
             whole_cascades: false,
             skin,
             temporal,
+            screen,
+            blur,
             moved: temporal::Moved::default(),
             shadow_atlas,
             shelter,
@@ -1073,6 +1105,12 @@ impl Renderer {
             }
             if let Some(air) = &renderer.air {
                 startup::step(|| air.prewarm()).await;
+            }
+            if let Some(screen) = &renderer.screen {
+                startup::step(|| screen.prewarm(settings.bounce != ScreenDetail::Off)).await;
+            }
+            if let Some(blur) = &renderer.blur {
+                startup::step(|| blur.pipelines()).await;
             }
             if let Some(lens) = &renderer.lens {
                 startup::step(|| lens.prewarm()).await;
@@ -1131,6 +1169,12 @@ impl Renderer {
     pub fn cut(&mut self) {
         if let Some(temporal) = &mut self.targets.temporal {
             temporal.cut();
+        }
+        if let Some(screen) = &mut self.targets.screen {
+            screen.forget();
+        }
+        if let Some(air) = &mut self.air {
+            air.forget();
         }
     }
 
@@ -1396,13 +1440,8 @@ impl Renderer {
             cache.forget();
         }
         // The lens's resources live while the post module reads them.
-        let lens = self.pipelines.post_module.variant.lens;
-        if lens != self.lens.is_some() {
-            self.lens = self.layouts.lens.as_ref().filter(|_| lens).map(|layout| {
-                let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout, self.pipeline_cache.clone());
-                gpu.bind(&self.device, &self.targets.metered());
-                gpu
-            });
+        if self.pipelines.post_module.variant.lens != self.lens.is_some() {
+            self.remake_lens(self.settings.local_exposure);
         }
         // The scene's bindings follow the pipelines' variant (unless the settings just made
         // the targets anew with it).
@@ -1410,6 +1449,15 @@ impl Renderer {
             self.rebuild_targets();
         }
         self.build_layered();
+    }
+
+    /// The lens's resources made anew while the post module reads them, none otherwise.
+    fn remake_lens(&mut self, local: bool) {
+        self.lens = self.layouts.lens.as_ref().filter(|_| self.pipelines.post_module.variant.lens).map(|layout| {
+            let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout, self.pipeline_cache.clone(), local);
+            gpu.bind(&self.device, &self.targets.metered());
+            gpu
+        });
     }
 
     /// Draw with `settings` (`msaa` matching the pipelines), rebuilding what they change: whether
@@ -1465,12 +1513,33 @@ impl Renderer {
             self.temporal = settings.temporal.then(|| temporal::TemporalGpu::new(&self.device, self.pipeline_cache.clone()));
             self.moved.forget();
         }
+        if settings.screen_light() != self.screen.is_some() {
+            self.screen = settings
+                .screen_light()
+                .then(|| screen_light::ScreenLight::new(&self.device, self.pipeline_cache.clone()));
+        }
+        if old.local_exposure != settings.local_exposure && self.lens.is_some() {
+            self.remake_lens(settings.local_exposure);
+        }
+        if (settings.motion_blur > 0.0) != self.blur.is_some() {
+            self.blur = (settings.motion_blur > 0.0)
+                .then(|| motion_blur::MotionBlur::new(&self.device, self.pipeline_cache.clone()));
+        }
+        // The sky's environment map is made with the tables it shares an array with (the panorama in
+        // the sky's place kept).
+        let environment = old.environment != settings.environment;
+        if let (true, Some(air)) = (environment, &mut self.air) {
+            let panorama = air.panorama.take();
+            *air = air::AirTables::new(&self.device, &self.queue, self.pipeline_cache.clone(), settings.environment);
+            air.panorama = panorama;
+        }
         let probes = old.probes != settings.probes;
         if probes {
             self.indirect.set_volume(&self.device, settings.probes);
         }
         if hero_atlas
             || probes
+            || environment
             || TargetKey::of(&old) != TargetKey::of(&settings)
             || shadow_atlas_tile(&old) != atlas
             || shelter_size(&old, self.lean_shelter, self.max_dimension, self.sheltered) != shelter
@@ -1542,6 +1611,10 @@ impl Renderer {
             inputs.view_buffer,
             "view and lighting",
         );
+        // The sky the environment map is captured from.
+        if let (Some(tables), Some(frame)) = (&self.air, &mut self.targets.air) {
+            tables.rebind_sky(frame, pipelines::view_entry(&self.view_buffer), &self.scene_buffer);
+        }
         self.targets.view_b = view_b;
         self.scene_key = None;
     }
@@ -1566,6 +1639,8 @@ impl Renderer {
             lights: self.local.gpu.as_ref(),
             water: self.water.as_ref(),
             temporal: self.temporal.as_ref(),
+            screen: self.screen.as_ref(),
+            blur: self.blur.as_ref(),
             scene_format: self.scene_format(),
             view_b: (&self.pipelines.view_b, self.pipelines.want.variant(self.caps.tier)),
         }

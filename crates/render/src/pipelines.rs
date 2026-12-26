@@ -227,6 +227,8 @@ pub(crate) struct Pipelines {
     pub(crate) bloom_first: Option<RenderPipeline>,
     pub(crate) bloom_down: Option<RenderPipeline>,
     pub(crate) bloom_up: Option<RenderPipeline>,
+    /// The sun shafts, dragged out of bloom's second level and laid over it.
+    pub(crate) shafts: Option<[RenderPipeline; 2]>,
     pub(crate) accumulate: Option<RenderPipeline>,
     pub(crate) copy: Option<RenderPipeline>,
     /// The copy of a still into the picture a render scale upscales.
@@ -385,11 +387,25 @@ pub(crate) struct Want {
     pub(crate) prepass: bool,
     /// Ambient occlusion and its blur (also what contact shadows are drawn by).
     pub(crate) ao: bool,
+    /// The scene reads the last frame's picture (screen_light.rs, `High`): its reflections, its
+    /// bounced light.
+    pub(crate) screen: bool,
+    /// The occlusion and the bounced light gathered together (screen_light.rs), in occlusion.wgsl's place.
+    pub(crate) bounce: bool,
+    /// The sun's shadows soft with the distance to what casts them (`High`, shadows_soft.wgsl).
+    pub(crate) soft_shadows: bool,
+    /// What moves blurred along its way (motion_blur.rs).
+    pub(crate) motion_blur: bool,
     pub(crate) bloom: bool,
+    /// The sun shafts bloom spreads ([`Settings::sun_shafts`]).
+    pub(crate) shafts: bool,
     /// Image renderers: the accumulation of jittered samples, their copies, depth of field.
     pub(crate) image: bool,
     /// With sharpening (or for stills): the upscale and the sharpen, drawn under a render scale.
     pub(crate) scaled: bool,
+    /// The picture is sharpened on its way out ([`Settings::sharpen`]): composited display-encoded
+    /// first ([`SCALED_FORMAT`]).
+    pub(crate) sharpened: bool,
     pub(crate) strands: bool,
     /// Rain and snow.
     pub(crate) weather: bool,
@@ -439,7 +455,9 @@ impl Want {
             flat: self.flat,
             clouds: self.clouds,
             shadows: self.sun_shadows,
+            soft: self.soft_shadows && tier >= Tier::High,
             ao: self.ao,
+            screen: self.screen && tier >= Tier::High,
             shelter: self.shelter,
             lens: self.lens && tier >= Tier::High,
             effects: self.effects,

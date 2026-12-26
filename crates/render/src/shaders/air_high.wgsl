@@ -5,7 +5,9 @@
 // volume lights it.
 
 @group(0) @binding(9) var air_sampler: sampler;
-@group(0) @binding(10) var transmittance_map: texture_2d<f32>;
+// Layer 0: the transmittance table; from `ENVIRONMENT_LAYER` on, the sky's environment map, each
+// layer prefiltered for a rougher surface (environment.rs).
+@group(0) @binding(10) var sky_maps: texture_2d_array<f32>;
 @group(0) @binding(11) var sky_view_map: texture_2d<f32>;
 @group(0) @binding(12) var aerial_map: texture_3d<f32>;
 @group(0) @binding(13) var volume_map: texture_3d<f32>;
@@ -19,7 +21,7 @@ const MOON_DRAWN: f32 = 0.012;
 const MIST_FORWARD: f32 = 0.6;
 
 fn air_transmittance(r: f32, mu: f32) -> vec3<f32> {
-    return textureSampleLevel(transmittance_map, air_sampler, transmittance_uv(r, mu), 0.0).rgb * air_visible(r, mu);
+    return textureSampleLevel(sky_maps, air_sampler, transmittance_uv(r, mu), 0, 0.0).rgb * air_visible(r, mu);
 }
 
 // How far the weather moved the sky off the model's own, looking `y` up.
@@ -30,13 +32,29 @@ fn air_sky_scale(y: f32) -> vec3<f32> {
 }
 
 // Azimuth wraps at +X. Longitude at the poles is arbitrary.
-fn panorama_sky(d: vec3<f32>) -> vec3<f32> {
+fn panorama_uv(d: vec3<f32>) -> vec2<f32> {
     var u = 0.0;
     if (d.x != 0.0 || d.z != 0.0) {
         u = atan2(d.z, d.x) / (2.0 * PI);
     }
-    let v = acos(clamp(d.y, -1.0, 1.0)) / PI;
-    return textureSampleLevel(sky_view_map, air_sampler, vec2<f32>(u, v), 0.0).rgb;
+    return vec2<f32>(u, acos(clamp(d.y, -1.0, 1.0)) / PI);
+}
+
+fn panorama_sky(d: vec3<f32>) -> vec3<f32> {
+    return textureSampleLevel(sky_view_map, air_sampler, panorama_uv(d), 0.0).rgb;
+}
+
+const ENVIRONMENT_LAYER: i32 = 1;
+
+// What a surface as rough as `roughness` reflects of the sky along `r`: the environment map between
+// the two layers prefiltered for the nearest roughnesses (evenly spaced, 0 to 1).
+fn environment_light(r: vec3<f32>, roughness: f32) -> vec3<f32> {
+    let level = clamp(roughness, 0.0, 1.0) * (scene.detail.y - 1.0);
+    let under = min(i32(level), i32(scene.detail.y) - 2);
+    let uv = panorama_uv(r);
+    let a = textureSampleLevel(sky_maps, air_sampler, uv, ENVIRONMENT_LAYER + under, 0.0).rgb;
+    let b = textureSampleLevel(sky_maps, air_sampler, uv, ENVIRONMENT_LAYER + under + 1, 0.0).rgb;
+    return mix(a, b, level - f32(under));
 }
 
 fn air_sky(d: vec3<f32>, disc: bool) -> vec3<f32> {

@@ -1,8 +1,9 @@
 // Screen-space ambient occlusion and contact shadows from the half-resolution prepass, while
 // either is on (`Settings::ambient_occlusion`, `Settings::contact_shadows`).
 
-// r: occlusion, g: the prepass's view depth, b: contact shadow, as the AO blur writes them.
-@group(0) @binding(4) var ao_map: texture_2d<f32>;
+// `occlusion_texel(at)` is r: occlusion, g: the prepass's view depth, b: contact shadow, as the AO
+// blur writes them, out of `occlusion_size()` texels: read from what binding 4 holds with the light on
+// screen (screen_light.wgsl) or without it (screen_light_off.wgsl).
 
 // Screen-space AO at `pixel` (full-resolution fragment coordinates), upsampled from the
 // half-resolution AO target with depth-aware weights so it does not bleed over silhouettes.
@@ -28,7 +29,7 @@ fn surface_occlusion(pixel: vec2<f32>, depth: f32) -> vec2<f32> {
 
 // The half-resolution occlusion target at `pixel`, depth-aware: ambient occlusion, contact shadows.
 fn screen_occlusion(pixel: vec2<f32>, depth: f32) -> vec2<f32> {
-    let size = vec2<i32>(textureDimensions(ao_map));
+    let size = occlusion_size();
     let p = pixel * 0.5 - 0.5;
     let base = vec2<i32>(floor(p));
     let f = p - floor(p);
@@ -36,7 +37,7 @@ fn screen_occlusion(pixel: vec2<f32>, depth: f32) -> vec2<f32> {
     var weight = 0.0;
     for (var j = 0; j < 4; j = j + 1) {
         let o = vec2<i32>(j % 2, j / 2);
-        let t = textureLoad(ao_map, clamp(base + o, vec2<i32>(0), size - 1), 0);
+        let t = occlusion_texel(clamp(base + o, vec2<i32>(0), size - 1));
         let bilinear = select(1.0 - f.x, f.x, o.x == 1) * select(1.0 - f.y, f.y, o.y == 1);
         let w = (bilinear + 0.001) * max(0.0, 1.0 - abs(t.g - depth) / (0.05 * depth + 0.05));
         sum = sum + t.rb * w;
@@ -48,9 +49,9 @@ fn screen_occlusion(pixel: vec2<f32>, depth: f32) -> vec2<f32> {
 // The prepass's view depth at `pixel` (fragment coordinates in the view's own viewport: the
 // scene's, or the soft sprites' drawn at half resolution), metres.
 fn prepass_depth(pixel: vec2<f32>) -> f32 {
-    let size = vec2<i32>(textureDimensions(ao_map));
+    let size = occlusion_size();
     let at = clamp(vec2<i32>(pixel / view.viewport.xy * vec2<f32>(size)), vec2<i32>(0), size - 1);
-    return textureLoad(ao_map, at, 0).g;
+    return occlusion_texel(at).g;
 }
 
 // How much of a soft sprite shows at `pixel` where it meets what stands behind it: 0 where it

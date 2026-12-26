@@ -90,6 +90,11 @@ pub(crate) fn inset_settings(settings: &Settings) -> Settings {
         cloud_reuse: false,
         // No history: an inset is drawn when its page asks, not frame after frame.
         temporal: false,
+        motion_blur: 0.0,
+        // Nor a last frame to reflect and gather light from, nor a sky of the world's to reflect.
+        bounce: ScreenDetail::Off,
+        surface_reflections: ScreenDetail::Off,
+        environment: false,
         bloom: false,
         render_scale: 1.0,
         gpu_timing: false,
@@ -265,7 +270,7 @@ impl Renderer {
         let lens = self.pipelines.post_module.variant.lens;
         if lens != self.lens.is_some() {
             self.lens = self.layouts.lens.as_ref().filter(|_| lens).map(|layout| {
-                let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout, self.pipeline_cache.clone());
+                let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout, self.pipeline_cache.clone(), false);
                 gpu.bind(&self.device, &self.targets.metered());
                 gpu
             });

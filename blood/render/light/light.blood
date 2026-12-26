@@ -6,7 +6,8 @@
 /// 2. once what casts is known, `shadows.settle` and `shadows.plan` say what of the maps is drawn anew;
 /// 3. `encode_shadows`, then `air.encode` and `clouds.encode`;
 /// 4. in the scene's own pass, `clouds.draw_sky` and `shelter.draw_falling`; `water` between it and what lies over it;
-/// 5. `encode_lens` once the picture is whole.
+/// 5. `screen.encode_gather` between the prepass and the scene, `screen.encode_picture` once the picture is whole, and
+///    `encode_lens` after it.
 namespace ig.render
 
 /// The sun's disc is 0.27° across from its middle; drawn a little larger, so it reads.
@@ -22,6 +23,10 @@ pub struct Light {
     probes: Probes
     water: Water
     temporal: Temporal
+    /// What surfaces throw at and mirror of one another, and the resolved picture blurred along its motion: both of
+    /// what `temporal` knows.
+    screen: ScreenLight
+    blur: MotionBlur
     lens: EyeAndLook
     /// The airs worked out so far, on the CPU: `models.outdoors(..)` is the light of a place at a time.
     models: AirModels
@@ -59,6 +64,7 @@ pub fn Light.new(mut core: Core) -> Light {
         shadows: SunShadows.new(mut core), locals: LocalLights.new(mut core), shelter: ShelterMap.new(mut core)
         air: AirPasses.new(mut core), clouds: CloudPicture.new(mut core), ground: GroundCache.new(mut core)
         probes: Probes.new(mut core), water: Water.new(mut core), temporal: Temporal.new(mut core)
+        screen: ScreenLight.new(mut core), blur: MotionBlur.new(mut core)
         lens: EyeAndLook.new(mut core), models: AirModels {}, burns, held
     }
 }
@@ -70,10 +76,13 @@ pub fn Light.resize(mut l: Light, mut core: Core, uniforms: Uniforms, targets: T
     let _ = l.locals.resize(mut core)
     let _ = l.shelter.resize(mut core)
     let _ = l.probes.resize(mut core)
+    let _ = l.air.follow(mut core)
     l.clouds.resize(mut core, targets.size)
     l.air.resize(mut core, uniforms, l.shadows, l.locals, targets.size)
     l.water.resize(mut core, uniforms, targets)
     l.temporal.resize(mut core, uniforms, targets)
+    l.screen.resize(mut core, targets, l.temporal)
+    l.blur.resize(mut core, uniforms, targets, l.temporal)
     l.lens.resize(mut core, targets, l.temporal)
 }
 
@@ -107,7 +116,7 @@ pub fn Light.prepare(
         sun: xyz(scene.sun_dir), flash: scene.weather2.x
     }, seen.still)
     let shadowed = if l.shadows.drawn() { l.shadows.distance } else { 0.0 }
-    l.air.prepare(mut l.models, lighting, camera, shadowed, mut scene)
+    l.air.prepare(mut l.models, lighting, camera, shadowed, seen.still, mut scene)
     let frustum = seen.frustum
     if frame.vfx is .Some(vfx) { l.air.send_fog(mut core, vfx.fog, camera.eye, |c, r| frustum.sees(c, r)) }
     profiler.mark("prepare lights")
@@ -166,6 +175,7 @@ priv fn write_lighting(mut scene: SceneUniform, mut core: Core, lighting: Lighti
     scene.params.y = lighting.ambient_occlusion.clamp(0.0, 1.0)
     scene.params.z = lighting.rim.max(0.0)
     scene.params.w = if sky.sun_disc { 1.0 } else { 0.0 }
+    scene.ground_water.x = lighting.puddles.clamp(0.0, 1.0)
     scene.dim = night_dim(lighting.grade)
 }
 
@@ -190,29 +200,34 @@ pub fn Light.encode_shadows(
     l.locals.encode_shadows(mut core, mut encoder, mut profiler, depth, l.shadows.work, draw)
 }
 
-/// What the finished picture is seen through, once `temporal.encode` resolved it where it is: the eye meters it, then
-/// what is bright glows and what is out of focus blurs. The group the composite reads it all by.
+/// What the finished picture is seen through, once `temporal.encode` resolved it where it is: what moves blurs, the eye
+/// meters it, then what is bright glows (with the sun's `shafts`) and what is out of focus blurs. The group the
+/// composite reads it all by.
 pub fn Light.encode_lens(
     mut l: Light, mut core: Core, mut encoder: ig.gpu.Encoder, mut profiler: Profiler, targets: Targets, bloom: bool,
-    focus: bool,
+    shafts: bool, focus: bool,
 ) -> ig.gpu.BindGroup {
-    let into: Option<u64> = if l.temporal.work is .Some(work) { .Some(work.into) } else { .None }
+    let into = l.temporal.resolved()
+    if into is .Some(from) { l.blur.encode(mut core, mut encoder, mut profiler, from) }
     l.lens.encode(mut core, mut encoder, mut profiler, targets, into)
     let composite = targets.composite
     let first: Option<ig.gpu.BindGroup> = .None
     if focus && targets.focus is .Some(made) { composite = made.composite }
-    if l.temporal.reads() is .Some((picture, bright)) {
+    if (if l.blur.drawn { l.blur.reads() } else { l.temporal.reads() }) is .Some((picture, bright)) {
         composite = picture
         first = .Some(bright)
     }
-    if bloom { encode_bloom(mut core, mut encoder, mut profiler, targets, l.lens.group, first) }
+    if bloom { encode_bloom(mut core, mut encoder, mut profiler, targets, l.lens.group, first, shafts) }
     if focus { encode_focus(mut core, mut encoder, mut profiler, targets, l.lens.group) }
     composite
 }
 
 /// The composite's block, and the Flat path's rows of the scene's, as far as the frame's grade and its lens say them.
-/// Its first exposure is the grade's; `a.z` and `.w` are the composite's own.
-pub fn write_grade(core: Core, targets: Targets, frame: Frame, mut scene: SceneUniform, mut post: PostUniform) {
+/// Its first exposure is the grade's; `a.z` and `.w` are the composite's own. `view_proj` is the camera's, without a
+/// frame's jitter.
+pub fn write_grade(
+    core: Core, targets: Targets, frame: Frame, view_proj: ig.math.Mat4, mut scene: SceneUniform, mut post: PostUniform,
+) {
     let grade = frame.lighting.grade
     let exposure = ig.math.powf(2.0, grade.exposure)
     let contrast = grade.contrast.max(0.1)
@@ -226,6 +241,12 @@ pub fn write_grade(core: Core, targets: Targets, frame: Frame, mut scene: SceneU
     post.a.y = if blooms(core, frame.lighting) { grade.bloom.clamp(0.0, 1.0) } else { 0.0 }
     post.grade = vec4(contrast, saturation, grade.vignette.max(0.0), targets.bloom_down.len().to_f32())
     post.lens = vec4(BLOOM_THRESHOLD, BLOOM_KNEE, 0.0, 0.0)
+    if targets.shafts is .Some(_) && post.a.y > 0.0 && frame.lighting.sky.sun_disc {
+        // What the shafts add is laid over a level of bloom: over its share of the picture.
+        let aspect = targets.size.width.to_f32() / targets.size.height.to_f32()
+        post.shafts = shafts_over(view_proj, frame.camera.eye, frame.lighting, aspect)
+        post.shafts.z *= post.grade.w / grade.bloom.clamp(0.001, 1.0)
+    }
     if focus_of(core, targets, frame.lens) is .Some(focus) {
         post.lens.z = focus.distance
         post.lens.w = focus.aperture
@@ -254,5 +275,7 @@ pub fn Light.walk(l: Light, mut walk: MemoryWalk, gpu: ig.gpu.Gpu) {
     l.probes.walk(mut walk, gpu)
     l.water.walk(mut walk, gpu)
     l.temporal.walk(mut walk, gpu)
+    l.screen.walk(mut walk, gpu)
+    l.blur.walk(mut walk, gpu)
     l.lens.walk(mut walk, gpu)
 }

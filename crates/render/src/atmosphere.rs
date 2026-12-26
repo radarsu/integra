@@ -128,6 +128,8 @@ pub struct Outdoors {
     pub fog: Fog,
     /// The look's own grade; the exposure adapts on top of `grade.exposure`.
     pub grade: Grade,
+    /// How much of the ground's hollows stands under water ([`Lighting::puddles`]).
+    pub puddles: f32,
 }
 
 /// Earth's radius, km.
@@ -712,6 +714,7 @@ impl Lighting {
             lamps,
             grade,
             water: crate::water::WaterOptics::CLEAR,
+            puddles: o.puddles,
         }
     }
 }
@@ -763,6 +766,7 @@ mod tests {
             clouds: Clouds::NONE,
             fog: Fog { haze: 0.0011, ..Fog::NONE },
             grade: Grade::default(),
+            puddles: 0.0,
         })
     }
 

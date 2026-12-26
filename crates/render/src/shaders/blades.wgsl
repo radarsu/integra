@@ -198,7 +198,7 @@ fn fs_blade(in: BladeOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let shading_n = normalize(mix(n, up, 0.45));
     let l = scene.sun_dir.xyz;
     let depth = -(view.view * vec4<f32>(in.world, 1.0)).z;
-    let shadow = map_shadow(in.world, up, depth) * in.along.w;
+    let shadow = map_shadow(in.world, up, depth, true) * in.along.w;
     let ao = screen_ao(in.clip.xy, depth);
     // Darker in towards the ground, where the blades shade each other, and under crowns.
     let self_shade = mix(0.42, 1.0, smoothstep(0.0, 0.8, t));

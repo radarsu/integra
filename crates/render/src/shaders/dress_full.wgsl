@@ -429,7 +429,7 @@ fn work(s: Stone, joint: f32, round_r: f32, footprint: f32, mean: f32) -> Work {
     let k = clamp(1.0 - (s.edge - joint) / round_r, 0.0, 1.0) * (1.0 - w.in_joint);
     w.tilt = s.toward * (k * k * 0.75 * w.detail) * (1.0 - far);
     let lip = smoothstep(0.0, round_r * 1.6 + joint, s.edge - joint);
-    w.occlusion = mix(mix(mix(0.62, 1.0, lip), 0.94, 1.0 - w.detail), 0.45, w.in_joint);
+    w.occlusion = mix(mix(mix(0.62, 1.0, lip), 0.94, 1.0 - w.detail), 0.55, w.in_joint);
     return w;
 }
 
@@ -578,8 +578,8 @@ fn sandstone(f: Face, unit: f32, wear: f32, footprint: f32, world: vec3<f32>) ->
     let hollow = smoothstep(0.1, 0.3, hc.border * 30.0 * 0.03) * patch_ * (1.0 - smoothstep(0.003, 0.012, footprint));
     let g = grit(q, footprint);
     let hue = mix(vec3<f32>(1.06, 0.98, 0.88), vec3<f32>(1.0, 0.94, 0.9), s.id.y) * mix(vec3<f32>(1.0), vec3<f32>(1.05, 0.95, 0.88), bands * 0.5 + 0.5);
-    var tone = vec3<f32>((0.88 + 0.24 * s.id.x) * (1.0 + 0.05 * laminae + 0.06 * bands + 0.08 * g)) * hue;
-    tone = tone * (1.0 - 0.25 * hollow);
+    var tone = vec3<f32>((0.88 + 0.24 * s.id.x) * (1.0 + 0.08 * laminae + 0.06 * bands + 0.1 * g)) * hue;
+    tone = tone * (1.0 - 0.3 * hollow);
     tone = mix(tone, vec3<f32>(0.5) * mix(vec3<f32>(1.0), tone, 0.4), w.in_joint);
     d.tone = tone;
     d.tilt = w.tilt + (s.id - 0.5) * 0.03 * w.detail - hc.offset * hollow * 0.5 + vec2<f32>(0.0, laminae * 0.03);

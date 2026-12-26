@@ -14,7 +14,8 @@ fn settings() -> Settings {
         shadows: false, contact_shadows: false, ambient_occlusion: false, occlusion_culling: false, probes: false,
         bloom: false, image_samples: 1, volumetrics: Volumetrics::Off, auto_exposure: false, lights: 0,
         hero_shadows: 0, reflections: Reflections::Off, clouds: CloudDetail::Off, weather: 0.0, strands: 0.0,
-        distortion: false, vfx_volumes: VolumeDetail::Off, gpu_timing: false, ..Settings::default()
+        distortion: false, vfx_volumes: VolumeDetail::Off, bounce: ScreenDetail::Off,
+        surface_reflections: ScreenDetail::Off, environment: false, gpu_timing: false, ..Settings::default()
     }
 }
 
@@ -350,12 +351,11 @@ pub fn simulated() -> (Vec<VfxSimLayer>, Vec<VfxSimLook>, Vec<crate::VfxRow>, Ve
     (vec![sparks, puffs], vec![look([0.0, 1.0, 0.5], 0), flames], rows, births)
 }
 
-/// The guides of every kind, in front of the block and behind it.
+/// The guides both engines build alike, in front of the block and behind it. (What lies on the ground is a stroke here,
+/// `guides/strokes.rs`, and still a draped shape in the Blood.)
 pub fn guides() -> GuideMesh {
-    let ground = |x: f32, z: f32| Some(0.02 + 0.05 * x + 0.03 * z);
     let mut m = GuideMesh::new(camera().eye);
     let tint = Tint::new([0.3, 0.6, 1.0], 1.2, 0.7);
-    m.disc([-1.0, 0.0, 1.0], 0.9, &ground, Ring::new(0.06, 0.2).dashed(12.0), &tint);
     m.globe([0.6, 1.0, 1.0], 0.5, 6, 0.4, true, &Tint::new([1.0, 0.5, 0.2], 1.0, 0.8).stark());
     let path = [[-2.0, 0.1, -1.0], [0.0, 0.8, -1.2], [2.4, 0.4, -1.0]];
     m.lane(&path, 0.3, Flow { speed: 0.6, spacing: 0.5, fade_in: 0.3 }, &tint.seen_through());
