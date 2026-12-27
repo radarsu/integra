@@ -1,9 +1,12 @@
-//! Building a model's [`Textures`]: images resized, packed side by side into one atlas (each in
+//! Building a model's [`Textures`]: images brought to one size, packed side by side into one atlas (each in
 //! its own region, so meshes, and later baked SDF detail, share one set of textures), and the
 //! texture-space rasterising that per-material work (tints, material factors, coverage) needs.
 
+use integra_math::color::{linear_to_srgb8, srgb8_to_linear};
+
 use crate::bake::Textures;
 use crate::gltf::Image;
+use crate::tiers::{self, Texels};
 
 /// Texels of padding around each region of a model's surface atlas ([`Gutter::SURFACE`]: edge
 /// texels repeated), so filtering and mipmaps do not bleed one region into the next.
@@ -54,66 +57,79 @@ impl Image {
         [self.rgba[i], self.rgba[i + 1], self.rgba[i + 2], self.rgba[i + 3]]
     }
 
-    /// Resampled to `width`×`height`: area average when shrinking, bilinear when growing.
-    pub fn resized(&self, width: u32, height: u32) -> Image {
+    /// Grown to `width`×`height` (neither less than its own), between texels as the GPU samples
+    /// between them: colour in linear light, directions renormalised. Shrinking is
+    /// [`crate::tiers`]'s, which knows what a map loses by it.
+    pub fn grown(self, width: u32, height: u32, texels: Texels) -> Image {
         if (width, height) == (self.width, self.height) {
-            return self.clone();
+            return self;
         }
-        let mut out = vec![0u8; (width * height * 4) as usize];
+        assert!(width >= self.width && height >= self.height, "{}×{} is less", width, height);
         let (sx, sy) = (self.width as f32 / width as f32, self.height as f32 / height as f32);
+        let value = |x: u32, y: u32| -> [f32; 4] {
+            let t = self.texel(x, y);
+            match texels {
+                Texels::Color => [srgb8_to_linear(t[0]), srgb8_to_linear(t[1]), srgb8_to_linear(t[2]), t[3] as f32],
+                Texels::Normal => [t[0] as f32 - 127.5, t[1] as f32 - 127.5, t[2] as f32 - 127.5, t[3] as f32],
+                Texels::Linear => t.map(|v| v as f32),
+            }
+        };
+        let byte = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height {
+            let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (self.height - 1) as f32);
+            let (y0, ty) = (fy as u32, fy.fract());
+            let y1 = (y0 + 1).min(self.height - 1);
             for x in 0..width {
-                let mut acc = [0f32; 4];
-                if sx >= 1.0 && sy >= 1.0 {
-                    let (x0, x1) = ((x as f32 * sx) as u32, (((x + 1) as f32 * sx) as u32).clamp(1, self.width));
-                    let (y0, y1) = ((y as f32 * sy) as u32, (((y + 1) as f32 * sy) as u32).clamp(1, self.height));
-                    let (x1, y1) = (x1.max(x0 + 1), y1.max(y0 + 1));
-                    for yy in y0..y1 {
-                        for xx in x0..x1 {
-                            let t = self.texel(xx.min(self.width - 1), yy.min(self.height - 1));
-                            for c in 0..4 {
-                                acc[c] += t[c] as f32;
-                            }
-                        }
+                let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (self.width - 1) as f32);
+                let (x0, tx) = (fx as u32, fx.fract());
+                let x1 = (x0 + 1).min(self.width - 1);
+                let (a, b, c, d) = (value(x0, y0), value(x1, y0), value(x0, y1), value(x1, y1));
+                let [r, g, b, a]: [f32; 4] = std::array::from_fn(|k| {
+                    let (top, bottom) = (a[k] + (b[k] - a[k]) * tx, c[k] + (d[k] - c[k]) * tx);
+                    top + (bottom - top) * ty
+                });
+                rgba.extend(match texels {
+                    Texels::Color => [linear_to_srgb8(r), linear_to_srgb8(g), linear_to_srgb8(b), byte(a)],
+                    Texels::Normal => {
+                        let to = 127.5 / (r * r + g * g + b * b).sqrt().max(1e-6);
+                        [byte(r * to + 127.5), byte(g * to + 127.5), byte(b * to + 127.5), byte(a)]
                     }
-                    let n = ((x1 - x0) * (y1 - y0)) as f32;
-                    acc.iter_mut().for_each(|a| *a /= n);
-                } else {
-                    let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (self.width - 1) as f32);
-                    let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (self.height - 1) as f32);
-                    let (x0, y0) = (fx as u32, fy as u32);
-                    let (x1, y1) = ((x0 + 1).min(self.width - 1), (y0 + 1).min(self.height - 1));
-                    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-                    let (a, b, c, d) = (self.texel(x0, y0), self.texel(x1, y0), self.texel(x0, y1), self.texel(x1, y1));
-                    for k in 0..4 {
-                        let top = a[k] as f32 * (1.0 - tx) + b[k] as f32 * tx;
-                        let bottom = c[k] as f32 * (1.0 - tx) + d[k] as f32 * tx;
-                        acc[k] = top * (1.0 - ty) + bottom * ty;
-                    }
-                }
-                let i = ((y * width + x) * 4) as usize;
-                for c in 0..4 {
-                    out[i + c] = acc[c].round().clamp(0.0, 255.0) as u8;
-                }
+                    Texels::Linear => [r, g, b, a].map(byte),
+                });
             }
         }
-        Image { width, height, rgba: out }
+        Image { width, height, rgba }
     }
+}
 
-    /// Shrunk (never grown) so its longer side is at most `limit`.
-    pub fn limited(self, limit: Option<u32>) -> Image {
-        match limit {
-            Some(limit) if self.width.max(self.height) > limit.max(1) => {
-                let scale = limit.max(1) as f32 / self.width.max(self.height) as f32;
-                let (w, h) = (
-                    ((self.width as f32 * scale).round() as u32).max(1),
-                    ((self.height as f32 * scale).round() as u32).max(1),
-                );
-                self.resized(w, h)
-            }
-            _ => self,
+impl Region {
+    /// Shrunk (never grown, [`tiers::resize`]) to what an atlas holds of it: its longer side at most
+    /// `limit`, and each side [`tucked`].
+    pub fn fitted(self, limit: Option<u32>) -> Region {
+        let (width, height) = (self.base_color.width, self.base_color.height);
+        let longest = width.max(height);
+        let share = limit.map_or(1.0, |limit| (limit.max(1) as f32 / longest as f32).min(1.0));
+        let [w, h] = [width, height].map(|side| tucked(((side as f32 * share).round() as u32).max(1)));
+        if (w, h) == (width, height) {
+            return self;
         }
+        let maps =
+            Textures { width, height, base_color: self.base_color.rgba, normal: self.normal.rgba, orm: self.orm.rgba };
+        let maps = tiers::resize(&maps, w, h);
+        let image = |rgba| Image { width: maps.width, height: maps.height, rgba };
+        Region { base_color: image(maps.base_color), normal: image(maps.normal), orm: image(maps.orm) }
     }
+}
+
+/// A region's `side` as it goes beside others: a power of two (as most maps are) less the gutter round
+/// it, so an atlas of such maps is a power of two itself. Two maps of 2048 with their gutters are 4112
+/// texels, a little over what the finest texture tier takes, which would then hold them at half size;
+/// one of them, in an atlas a power of two wide, leaves the other half of it empty. Small maps keep
+/// their size: a gutter is too much of them.
+fn tucked(side: u32) -> u32 {
+    let whole = side.next_power_of_two();
+    if whole < 256 { side } else { side.min(whole - 2 * PADDING) }
 }
 
 /// Pack `regions` into one set of textures. Returns the textures and, per region, where it
@@ -459,17 +475,11 @@ impl AtlasLayout {
         self.blit_map(&mut textures.orm, id, &region.orm);
     }
 
-    /// Copy `image` into the region's place in `atlas` (this layout's RGBA8 texels), resized to
-    /// the region if it differs, and fill its gutter as the plan's [`Fill`] says.
+    /// Copy `image` (of the region's size) into the region's place in `atlas` (this layout's RGBA8
+    /// texels), and fill its gutter as the plan's [`Fill`] says.
     pub fn blit_map(&self, atlas: &mut [u8], id: RegionId, image: &Image) {
         let ([px, py], [w, h]) = (self.origin(id), self.size(id));
-        let resized;
-        let src = if (image.width, image.height) == (w, h) {
-            image
-        } else {
-            resized = image.resized(w, h);
-            &resized
-        };
+        assert_eq!([image.width, image.height], [w, h], "an image not of its region's size");
         let width = self.width as usize;
         let (w, h, px, py) = (w as usize, h as usize, px as usize, py as usize);
         let pad = match self.gutter.fill {
@@ -478,7 +488,7 @@ impl AtlasLayout {
         };
         for yy in 0..h + 2 * pad {
             let sy = yy.saturating_sub(pad).min(h - 1);
-            let row = &src.rgba[sy * w * 4..(sy + 1) * w * 4];
+            let row = &image.rgba[sy * w * 4..(sy + 1) * w * 4];
             let dst_row = ((py - pad + yy) * width + px) * 4;
             atlas[dst_row..dst_row + w * 4].copy_from_slice(row);
             for k in 1..=pad {
@@ -521,5 +531,63 @@ pub fn rasterise(uv: [[f32; 2]; 3], width: u32, height: u32, grow: f32, mut texe
                 texel(x, y);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_map_grows_by_what_it_holds() {
+        let row = |a: [u8; 4], b: [u8; 4]| Image { width: 2, height: 1, rgba: [a, b].concat() };
+        let grown = |i: Image, texels| i.grown(4, 1, texels).rgba.as_chunks::<4>().0.to_vec();
+        let color = grown(row([0, 0, 0, 255], [255; 4]), Texels::Color);
+        assert_eq!((color[0][0], color[3][0]), (0, 255), "its edge texels as they are");
+        assert_eq!(color[1][0], linear_to_srgb8(0.25), "a quarter of white's light, not of its byte");
+        let normal = grown(row([255, 128, 128, 0], [128, 255, 128, 0]), Texels::Normal);
+        let n = [0, 1, 2].map(|c| f64::from(normal[1][c]) / 127.5 - 1.0);
+        assert!((n.iter().map(|v| v * v).sum::<f64>().sqrt() - 1.0).abs() < 0.01, "{n:?}");
+        assert_eq!(grown(row([0; 4], [200; 4]), Texels::Linear)[1], [50; 4]);
+    }
+
+    #[test]
+    fn a_region_held_to_a_size_is_its_own_mip_level() {
+        let image =
+            |k: usize| Image { width: 16, height: 8, rgba: (0..16 * 8 * 4).map(|i| (i * k % 251) as u8).collect() };
+        let region = Region { base_color: image(7), normal: image(11), orm: image(13) };
+        let maps = Textures {
+            width: 16,
+            height: 8,
+            base_color: region.base_color.rgba.clone(),
+            normal: region.normal.rgba.clone(),
+            orm: region.orm.rgba.clone(),
+        };
+        let level = tiers::halve(&maps);
+        let small = region.clone().fitted(Some(8));
+        assert_eq!((small.base_color.width, small.base_color.height), (8, 4));
+        assert_eq!(
+            (small.base_color.rgba, small.normal.rgba, small.orm.rgba),
+            (level.base_color, level.normal, level.orm)
+        );
+        assert_eq!(region.clone().fitted(Some(16)).normal.rgba, region.normal.rgba, "never grown");
+        assert_eq!(region.clone().fitted(None).orm.rgba, region.orm.rgba);
+    }
+
+    #[test]
+    fn maps_of_a_power_of_two_fill_an_atlas_of_one() {
+        let region = |width, height| {
+            let image = || Image::filled(width, height, [128, 128, 255, 255]);
+            Region { base_color: image(), normal: image(), orm: image() }.fitted(None)
+        };
+        let side = |regions: &[Region]| {
+            let (maps, _) = pack(regions);
+            (maps.width, maps.height)
+        };
+        assert_eq!(side(&[region(512, 512)]), (512, 512), "one map, no empty half beside it");
+        assert_eq!(side(&[region(256, 256), region(256, 256), region(256, 256), region(256, 256)]), (512, 512));
+        // Made to size already, and too small to give anything up.
+        assert_eq!(region(504, 248).base_color.width, 504);
+        assert_eq!(region(32, 64).base_color.width, 32);
     }
 }

@@ -8,13 +8,13 @@
 //! u64         source hash: of the recipe files and bake settings it was baked from
 //! sections    [tag: 4 bytes, length: u64, bytes] ...
 //!   META      name, skeleton, slung gear (each slung bone's gear shapes and the body points
-//!             that push it: `sling`), materials, decal rects, bounds, report counts, the far
-//!             level's index count, error and least share of strands
+//!             that push it: `sling`), materials, decal rects, bounds, report counts, its
+//!             levels of detail (each its index count and error), least share of strands
 //!   VERT      vertices, quantised (positions 16-bit within their bounds, normals and
 //!             tangents octahedral 16-bit, UVs 16-bit, centres of rotation 16-bit within the
 //!             same bounds), as byte planes (every vertex's byte 0,
 //!             then byte 1, ...), deflated
-//!   INDX      indices: the mesh's, then its far level's (`far`; META says how many), as byte
+//!   INDX      indices: the mesh's, then each of its levels' (`far`; META says how many), as byte
 //!             planes, deflated
 //!   DCAL      decal atlas level 0 (PNG; mips are rebuilt on load)
 //!   CLTH      cloth (if any): render ranges, particles (with their collider slots and thin-box
@@ -53,7 +53,7 @@ use crate::tiers::{BlockFormat, Blocks};
 
 pub const MAGIC: &[u8; 8] = b"INTEGRAM";
 /// Bump whenever the layout of a section, the [`Vertex`] or how baking works changes.
-pub const VERSION: u32 = 18;
+pub const VERSION: u32 = 20;
 /// The file extension of model assets.
 pub const EXTENSION: &str = "imodel";
 
@@ -168,7 +168,7 @@ pub fn write(baked: &Baked, source: u64, blocks: Option<&Blocks>) -> Result<Vec<
     let packed: Vec<u8> = baked.vertices.iter().flat_map(|v| quantise(v, lo, hi)).collect();
     w.0.extend_from_slice(&deflate(&planes(&packed, PACKED)));
     section(b"VERT", w.0);
-    section(b"INDX", deflate(&planes(bytemuck::cast_slice(&with_far(&baked.indices, baked.far.as_ref())), 4)));
+    section(b"INDX", deflate(&planes(bytemuck::cast_slice(&with_levels(baked)), 4)));
 
     let atlas = &baked.atlas;
     let mut w = Writer::default();
@@ -185,7 +185,7 @@ pub fn write(baked: &Baked, source: u64, blocks: Option<&Blocks>) -> Result<Vec<
         section(b"GROM", deflate(&write_groom(groom)));
     }
 
-    if let Some(b) = blocks {
+    if let Some(b) = blocks.or(baked.blocks.as_ref()) {
         if !b.valid() {
             return Err(format!("{}: its compressed maps are not whole chains", baked.name));
         }
@@ -220,11 +220,10 @@ pub fn write(baked: &Baked, source: u64, blocks: Option<&Blocks>) -> Result<Vec<
     Ok(out)
 }
 
-/// The indices an asset keeps: the mesh's, then its far level's.
-fn with_far(indices: &[u32], far: Option<&crate::far::Far>) -> Vec<u32> {
-    let mut all = indices.to_vec();
-    all.extend(far.iter().flat_map(|f| f.indices.iter().copied()));
-    all
+/// The indices an asset keeps: the mesh's, then each of its levels'.
+fn with_levels(baked: &Baked) -> Vec<u32> {
+    let levels = baked.levels.iter().map(|l| l.indices.as_slice());
+    std::iter::once(baked.indices.as_slice()).chain(levels).collect::<Vec<_>>().concat()
 }
 
 /// The `META` section of `baked`.
@@ -296,9 +295,12 @@ fn write_meta(baked: &Baked) -> Vec<u8> {
         w.u32(x as u32);
     }
     w.f32(r.texel);
-    w.u32(baked.far.as_ref().map_or(0, |f| f.indices.len() as u32));
-    w.f32(baked.far.as_ref().map_or(0.0, |f| f.error));
-    w.f32(baked.far.as_ref().and_then(|f| f.strands).unwrap_or(0.0));
+    w.u32(baked.levels.len() as u32);
+    for level in &baked.levels {
+        w.u32(level.indices.len() as u32);
+        w.f32(level.error);
+    }
+    w.f32(baked.least_strands.unwrap_or(0.0));
     w.0
 }
 
@@ -470,26 +472,28 @@ impl Decoded {
             meta,
             cloth: baked.cloth.as_ref().map(write_cloth),
             groom: baked.groom.as_ref().map(write_groom),
-            indices: with_far(&baked.indices, baked.far.as_ref()),
+            indices: with_levels(&baked),
             vertices: baked.vertices,
             atlas: baked.atlas,
             textures: baked.textures,
-            blocks: None,
+            blocks: baked.blocks,
         }
     }
 
     /// Put the model together (parsing what is left: cheap).
     pub fn assemble(mut self) -> Result<Baked, String> {
-        let Meta { name, skeleton, slings, materials, decal_rects, bounds, report, far } = read_meta(&self.meta)?;
-        let far = match far {
-            (0, _, _) => None,
-            (count, error, strands) if count <= self.indices.len() && count % 3 == 0 => Some(crate::far::Far {
-                indices: self.indices.split_off(self.indices.len() - count),
-                error,
-                strands: (strands > 0.0).then_some(strands),
-            }),
-            _ => return Err("model asset's far level is not whole triangles of its indices".into()),
-        };
+        let Meta { name, skeleton, slings, materials, decal_rects, bounds, report, levels, least_strands } =
+            read_meta(&self.meta)?;
+        // Each cut off the end, coarsest first.
+        let mut levels = levels
+            .into_iter()
+            .rev()
+            .map(|(count, error)| match self.indices.len().checked_sub(count) {
+                Some(at) if count % 3 == 0 => Ok(crate::far::Level { indices: self.indices.split_off(at), error }),
+                _ => Err("a model asset's level of detail is not whole triangles of its indices".to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        levels.reverse();
         let cloth = match &self.cloth {
             Some(bytes) => Some(read_cloth(bytes, self.vertices.len(), self.indices.len())?),
             None => None,
@@ -506,12 +510,14 @@ impl Decoded {
             materials,
             atlas: self.atlas,
             textures: self.textures,
+            blocks: self.blocks,
             decal_rects,
             bounds,
             cloth,
             groom,
             slings,
-            far,
+            levels,
+            least_strands,
             report,
         })
     }
@@ -533,9 +539,9 @@ struct Meta {
     decal_rects: Vec<[f32; 4]>,
     bounds: (V3, V3),
     report: Report,
-    /// The far level's index count (its indices end the mesh's: `INDX`), error and least share
-    /// of strands (0: none given).
-    far: (usize, f32, f32),
+    /// Each level of detail's index count (their indices follow the mesh's: `INDX`) and error.
+    levels: Vec<(usize, f32)>,
+    least_strands: Option<f32>,
 }
 
 fn read_meta(bytes: &[u8]) -> Result<Meta, String> {
@@ -616,9 +622,10 @@ fn read_meta(bytes: &[u8]) -> Result<Meta, String> {
         texel: r.f32()?,
         ..Report::default()
     };
-    let far = (r.u32()? as usize, r.f32()?, r.f32()?);
+    let levels = (0..r.u32()?).map(|_| Ok((r.u32()? as usize, r.f32()?))).collect::<Result<_, String>>()?;
+    let least_strands = Some(r.f32()?).filter(|&s| s > 0.0);
 
-    Ok(Meta { name, skeleton, slings, materials, decal_rects, bounds, report, far })
+    Ok(Meta { name, skeleton, slings, materials, decal_rects, bounds, report, levels, least_strands })
 }
 
 // ---- strand hair --------------------------------------------------------------------------------

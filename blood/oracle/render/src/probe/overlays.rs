@@ -358,11 +358,7 @@ pub fn skin(count: u32) -> Baked {
             }
         })
         .collect();
-    Baked {
-        name: "body".into(), vertices, indices: (0..count * 3).collect(), skeleton, materials: Vec::new(),
-        atlas: integra_model::Atlas::empty(), textures: None, decal_rects: Vec::new(), bounds: (V3::ZERO, V3::ZERO),
-        cloth: None, groom: None, slings: Vec::new(), far: None, report: Default::default(),
-    }
+    Baked { vertices, indices: (0..count * 3).collect(), ..Baked::bare("body", skeleton) }
 }
 
 pub fn pose() -> [Rigid; 2] {

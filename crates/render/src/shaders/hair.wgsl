@@ -154,7 +154,7 @@ fn hair_fragment(in: VertexOut) -> HairShaded {
     // Every texture is sampled and every derivative taken in uniform control flow.
     let footprint = surface_footprint(in.uv);
     let tex_base = textureSampleGrad(base_map, surface_sampler, in.uv, footprint[0], footprint[1]);
-    let tex_normal = textureSampleGrad(normal_map, surface_sampler, in.uv, footprint[0], footprint[1]).xyz * 2.0 - 1.0;
+    let tex_normal = mapped_normal(textureSampleGrad(normal_map, surface_sampler, in.uv, footprint[0], footprint[1]));
     let tex_orm = textureSampleGrad(orm_map, surface_sampler, in.uv, footprint[0], footprint[1]);
     let coverage = hair_coverage(in.uv, tex_base.a);
 

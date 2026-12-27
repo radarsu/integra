@@ -20,7 +20,7 @@ use crate::bake::Textures;
 /// A block-compressed format of a model's surface maps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BlockFormat {
-    /// BC7: 16 bytes per 4×4 texels (`TEXTURE_COMPRESSION_BC`).
+    /// BC7, and BC5 for the normal map: 16 bytes per 4×4 texels (`TEXTURE_COMPRESSION_BC`).
     Bc7,
     /// ASTC with 4×4 blocks: 16 bytes per 4×4 texels (`TEXTURE_COMPRESSION_ASTC`).
     Astc4x4,
@@ -58,7 +58,7 @@ impl BlockFormat {
 pub const BLOCK: u32 = 4;
 pub const BLOCK_BYTES: usize = 16;
 
-/// A model's three surface maps block-compressed, each its whole mip chain (largest first,
+/// A model's three surface maps block-compressed (of the normal map, its x and y), each its whole mip chain (largest first,
 /// down to 1×1; each level its blocks row by row, a level smaller than a block padded to one).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Blocks {
@@ -80,7 +80,9 @@ impl Blocks {
     /// Whether every map holds the same whole chain, every level the bytes its size takes.
     pub fn valid(&self) -> bool {
         let levels = levels(self.width, self.height);
-        self.width.is_multiple_of(BLOCK)
+        self.width > 0
+            && self.height > 0
+            && self.width.is_multiple_of(BLOCK)
             && self.height.is_multiple_of(BLOCK)
             && [&self.base_color, &self.normal, &self.orm].iter().all(|chain| {
                 chain.len() == levels

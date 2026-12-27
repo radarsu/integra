@@ -86,7 +86,7 @@ and everything written for a tier may use what it promises without checking agai
   - **Soft shadows** (`Settings::soft_shadows`): the sun's shadow edges widen with how far off what
     casts them is.
   - **Fine surfaces** (`Settings::surface_detail`): grain and wear in the normals and roughness of what
-    has no maps of its own.
+    has no maps of its own, and of what has, below the reach of its texels.
 - **After the scene**, `High` with float targets: **motion blur** (`Settings::motion_blur`,
   `motion_blur.rs`: a shutter open for a share of a film frame whatever the frame rate, along the
   motion the temporal resolve reads; it needs `Settings::temporal`), **local exposure**
@@ -433,7 +433,7 @@ and everything written for a tier may use what it promises without checking agai
   its cheapest (`dress_flat` in dress.wgsl: the stones, boards, tiles and courses laid out as the
   full dressing lays them, each piece its own tone, the joints drawn; no fine octaves, wear or
   relief); no weathering; and none of what needs a float target. Block-compressed model textures
-  (BC7, ASTC) are used at every tier, wherever the adapter decodes them.
+  (BC7 with BC5 for the normals, ASTC) are used at every tier, wherever the adapter decodes them.
 - **Feedback is the same on every tier.** What a game lays over the picture to make things felt
   (speed, time slowed, blows landing and being struck from one side, a model's hit flash, the
   camera's roll) is drawn by the scene and composite passes both tiers share, from uniform blocks

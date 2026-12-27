@@ -14,8 +14,7 @@
 
 use std::ops::Range;
 
-use crate::bake::{Baked, NO_DECAL, Report, TEXTURED, Textures, Vertex};
-use crate::decal::Atlas;
+use crate::bake::{Baked, FINE, NO_DECAL, Report, TEXTURED, Textures, Vertex};
 use crate::gltf::{Image, parse_glb};
 use crate::math::V3;
 use crate::recipe::{Bone, Material, Skeleton};
@@ -98,7 +97,7 @@ pub fn bake(name: &str, bytes: &[u8]) -> Result<Baked, String> {
                 weights: [255, 0, 0, 0],
                 decal_uv: [0.0; 2],
                 decal_fade: 0.0,
-                material: *level as u32 | (NO_DECAL as u32) << 8 | TEXTURED,
+                material: *level as u32 | (NO_DECAL as u32) << 8 | TEXTURED | FINE,
                 centre: p.to_array(),
             });
         }
@@ -113,22 +112,8 @@ pub fn bake(name: &str, bytes: &[u8]) -> Result<Baked, String> {
         triangles: indices.len() / 3,
         ..Report::default()
     };
-    Ok(Baked {
-        name: name.to_owned(),
-        vertices,
-        indices,
-        skeleton: Skeleton { bones: vec![Bone { name: "root".into(), parent: None, at: V3::ZERO }] },
-        materials,
-        atlas: Atlas::empty(),
-        textures: Some(textures),
-        decal_rects: Vec::new(),
-        bounds: (lo, hi),
-        cloth: None,
-        groom: None,
-        slings: Vec::new(),
-        far: None,
-        report,
-    })
+    let root = Skeleton { bones: vec![Bone { name: "root".into(), parent: None, at: V3::ZERO }] };
+    Ok(Baked { vertices, indices, materials, textures: Some(textures), bounds: (lo, hi), report, ..Baked::bare(name, root) })
 }
 
 /// A scan's levels of detail in `baked` (as [`bake`] lays them out, and an asset keeps them),

@@ -37,6 +37,10 @@ pub const TEXTURED: u32 = 1 << 16;
 /// Bit of [`Vertex::material`] (with [`TEXTURED`]): baked detail. The base colour texture
 /// multiplies the material's colour (×[`crate::detail::COLOR_RANGE`]) instead of replacing it.
 pub const DETAIL: u32 = 1 << 18;
+/// Bit of [`Vertex::material`] (with [`TEXTURED`]): a surface with a grain, whose relief goes on below
+/// its maps' texels where they are drawn larger than a pixel (`finer_than_map`, surface/mapped.wgsl). See
+/// [`crate::surface::grainy`].
+pub const FINE: u32 = 1 << 20;
 /// Largest atlas side detail baking aims for (texels are coarsened to fit).
 pub const MAX_ATLAS: u32 = 4096;
 /// Bit of [`Vertex::material`]: a hair card (see [`crate::hair`]).
@@ -141,6 +145,9 @@ pub struct Baked {
     pub atlas: Atlas,
     /// Surface textures for vertices flagged [`TEXTURED`].
     pub textures: Option<Textures>,
+    /// The same block-compressed, in their place (a model that came so: an asset's, or one
+    /// compressed where it was fetched, [`crate::encode`]).
+    pub blocks: Option<crate::tiers::Blocks>,
     /// Where each decal is in the atlas: `[u0, v0, u1, v1]`.
     pub decal_rects: Vec<[f32; 4]>,
     /// Rest-pose bounds of the mesh, (min, max).
@@ -153,10 +160,37 @@ pub struct Baked {
     pub groom: Option<crate::hair::Groom>,
     /// Its slung bones' gear and what keeps it out of the body ([`crate::sling`]).
     pub slings: Vec<crate::sling::Sling>,
-    /// Its far level of detail ([`crate::far`]): its surface (not its hair cards or cloth)
-    /// simplified, over the same vertices.
-    pub far: Option<crate::far::Far>,
+    /// Its levels of detail ([`crate::far`]), finest first: its surface (not its hair cards or
+    /// cloth) simplified, over the same vertices.
+    pub levels: Vec<crate::far::Level>,
+    /// The least share of its strands drawn (`Model::least_strands`).
+    pub least_strands: Option<f32>,
     pub report: Report,
+}
+
+impl Baked {
+    /// A model of `skeleton` alone, with nothing to draw: what a model made without a recipe
+    /// starts from.
+    pub fn bare(name: impl Into<String>, skeleton: Skeleton) -> Baked {
+        Baked {
+            name: name.into(),
+            vertices: Vec::new(),
+            indices: Vec::new(),
+            skeleton,
+            materials: Vec::new(),
+            atlas: Atlas::empty(),
+            textures: None,
+            blocks: None,
+            decal_rects: Vec::new(),
+            bounds: (V3::ZERO, V3::ZERO),
+            cloth: None,
+            groom: None,
+            slings: Vec::new(),
+            levels: Vec::new(),
+            least_strands: None,
+            report: Report::default(),
+        }
+    }
 }
 
 pub fn bake(model: &Model) -> Result<Baked, String> {
@@ -382,19 +416,16 @@ pub fn bake(model: &Model) -> Result<Baked, String> {
         report.cloth_pins = cloth.pins();
     }
     draw_order(&mut vertices, &mut indices, report.part_vertices, cloth.as_mut());
-    let far = model.far.map(|settings| {
-        let surface: Vec<u32> = indices[..cloth.as_ref().map_or(indices.len(), |c| c.first_index as usize)]
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter(|t| vertices[t[0] as usize].material & HAIR == 0)
-            .flatten()
-            .copied()
-            .collect();
-        crate::far::build(&vertices, &surface, settings)
-    });
+    let surface: Vec<u32> = indices[..cloth.as_ref().map_or(indices.len(), |c| c.first_index as usize)]
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter(|t| vertices[t[0] as usize].material & HAIR == 0)
+        .flatten()
+        .copied()
+        .collect();
+    let mut levels = crate::far::build(&vertices, &surface);
     // Made bigger as a whole (`Model::scale`): everything here measured in metres is the scale's.
-    let mut far = far;
     let mut skeleton = model.skeleton.clone();
     if model.scale != 1.0 {
         if groom.is_some() {
@@ -408,9 +439,7 @@ pub fn bake(model: &Model) -> Result<Baked, String> {
         for bone in &mut skeleton.bones {
             bone.at = bone.at * s;
         }
-        if let Some(far) = &mut far {
-            far.error *= s;
-        }
+        levels.iter_mut().for_each(|level| level.error *= s);
     }
 
     let mut decal_coverage = vec![0usize; decals.len()];
@@ -473,12 +502,14 @@ pub fn bake(model: &Model) -> Result<Baked, String> {
         materials,
         atlas,
         textures,
+        blocks: None,
         decal_rects,
         bounds: (min, max),
         cloth,
         groom,
         slings,
-        far,
+        levels,
+        least_strands: model.least_strands,
         report,
     })
 }
@@ -679,14 +710,17 @@ fn surface_textures(
         report.seams = seams;
 
         // Chart vertices: copies of their source with atlas UVs and the chart's tangent.
+        let grainy: Vec<bool> = model.materials.iter().map(|m| crate::surface::grainy(&m.detail)).collect();
         let first = vertices.len() as u32;
         for cv in &unwrap.vertices {
             let chart = &unwrap.charts[cv.chart as usize];
             let mut v = vertices[cv.source as usize];
             let local = [cv.uv[0] / chart.size[0] as f32, cv.uv[1] / chart.size[1] as f32];
             v.uv = layout.uv(chart_ids[cv.chart as usize], local);
-            v.tangent = [chart.u.x, chart.u.y, chart.u.z, 1.0];
-            v.material |= TEXTURED | DETAIL;
+            let tangent = chart.tangent(V3::from(v.normal));
+            v.tangent = [tangent.x, tangent.y, tangent.z, 1.0];
+            let fine = if grainy.get((v.material & 0xff) as usize) == Some(&true) { FINE } else { 0 };
+            v.material |= TEXTURED | DETAIL | fine;
             vertices.push(v);
         }
         for (k, &t) in chosen.iter().enumerate() {

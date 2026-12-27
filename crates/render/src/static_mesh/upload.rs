@@ -16,8 +16,9 @@ pub(super) const ACROSS_STEP: f32 = 0.0005;
 /// (the vertex of the same row, its `params[0]` one whole card-width apart), so the vertex
 /// shader can keep a blade at least about a pixel wide seen from any side (static_mesh.wgsl
 /// `widen_blade`); none if the mesh has no blade cards. Cards whose width is not level in the
-/// mesh, or wider than the code holds, are left as they are.
-pub(super) fn with_blade_partners(vertices: &[MeshVertex], indices: &[u32]) -> Option<Vec<MeshVertex>> {
+/// mesh, or wider than the code holds, are left as they are. A mesh uploaded whole is told so as it
+/// goes up; one written in runs (`Renderer::reserve_mesh`) by its caller, whole, before.
+pub fn with_blade_partners(vertices: &[MeshVertex], indices: &[u32]) -> Option<Vec<MeshVertex>> {
     let blade = |v: &MeshVertex| v.params[2] == BLADE_PATTERN;
     if !vertices.iter().any(blade) {
         return None;
@@ -45,6 +46,11 @@ pub(super) fn with_blade_partners(vertices: &[MeshVertex], indices: &[u32]) -> O
         }
     }
     Some(out)
+}
+
+/// Whether a mesh drawn with `shading` is made of [`MeshVertex`]es alone (no maps, no layers).
+fn whole_vertices(shading: Shading) -> bool {
+    matches!(shading, Shading::Plain | Shading::Ground | Shading::Stone | Shading::Bark | Shading::Foliage)
 }
 
 impl StaticMeshes {
@@ -175,17 +181,19 @@ impl StaticMeshes {
         self.reserve(device, queue, Shading::Built, stride, vertices.iter().map(|v| v.position), false, indices)
     }
 
-    /// A plain mesh of `vertices` and `indices`, but for its vertices, still to be written
-    /// ([`StaticMeshes::write_plain`]). Never merged with others, however small.
-    pub(crate) fn reserve_plain(
+    /// A mesh of `vertices` and `indices` drawn with `shading`, but for its vertices, still to be
+    /// written ([`StaticMeshes::write_mesh`]). Never merged with others, however small.
+    pub(crate) fn reserve_mesh(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         vertices: &[MeshVertex],
         indices: &[u32],
+        shading: Shading,
     ) -> MeshId {
+        assert!(whole_vertices(shading), "a {shading:?} mesh is not made of plain vertices");
         let (sways, stride) = (vertices.iter().any(|v| v.sway > 0.0), self.vertex_bytes());
-        self.reserve(device, queue, Shading::Plain, stride, vertices.iter().map(|v| v.position), sways, indices)
+        self.reserve(device, queue, shading, stride, vertices.iter().map(|v| v.position), sways, indices)
     }
 
     /// Room for a mesh of vertices at `positions`, `stride` bytes each, and its `indices`.
@@ -226,18 +234,18 @@ impl StaticMeshes {
             true => bytes_of_each(vertices, packed::built),
             false => bytemuck::cast_slice(vertices).to_vec(),
         };
-        self.write_vertices(queue, id, Shading::Built, first * self.built_stride(), &bytes);
+        self.write_vertices(queue, id, |s| s == Shading::Built, first * self.built_stride(), &bytes);
     }
 
-    /// Write `vertices` over plain mesh `id`'s from `first` on ([`StaticMeshes::reserve_plain`]), as
+    /// Write `vertices` over mesh `id`'s from `first` on ([`StaticMeshes::reserve_mesh`]), as
     /// [`StaticMeshes::write_built`] writes a building's.
-    pub(crate) fn write_plain(&mut self, queue: &wgpu::Queue, id: MeshId, first: usize, vertices: &[MeshVertex]) {
-        self.write_vertices(queue, id, Shading::Plain, first * self.vertex_bytes(), &self.gpu_vertices(vertices));
+    pub(crate) fn write_mesh(&mut self, queue: &wgpu::Queue, id: MeshId, first: usize, vertices: &[MeshVertex]) {
+        self.write_vertices(queue, id, whole_vertices, first * self.vertex_bytes(), &self.gpu_vertices(vertices));
     }
 
-    /// Write `bytes` over the vertices of mesh `id`, shaded as `shading`, from the byte `at` on.
-    fn write_vertices(&mut self, queue: &wgpu::Queue, id: MeshId, shading: Shading, at: usize, bytes: &[u8]) {
-        let Some(Some((mesh, _))) = self.meshes.get(id.0).filter(|m| m.as_ref().is_some_and(|(_, s)| *s == shading)) else {
+    /// Write `bytes` over the vertices of mesh `id`, if it is `shaded` so, from the byte `at` on.
+    fn write_vertices(&mut self, queue: &wgpu::Queue, id: MeshId, shaded: fn(Shading) -> bool, at: usize, bytes: &[u8]) {
+        let Some(Some((mesh, _))) = self.meshes.get(id.0).filter(|m| m.as_ref().is_some_and(|(_, s)| shaded(*s))) else {
             return;
         };
         uploads::write_buffer(queue, &mesh.vertices, at as u64, bytes);

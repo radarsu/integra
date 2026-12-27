@@ -1,0 +1,129 @@
+/// BC5 ([[bc5_encode]], [[bc5_decode]]) for normal maps, whose x and y are all a shader needs. Red and green are
+/// apart: each has a line of its own through every block, eight values between two bytes, where BC7 lays one line
+/// through a block's colours and turns fine relief into facets.
+namespace ig.codec
+
+/// The BC5 blocks of the red and green of an RGBA8 image, 16 bytes for each 4 by 4 texels, row by row.
+pub fn bc5_encode(rgba: [u8], width: u32, height: u32) -> Vec<u8> needs { std.tasks.Tasks }
+    requires width % 4 == 0 && height % 4 == 0 && rgba.len() == width.to_u64() * height.to_u64() * 4
+{
+    let across = width.to_u64() / 4
+    let out: Vec<u8> = Vec.filled(rgba.len() / 4, 0u8)
+    if out.is_empty() { return out }
+    let blocks = out.view_of_mut()
+    std.tasks.par_for_chunks_mut(mut blocks, across * BLOCK_BYTES) { y, mut row =>
+        for x in 0..across {
+            for k in 0u64..2 {
+                let texels: [i32; 16] = [0; 16]
+                for i in 0u64..16 { texels[i] = rgba[((y * 4 + i / 4) * across * 4 + x * 4 + i % 4) * 4 + k].to_i32() }
+                std.bytes.store_u64_le_slice(mut row, x * BLOCK_BYTES + k * 8, written_line(best_line(texels)))
+            }
+        }
+    }
+    out
+}
+
+/// The texels of an image's BC5 blocks: red and green, no blue, and no holes, as a GPU samples them.
+pub fn bc5_decode(blocks: [u8], width: u32, height: u32) -> Vec<u8> needs { std.tasks.Tasks }
+    requires width % 4 == 0 && height % 4 == 0 && blocks.len() == width.to_u64() * height.to_u64()
+{
+    decoded_rows(blocks, width, .Bc5)
+}
+
+/// The eight values from `high` to `low`, and how many steps down from `high` each texel is.
+@derive(Copy)
+priv struct ByteLine { high: i32, low: i32, steps: [i32; 16] = [0; 16], error: i32 = 0 }
+
+/// The value `step` sevenths of the way down.
+@inline(always)
+priv fn ByteLine.value(l: ByteLine, step: i32) -> i32 { ((7 - step) * l.high + step * l.low + 3) / 7 }
+
+/// Each texel at the value nearest to it.
+@inline(always)
+priv fn laid_line(texels: [i32; 16], high: i32, low: i32) -> ByteLine {
+    let l = ByteLine { high, low }
+    let long = high - low
+    for i in 0u64..16 {
+        if long > 0 { l.steps[i] = std.num.clamp(((high - texels[i]) * 14 + long) / (long * 2), 0, 7) }
+        let off = texels[i] - l.value(l.steps[i])
+        l.error += off * off
+    }
+    l
+}
+
+/// The ends that miss the texels least, being the steps along that they are.
+@inline(always)
+priv fn solved_line(texels: [i32; 16], steps: [i32; 16]) -> Option<(i32, i32)> {
+    // Of how much each texel has of each end, in sevenths: the products, and those with the texels.
+    let (both_high, both, both_low, from_high, from_low) = (0i32, 0i32, 0i32, 0i32, 0i32)
+    for i in 0u64..16 {
+        let (a, b) = (7 - steps[i], steps[i])
+        both_high += a * a
+        both += a * b
+        both_low += b * b
+        from_high += a * texels[i]
+        from_low += b * texels[i]
+    }
+    let whole = both_high * both_low - both * both
+    if whole == 0 { return .None }
+    // Where the ends are best, times `whole` and each to the nearest byte.
+    let ends = (both_low * from_high - both * from_low, both_high * from_low - both * from_high)
+    .Some((end_of(ends.0, whole), end_of(ends.1, whole)))
+}
+
+priv fn end_of(sum: i32, whole: i32) -> i32 {
+    std.num.clamp((sum.to_f64() * 7.0 / whole.to_f64()).round().to_i32(), 0, 255)
+}
+
+/// The line that misses the texels least, found from the one between their furthest.
+priv fn best_line(texels: [i32; 16]) -> ByteLine {
+    let (high, low) = (texels[0], texels[0])
+    for t in texels {
+        high = std.num.max(high, t)
+        low = std.num.min(low, t)
+    }
+    let best = laid_line(texels, high, low)
+    for _ in 0..3 {
+        if best.error == 0 { break }
+        let .Some(ends) = solved_line(texels, best.steps) else { break }
+        if ends.0 <= ends.1 { break }
+        let next = laid_line(texels, ends.0, ends.1)
+        if next.error >= best.error { break }
+        best = next
+    }
+    best
+}
+
+/// The eight bytes of a line: its higher end first, which says that all eight values lie between the ends.
+priv fn written_line(l: ByteLine) -> u64 {
+    let bits = l.high.to_u64() | l.low.to_u64() << 8
+    for i in 0u64..16 {
+        let code = match l.steps[i] { 0 => 0, 7 => 1, step => step + 1 }
+        bits = bits | code.to_u64() << (16 + 3 * i.to_u32())
+    }
+    bits
+}
+
+/// The bytes a line's eight bytes stand for, whoever wrote them: with the lower end first, four values between the
+/// two, and nothing and everything.
+priv fn read_line(bits: u64) -> [u32; 16] {
+    let (first, second) = ((bits & 255).to_u32(), (bits >> 8 & 255).to_u32())
+    let values: [u32; 8] = [0; 8]
+    values[0] = first
+    values[1] = second
+    let parts: u32 = if first > second { 7 } else { 5 }
+    for i in 1..parts { values[i.to_u64() + 1] = ((parts - i) * first + i * second + parts / 2) / parts }
+    if first <= second { values[7] = 255 }
+    let out: [u32; 16] = [0; 16]
+    for i in 0u64..16 { out[i] = values[bits >> (16 + 3 * i.to_u32()) & 7] }
+    out
+}
+
+/// One block's texels, red in the lowest byte.
+priv fn bc5_block(block: [u8]) -> [u32; 16] {
+    let red = read_line(std.bytes.load_u64_le(block, 0))
+    let green = read_line(std.bytes.load_u64_le(block, 8))
+    let out: [u32; 16] = [0; 16]
+    for i in 0u64..16 { out[i] = red[i] | green[i] << 8 | 255u32 << 24 }
+    out
+}

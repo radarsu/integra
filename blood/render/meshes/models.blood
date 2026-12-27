@@ -5,7 +5,7 @@
 /// materials and no cloth uploaded. What is left gets a slot each, in the frame's order.
 namespace ig.render
 
-/// The least share of a groom's strands drawn where its far level does not say.
+/// The least share of a groom's strands drawn where its model does not say.
 pub const LEAST_STRANDS: f32 = 0.04
 /// `Settings.strands` below this: strands cast no shadow.
 pub const STRAND_SHADOW_SHARE: f32 = 0.5
@@ -18,10 +18,11 @@ pub struct GpuModel {
     vertices: ig.gpu.Buffer = NO_BUFFER
     vertex_count: u32 = 0
     indices: ig.gpu.Buffer = NO_BUFFER
+    /// Its hair cards' indices are from the one to the other; its levels' follow.
     hair_start: u32 = 0
-    /// The far level's indices, from where the hair's end.
-    far: Span = Span { start: 0, end: 0 }
-    far_error: f32 = std.f32.INFINITY
+    index_count: u32 = 0
+    /// Its levels of detail, finest first, drawn for its surface where they stray little enough ([[GpuModel.within]]).
+    levels: Vec<ModelLevel> = []
     least_strands: f32 = LEAST_STRANDS
     cloth: ig.gpu.Buffer = NO_BUFFER
     cloth_indices: u32 = 0
@@ -47,6 +48,14 @@ pub struct GpuModel {
     source: Vec<ModelSource> = []
 }
 
+/// How far a model drawn may stray from its full mesh where it is seen in view: `metres` as drawn, at `scale` times its
+/// own size.
+@derive(Copy, Eq, Show)
+pub struct Slack { metres: f32 = 0.0, scale: f32 = 1.0 }
+
+/// In the model's own metres, or in a shadow map a `texel` (metres) if that is more.
+pub fn Slack.within(s: Slack, texel: Option<f32>) -> f32 { s.metres.max(texel ?? 0.0) / s.scale.max(1e-6) }
+
 /// An instance drawn this frame.
 @derive(Copy, Eq, Show)
 pub struct DrawnModel {
@@ -60,9 +69,8 @@ pub struct DrawnModel {
     seen: bool
     /// Its cloth is drawn as a simulation posed it.
     posed: bool = false
-    /// Its far level stands in for its surface; how far that strays as drawn, metres (infinitely: it has none).
-    far: bool = false
-    far_error: f32 = std.f32.INFINITY
+    /// How far its surface may stray from its model's full mesh for what is seen of it in view.
+    slack: Slack = Slack {}
     /// The share of its strands drawn in view, and into shadows.
     strands: f32 = 0.0
     strand_shadow: f32 = 0.0
@@ -161,8 +169,8 @@ priv fn make_model(mut core: Core, source: ModelSource, atlas: ig.model.Atlas, m
     let model = GpuModel {
         live: true, vertices: core.buffer_of(source.name, ig.gpu.BufferUsage.VERTEX | also, source.vertices)
         vertex_count: count, indices: core.buffer_of(source.name, ig.gpu.BufferUsage.INDEX, source.indices)
-        hair_start: source.hair_start, far: .{ start: source.far_start, end: source.indices.len().to_u32() }
-        far_error: source.far_error, least_strands: source.least_strands, cloth_indices: source.cloth.len().to_u32()
+        hair_start: source.hair_start, index_count: source.index_count, levels: source.levels.clone()
+        least_strands: source.least_strands, cloth_indices: source.cloth.len().to_u32()
         cloth_first: source.cloth_first, cloth_vertices: source.cloth_vertices
         strand_material: source.strands.material, strand_lod: source.strands.lod.clone()
         strand_points: source.strands.count, strand_detail: source.strands.detail, materials: source.materials
@@ -248,11 +256,18 @@ pub fn GpuModel.points_for(m: GpuModel, share: f32) -> u32 {
     std.num.min(if k < m.strand_lod.len() { m.strand_lod[k] } else { m.strand_points }, m.strand_points)
 }
 
-/// Whether a far level that strays `error` metres stands in for its surface at `distance`: it is under half a pixel
-/// there.
-pub fn stands_in(error: f32, distance: f32, tan_half_fov: f32, height: f32) -> bool {
-    error * height <= 0.5 * distance * 2.0 * tan_half_fov
+/// The indices its surface is drawn by where it may stray `metres` (its own, unscaled) from its full mesh: its coarsest
+/// level that strays no farther.
+pub fn GpuModel.within(m: GpuModel, metres: f32) -> Span {
+    for k in 1..=m.levels.len() {
+        let level = m.levels[m.levels.len() - k]
+        if level.error <= metres { return level.indices }
+    }
+    Span { start: 0, end: m.hair_start }
 }
+
+/// Its hair cards' indices.
+pub fn GpuModel.hair(m: GpuModel) -> Span { Span { start: m.hair_start, end: m.index_count } }
 
 /// Works out which of the frame's `instances` are drawn (`views`: the camera's, then the cascades', then others) and
 /// uploads what they are drawn with. `tags`: each instance's (`Frame.tags`).
@@ -350,10 +365,10 @@ priv fn Models.send_draws(mut m: Models, mut core: Core, instances: [ModelInstan
         if d.posed { m.hold_cloth(mut core, slot, d.model, instance) }
         let distance = placed_point(instance.transform, m.models[i].sphere).sub(sight.eye).length()
         let across = instance.transform.x
-        if m.models[i].far_error.is_finite() {
-            d.far_error = m.models[i].far_error * xyz(across).dot(xyz(across)).sqrt()
-            d.far = d.far_error.is_finite() && stands_in(d.far_error, distance, sight.tan_half_fov, sight.height)
-        }
+        let scale = xyz(across).dot(xyz(across)).sqrt()
+        // Where it is nearest the eye.
+        let nearest = (distance - m.models[i].sphere.w * scale).max(0.0)
+        d.slack = .{ metres: ig.model.stray_allowed(nearest, sight.tan_half_fov, sight.height), scale }
         if m.models[i].strand_points > 0 {
             let least = m.models[i].least_strands
             let detail = m.models[i].strand_detail
@@ -453,9 +468,9 @@ priv fn Models.draws_with(mut m: Models, mut core: Core, d: DrawnModel) -> Optio
     m.draws_group
 }
 
-/// Draws the models in `slots` with `pipe`: their skin and cloth, or their hair cards. In a shadow map, one of whose
-/// texels is `texel` metres there, a figure is drawn as its far level wherever that strays less: what the map
-/// resolves of it is its silhouette at that size.
+/// Draws the models in `slots` with `pipe`: their skin and cloth, or their hair cards. A surface is drawn as its
+/// coarsest level that strays little enough where it is seen, and in a shadow map, one of whose texels is `texel`
+/// metres there, less than a texel: what the map resolves of a figure is its silhouette at that size.
 pub fn Models.draw(
     mut m: Models, mut core: Core, mut pass: ig.gpu.RenderPass, mut bound: Bound, mut profiler: Profiler, pipe: Pipe,
     slots: [u32], hair: bool, texel: Option<f32> = .None,
@@ -471,14 +486,7 @@ pub fn Models.draw(
         let group = m.draws_with(mut core, d) ?? continue
         bound.group(mut pass, 1, group, .Some(slot * DRAW_STRIDE.to_u32()))
         bound.group(mut pass, 2, maps)
-        let far = d.far || if texel is .Some(t) { d.far_error <= t } else { false }
-        let range = if hair {
-            Span { start: m.models[i].hair_start, end: m.models[i].far.start }
-        } else if far {
-            m.models[i].far
-        } else {
-            Span { start: 0, end: m.models[i].hair_start }
-        }
+        let range = if hair { m.models[i].hair() } else { m.models[i].within(d.slack.within(texel)) }
         if range.len() > 0 {
             bound.vertices(mut pass, 0, m.models[i].vertices)
             bound.indices(mut pass, m.models[i].indices, .Uint32)

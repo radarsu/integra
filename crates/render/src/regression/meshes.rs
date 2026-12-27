@@ -1,6 +1,8 @@
 //! Regressions for static meshes: the GPU culling what the camera cannot see, impostors, meshes let
 //! go of, compressed and textured surfaces.
 
+use integra_model::tiers::{BlockFormat, Blocks};
+
 use super::*;
 
 /// GPU culling (`High`): of a grid in front of the camera and one behind it, the one behind is
@@ -182,8 +184,8 @@ fn brightness_of_both(sky: &[u8], a: &[u8], b: &[u8]) -> (f32, f32, usize) {
     (mean(a), mean(b), both.len())
 }
 
-/// A crown: `cards` of leaves all over a ball, each across its own way out of it.
-fn crown(renderer: &mut Renderer, cards: u32) -> MeshId {
+/// A crown: `cards` of leaves of the `pattern` all over a ball, each across its own way out of it.
+fn crown(renderer: &mut Renderer, cards: u32, pattern: f32) -> MeshId {
     let (mut vertices, mut indices) = (Vec::new(), Vec::new());
     for k in 0..cards {
         let (y, turn) = (1.0 - (2 * k + 1) as f32 / cards as f32, k as f32 * 2.399_963);
@@ -194,7 +196,7 @@ fn crown(renderer: &mut Renderer, cards: u32) -> MeshId {
             let (across, up) = ((u - 0.5) * 0.5, (v - 0.5) * 0.5);
             let position = [0.6 * ring * c - s * across, 0.6 * y + up, 0.6 * ring * s + c * across];
             vertices.push(MeshVertex {
-                params: [u + k as f32, v, 0.0],
+                params: [u + k as f32, v, pattern],
                 ..MeshVertex::new(position, [ring * c, y, ring * s], [0.25, 0.3, 0.1])
             });
         }
@@ -213,6 +215,36 @@ fn beside() -> [MeshInstance; 1] {
     [at]
 }
 
+/// A wild crown opens where it stands between the camera and what it follows; a tended one
+/// (`Pattern::TENDED` in its cards) beside the same subject keeps its leaves, being no larger than
+/// the way that is kept clear in the wild.
+#[test]
+fn a_tended_plant_beside_the_subject_keeps_its_leaves() {
+    let Some(mut renderer) = renderer(128) else { return };
+    let renderer = &mut renderer;
+    renderer.capture_errors();
+    let (wild, tended) = (crown(renderer, 90, 0.0), crown(renderer, 90, 0.25));
+    // (Its near side 1.4 m from the subject, its far one 2.6 m.)
+    let at = [placed(2.0, 1.0, 0.0)];
+    let mut leaves = |mesh: MeshId, followed: bool| {
+        let batches = [MeshBatch::Transient { mesh, instances: &at }];
+        // The same view, of a subject 5 m away or of nothing within reach.
+        let mut camera = frame(&[]).camera;
+        if !followed {
+            camera.target[2] = -20.0;
+        }
+        let mut draw = |meshes| renderer.render_image(&Frame { meshes, camera, ..frame(&[]) }).expect("draws");
+        let (sky, image) = (draw(&[]), draw(&batches));
+        (0..sky.len()).step_by(4).filter(|&i| (0..3).any(|c| image[i + c].abs_diff(sky[i + c]) > 8)).count() as f32
+    };
+    let (open, full) = (leaves(wild, true), leaves(wild, false));
+    assert!(full > 400.0, "{full}");
+    assert!(open < full * 0.5, "a wild crown keeps {open} of its {full} pixels beside the subject");
+    let (kept, whole) = (leaves(tended, true), leaves(tended, false));
+    assert!(kept > whole * 0.95, "a tended crown keeps {kept} of its {whole} pixels beside the subject");
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
 /// A bake is of the prop alone: whatever was drawn before it, or nothing yet, and however the
 /// scene's own edges are drawn, leaves are cut out of their cards where they end.
 #[test]
@@ -223,7 +255,7 @@ fn an_impostor_is_baked_the_same_whenever_it_is() {
         renderer.capture_errors();
         pollster::block_on(renderer.set_settings(Settings { msaa, ..renderer.settings() }));
         // (Few enough that the sky shows between them.)
-        let leaves = crown(renderer, 14);
+        let leaves = crown(renderer, 14, 0.0);
         let at = beside();
         let first = renderer.bake_impostor(&[leaves]).expect("every tier bakes impostors");
         let mut pictures = Vec::new();
@@ -250,7 +282,7 @@ fn an_impostor_of_leaves_passes_light_on_as_they_do() {
     let Some(mut renderer) = renderer(256) else { return };
     let renderer = &mut renderer;
     renderer.capture_errors();
-    let leaves = crown(renderer, 90);
+    let leaves = crown(renderer, 90, 0.0);
     let data = mesh::cube();
     let post = data.vertices.iter().map(|v| {
         let [x, y, z] = v.position;
@@ -374,14 +406,14 @@ fn what_is_let_go_is_destroyed_and_the_frames_after_draw_without_it() {
 fn a_compressed_surface_uploads() {
     let Some(mut renderer) = renderer(16) else { return };
     let renderer = &mut renderer;
-    if !renderer.compressed_formats().contains(&Compressed::Bc7) {
+    if !renderer.compressed_formats().contains(&BlockFormat::Bc7) {
         return eprintln!("skipped: the adapter ({}) decodes no BC7", renderer.adapter_name());
     }
     renderer.capture_errors();
     // 8×8, four levels: 2×2 blocks, then one block each (16 bytes a block).
     let chain = || vec![vec![0x42u8; 64], vec![0x42u8; 16], vec![0x42u8; 16], vec![0x42u8; 16]];
-    let surface = CompressedSurface {
-        format: Compressed::Bc7,
+    let surface = Blocks {
+        format: BlockFormat::Bc7,
         width: 8,
         height: 8,
         base_color: chain(),
@@ -389,8 +421,8 @@ fn a_compressed_surface_uploads() {
         orm: chain(),
     };
     assert!(surface.valid());
-    assert!(!CompressedSurface { width: 6, ..surface.clone() }.valid(), "a size not in whole blocks");
-    assert!(!CompressedSurface { orm: chain()[..3].to_vec(), ..surface.clone() }.valid(), "chains that differ");
+    assert!(!Blocks { width: 6, ..surface.clone() }.valid(), "a size not in whole blocks");
+    assert!(!Blocks { orm: chain()[..3].to_vec(), ..surface.clone() }.valid(), "chains that differ");
     let full = upload_compressed(&renderer.device, &renderer.queue, &surface, u32::MAX);
     assert_eq!(full[0].texture().size().width, 8);
     assert_eq!(full[0].texture().mip_level_count(), 4);

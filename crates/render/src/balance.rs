@@ -267,22 +267,8 @@ mod tests {
 
     /// A box of skin a metre round its middle, two triangles a side.
     fn body() -> Baked {
-        let mut baked = Baked {
-            name: "body".into(),
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            skeleton: Skeleton { bones: vec![Bone { name: "hips".into(), parent: None, at: V3::ZERO }] },
-            materials: Vec::new(),
-            atlas: integra_model::Atlas::empty(),
-            textures: None,
-            decal_rects: Vec::new(),
-            bounds: (V3::ZERO, V3::ZERO),
-            cloth: None,
-            groom: None,
-            slings: Vec::new(),
-            far: None,
-            report: Default::default(),
-        };
+        let skeleton = Skeleton { bones: vec![Bone { name: "hips".into(), parent: None, at: V3::ZERO }] };
+        let mut baked = Baked::bare("body", skeleton);
         for axis in 0..3 {
             for side in [-1.0f32, 1.0] {
                 let first = baked.vertices.len() as u32;

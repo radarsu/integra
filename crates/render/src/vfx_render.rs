@@ -267,7 +267,7 @@ fn as_bc7(layers: &[Vec<u8>], side: usize) -> (Vec<Vec<u8>>, Vec<Vec<Vec<u8>>>) 
 #[test]
 fn a_bc7_library_draws_as_its_rgba8_self() {
     let Some(mut renderer) = renderer(SIZE, |_| {}) else { return };
-    if !renderer.compressed_formats().contains(&crate::Compressed::Bc7) {
+    if !renderer.compressed_formats().contains(&crate::BlockFormat::Bc7) {
         return eprintln!("skipped: the adapter ({}) decodes no BC7", renderer.adapter_name());
     }
     let (layers, books, ramps) = library_layers();
@@ -502,7 +502,7 @@ fn layers_let_go_draw_clear_and_written_in_again_draw_as_before() {
 #[test]
 fn a_resident_bc7_library_draws_as_one_uploaded_whole() {
     let Some(mut renderer) = renderer(SIZE, |_| {}) else { return };
-    if !renderer.compressed_formats().contains(&crate::Compressed::Bc7) {
+    if !renderer.compressed_formats().contains(&crate::BlockFormat::Bc7) {
         return eprintln!("skipped: the adapter ({}) decodes no BC7", renderer.adapter_name());
     }
     let (layers, books, ramps) = library_of_eight();

@@ -439,7 +439,7 @@ pub fn put_list<T: Plain>(items: &[T], to: &mut Vec<u8>) { list(items, to) }
 
 /// A model without its textures, which are in what was prepared of it.
 pub fn put_model(baked: &Baked, prepared: &Prepared, to: &mut Vec<u8>) {
-    let bare = Baked { textures: None, ..baked.clone() };
+    let bare = Baked { textures: None, blocks: None, ..baked.clone() };
     list(&integra_model::asset::write(&bare, 0, None).unwrap(), to);
     prepared.strands.is_some().put(to);
     put_maps(prepared, to);
@@ -454,7 +454,7 @@ pub fn put_maps(prepared: &Prepared, to: &mut Vec<u8>) {
     }
     prepared.compressed.is_some().put(to);
     if let Some(c) = &prepared.compressed {
-        assert!(c.format == Compressed::Bc7, "scene files hold BC7 alone");
+        assert!(c.format == BlockFormat::Bc7, "scene files hold BC7 alone");
         c.width.put(to);
         c.height.put(to);
         for map in [&c.base_color, &c.normal, &c.orm] { map.put(to) }
@@ -466,8 +466,8 @@ fn get_maps(from: &mut &[u8], strands: Option<integra_model::hair::Strands>) -> 
         width: Plain::get(from), height: Plain::get(from), base_color: Plain::get(from), normal: Plain::get(from),
         orm: Plain::get(from),
     });
-    let compressed = bool::get(from).then(|| CompressedSurface {
-        format: Compressed::Bc7, width: Plain::get(from), height: Plain::get(from), base_color: Plain::get(from),
+    let compressed = bool::get(from).then(|| integra_model::tiers::Blocks {
+        format: BlockFormat::Bc7, width: Plain::get(from), height: Plain::get(from), base_color: Plain::get(from),
         normal: Plain::get(from), orm: Plain::get(from),
     });
     Prepared { surface, compressed, strands }

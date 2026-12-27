@@ -438,7 +438,7 @@ enum ModelCommand {
         #[arg(long)]
         backdrop: Option<String>,
         /// Which level of detail to draw: `auto` as the renderer picks it by its size on screen,
-        /// `full` its whole mesh, `far` its far level (its recipe's `far`) up close.
+        /// `full` its whole mesh, `far` its coarsest level up close.
         #[arg(long, value_enum, default_value_t = model::Level::Auto)]
         level: model::Level,
     },

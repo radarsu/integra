@@ -169,9 +169,47 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   the mesh itself, per vertex by rays over its hemisphere (a uniform grid of its triangles, a few
   centimetres of reach) rasterised over its UVs into the occlusion channel, and a fine grain from
   noise in model space into its normal map, so a sculpted body's skin shows its creases and
-  breaks up highlights instead of reading as plastic. In the maps' levels, on the CPU
-  (`tiers.rs`) and on the GPU (`mipmaps.wgsl`) alike, what the normals of a texel part by is added
-  to its roughness, so bumps too small to see still spread a highlight as they did close by.
+  breaks up highlights instead of reading as plastic. A map is made smaller one way everywhere
+  (`integra_model::tiers`: the atlas a recipe's `texture_size` holds, the texture tiers, the mip
+  chain; `mipmaps.wgsl` does the same on the GPU): colour averaged as light, normals averaged as
+  directions and made unit length again, and what the normals of a texel part by added to its
+  roughness, so bumps too small to see still spread a highlight as they did close by. An imported map
+  goes into the atlas a gutter short of a power of two (`Region::fitted`), so that maps of 2048 fill an
+  atlas of 4096 exactly: a few texels over, and the finest texture tier (4096 on a side) would hold
+  all of them at half size.
+- **One convention for normal maps.** Green is up the image (glTF's, OpenGL's), in the tangent frame
+  every baker of such maps uses (MikkTSpace: `integra_mesh::tangents`, angle-weighted, split where a
+  chart is mirrored; worked out for what a file brings none for, before anything is cut away). The
+  shaders divide by the same interpolated, unnormalised normal and tangent the frame was baked in
+  (`model.wgsl`), so a sculpted form comes back as it was. A map with green down lights every dent as
+  a bump: a game's asset checks should measure it, since a slope field drawn from a height has no curl
+  only the right way up. Only x and y are kept in the block formats, z being what they leave of a unit
+  length (`mapped_normal`): on desktops as BC5, a line through each block for each of the two, which
+  turns fine relief a third less than BC7 did (1.1° against 1.7° on a weave of nine texels a thread);
+  `model pack` reports what every look's finest maps lose to each format (`lost`).
+- **Detail goes on below the texel** (`Settings::surface_detail`, `finer_than_map` in surface/mapped.wgsl): a
+  map magnified past a texel a pixel draws a blur however good it is, so from there on the surface's
+  relief is continued an octave at a time down to the pixel, in its normal, its roughness and its tone,
+  as strong as the map says the surface is rough (none on what is polished, little on skin and metal).
+  Only a surface with a grain of its own has it (`bake::FINE`): a scan, a material whose layers have
+  `grain` and no weave, knit or brushing, an imported mesh that says `grain` (hide, short fur). On a
+  woven hat or a twill mask the same bumps break up the pattern, and it reads as crumpled paper.
+  The octaves lie in the map's own texels, so they stay on what moves and bends, but only waves under
+  8 mm of the surface are drawn: a map of forty texels to a metre lacks far longer ones, and lumps that
+  size on a plank read as rubble. Such a map needs more texels, not grain. It costs nothing where the map
+  is as fine as the screen, and 0.18 ms of a frame at worst, a grained surface filling it close up
+  (RTX 3080 Laptop).
+- **Materials that share one map each work on their own texels** (`imported::coverage`): an eye and its
+  lashes lie in one image, and the opaque one would otherwise make the other's cards solid.
+- **A scan carries no tangents**: its frame comes from the pixel's derivatives (`scan_normal_world`),
+  by the sign of their determinant, since a screen's y runs down in WebGPU and up in the formula's OpenGL.
+  `regression/relief.rs` holds a model and a scan of one file to the same light, however its image lies.
+- **Every heavy model has levels of detail, unasked** (`integra_model::far`): baking simplifies a
+  surface of over 2,000 triangles for 6, 14 and 32 m on a 1080-line screen, each level from the one
+  before it over the same vertices, and measures how far each strays from the full mesh, both ways. The
+  renderer draws the coarsest that strays under half a pixel where the instance stands (in a shadow
+  cascade, under half a texel), so no switch shows and nothing is faded. A recipe's `far` says only the
+  least share of its strands (a coat's) drawn far off.
 - **Hair is strands grown from guides.** A recipe's `hair` groups (a patch of locks flowing from a
   scalp direction, a tail along a curve, hand-placed locks) grow guide curves over a scalp ellipsoid
   fitted to the head mesh, kept out of the body. Baking keeps them as a **groom** (`hair::Groom`:

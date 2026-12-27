@@ -293,22 +293,7 @@ mod tests {
     fn cast_skeleton() -> Baked {
         let bone = |name: &str, parent: Option<usize>| Bone { name: name.into(), parent, at: V3::ZERO };
         let skeleton = Skeleton { bones: vec![bone("hips", None), bone("arm", Some(0)), bone("hand", Some(1))] };
-        Baked {
-            name: "body".into(),
-            vertices: Vec::new(),
-            indices: Vec::new(),
-            skeleton,
-            materials: Vec::new(),
-            atlas: integra_model::Atlas::empty(),
-            textures: None,
-            decal_rects: Vec::new(),
-            bounds: (V3::ZERO, V3::ZERO),
-            cloth: None,
-            groom: None,
-            slings: Vec::new(),
-            far: None,
-            report: Default::default(),
-        }
+        Baked::bare("body", skeleton)
     }
 
     const IDENTITY: [[f32; 4]; 4] =

@@ -501,16 +501,14 @@ impl Renderer {
             bound.group(pass, 2, &model.textures, None);
             bound.vertices(pass, 0, &model.vertices, 0, 0);
             bound.indices(pass, &model.indices, wgpu::IndexFormat::Uint32);
-            // Its surface as its far level where that stands in for it (`Plan::far`), and in a shadow
-            // map (`texel`: one of its texels' size there) wherever the far level strays less than a
-            // texel (`Plan::far_error`): what a shadow map resolves of a figure is its silhouette at
-            // that size, so the far level's few triangles cast the same shadow.
-            let far_here = plan.far.get(slot as usize) == Some(&true)
-                || texel.is_some_and(|t| plan.far_error.get(slot as usize).is_some_and(|&e| e <= t));
-            let range = match (&model.far, hair) {
-                (_, true) => model.hair_start..model.index_count,
-                (Some(far), false) if far_here => far.indices.clone(),
-                _ => 0..model.hair_start,
+            // Its surface as its coarsest level that strays little enough where it is seen
+            // (`Plan::slack`), and in a shadow map (`texel`: one of its texels' size there) less than
+            // a texel: what a shadow map resolves of a figure is its silhouette at that size, so a
+            // coarse level's few triangles cast the same shadow.
+            let range = if hair {
+                model.hair_start..model.index_count
+            } else {
+                model.within(plan.slack[slot as usize].within(texel))
             };
             if !range.is_empty() {
                 self.profiler.draw(range.len() as u64 / 3, 1);

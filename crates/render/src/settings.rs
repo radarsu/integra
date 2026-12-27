@@ -90,8 +90,8 @@ pub struct Settings {
     /// diffuse light.
     pub environment: bool,
     /// Fine relief and wear in the shading of surfaces that have no maps of their own (plain
-    /// meshes, boxes): grain, pores and scuffs in their normals and roughness (never on the Flat
-    /// path).
+    /// meshes, boxes), or are seen closer than their maps reach (a texel over more than a pixel):
+    /// grain, pores and scuffs in their normals and roughness (never on the Flat path).
     pub surface_detail: bool,
     /// The camera's view of static meshes culled behind what the prepass drew (`High` only: its
     /// culling runs on the GPU). Requests a prepass only for sets actually culled on the GPU.

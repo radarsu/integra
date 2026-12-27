@@ -802,10 +802,7 @@ impl crate::Renderer {
             let model = self.models[plan.slot_models[slot]].as_ref().expect(crate::UPLOADED);
             let instance = j as u32..j as u32 + 1;
             pass.set_index_buffer(model.indices.slice(..), wgpu::IndexFormat::Uint32);
-            let body = match &model.far {
-                Some(far) if plan.far.get(slot) == Some(&true) => far.indices.clone(),
-                _ => 0..model.hair_start,
-            };
+            let body = model.within(plan.slack[slot].within(None));
             let mut triangles = body.len() as u64 / 3;
             pass.draw_indexed(body, 0, instance.clone());
             if model.hair_start < model.index_count {

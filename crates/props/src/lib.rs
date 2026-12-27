@@ -265,7 +265,8 @@ impl Recipe {
         Ok(recipe)
     }
 
-    fn validate(&self) -> Result<(), String> {
+    /// Whether it can be built ([`Recipe::from_value`] has asked already).
+    pub fn validate(&self) -> Result<(), String> {
         let n = &self.name;
         match (&self.plant, &self.rock) {
             (Some(plant), None) => plant.validate().map_err(|e| format!("`{n}`: plant: {e}")),

@@ -173,7 +173,9 @@ fn vs_model(v: VertexIn, @builtin(vertex_index) index: u32) -> VertexOut {
     out.decal_fade = v.decal_fade;
     out.material = v.material;
     let has_tangent = dot(v.tangent.xyz, v.tangent.xyz) > 0.01;
-    out.tangent = select(vec4<f32>(s.up, 0.0), vec4<f32>(s.tangent, v.tangent.w), has_tangent);
+    // Unit, however the instance is scaled: its length is part of the frame.
+    let tangent = s.tangent * inverseSqrt(max(dot(s.tangent, s.tangent), 1e-12));
+    out.tangent = select(vec4<f32>(s.up, 0.0), vec4<f32>(tangent, v.tangent.w), has_tangent);
     out.uv = v.uv;
     return out;
 }
@@ -243,8 +245,13 @@ fn fs_model(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     // Every texture is sampled unconditionally (derivatives need uniform control flow), then chosen.
     let footprint = surface_footprint(in.uv);
     let tex_base = textureSampleGrad(base_map, surface_sampler, in.uv, footprint[0], footprint[1]);
-    let tex_normal = textureSampleGrad(normal_map, surface_sampler, in.uv, footprint[0], footprint[1]).xyz * 2.0 - 1.0;
+    let tex_normal = mapped_normal(textureSampleGrad(normal_map, surface_sampler, in.uv, footprint[0], footprint[1]));
     let tex_orm = textureSampleGrad(orm_map, surface_sampler, in.uv, footprint[0], footprint[1]);
+    // Once its finest level is there, what goes on below it.
+    let map_size = vec2<f32>(textureDimensions(base_map, 0));
+    let laid = map_laid(in.uv, map_size, in.world) + vec2<f32>(surface_finest(), 0.0);
+    let relief = select(0.0, finer_relief(tex_orm.g, tex_orm.b, tex_orm.a), (in.material & FINE) != 0u);
+    let finer = finer_than_map(in.uv * map_size, laid, tex_normal, tex_orm.g, relief);
     let rect = draw.decals[min(decal, 7u)];
     let duv = clamp(in.decal_uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let texel = textureSample(atlas, atlas_sampler, mix(rect.xy, rect.zw, duv));
@@ -253,14 +260,15 @@ fn fs_model(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     if (!front) {
         geometric = -geometric;
     }
-    // Normal mapping in the vertex's tangent frame.
+    // Normal mapping in the frame the map was baked in (integra_mesh::tangents): the vertices'
+    // normals and tangents as interpolated, never made unit or square again here.
     var n = geometric;
     let t = in.tangent.xyz - geometric * dot(geometric, in.tangent.xyz);
     let t_len = length(t);
     if (textured && t_len > 1e-4 && in.tangent.w != 0.0) {
-        let tn = normalize(t);
-        let b = cross(geometric, tn) * in.tangent.w;
-        n = normalize(tn * tex_normal.x + b * tex_normal.y + geometric * max(tex_normal.z, 0.05));
+        let across = select(-in.normal, in.normal, front);
+        let b = cross(across, in.tangent.xyz) * in.tangent.w;
+        n = normalize(in.tangent.xyz * finer.n.x + b * finer.n.y + across * max(finer.n.z, 0.05));
     }
     // Strands follow the tangent (for untextured vertices: the bone's up axis along the
     // surface). Where that is ill-defined (the surface faces along it) strand highlights fade
@@ -272,6 +280,7 @@ fn fs_model(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     if (textured && (in.material & DETAIL) != 0u) {
         base = m0.rgb * tex_base.rgb * DETAIL_RANGE;
     }
+    base = base * select(1.0, finer.tone, textured);
     if ((textured && tex_base.a < 0.5) || model_dissolved(in.clip.xy)) {
         discard;
     }
@@ -280,7 +289,7 @@ fn fs_model(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     let amount = select(0.0, clamp(in.decal_fade, 0.0, 1.0), decal != 255u && inside);
     base = mix(base, texel.rgb + base * (1.0 - texel.a), amount);
 
-    let rough_in = select(m0.w, tex_orm.g, textured);
+    let rough_in = select(m0.w, finer.roughness, textured);
     let roughness = specular_aa(n, rough_in);
     var s: Surface;
     s.base = base;

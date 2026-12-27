@@ -26,7 +26,6 @@ use integra_math::random::pair;
 
 use crate::bake::{Baked, NO_DECAL, Report, TEXTURED, Textures, Vertex};
 use crate::cloth::{CLOTH, Cloth};
-use crate::decal::Atlas;
 use crate::math::V3;
 use crate::recipe::{Bone, Material, Skeleton};
 
@@ -79,21 +78,16 @@ pub fn model() -> Baked {
     let report = Report { vertices: vertices.len(), triangles: indices.len() / 3, ..Report::default() };
     // Half a cube's diagonal, and the third more a posed model is culled by, clear the unit sphere.
     let reach = V3::splat(0.55);
+    let root = Skeleton { bones: vec![Bone { name: "root".into(), parent: None, at: V3::ZERO }] };
     Baked {
-        name: "rope".into(),
         vertices,
         indices,
-        skeleton: Skeleton { bones: vec![Bone { name: "root".into(), parent: None, at: V3::ZERO }] },
         materials: vec![Material { name: "rope".into(), roughness: 1.0, outline_width: 0.0, ..Material::default() }],
-        atlas: Atlas::empty(),
         textures: Some(maps()),
-        decal_rects: Vec::new(),
         bounds: (V3::ZERO - reach, reach),
         cloth: Some(Cloth::unsimulated(1, 3)),
-        groom: None,
-        slings: Vec::new(),
-        far: None,
         report,
+        ..Baked::bare("rope", root)
     }
 }
 

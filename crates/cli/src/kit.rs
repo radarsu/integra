@@ -1,7 +1,7 @@
 //! `integra kit`: build a kit recipe (integra-detail) at its three levels of detail and render
 //! them on a patch of ground in daylight, headlessly: one picture per level, near, mid and far,
 //! top to bottom, framed alike (so what each level keeps can be compared), each slot in its
-//! preview look. Reports triangles and vertices per level against the kit's budget, bounds, how
+//! preview look and its plants as the wild's are drawn. Reports triangles and vertices per level against the kit's budget, bounds, how
 //! long each level took to generate and what its meshes weigh. Its `model` parts are baked here
 //! (integra-model), from the kits' folder.
 
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::model::write_png;
 use crate::parse_size;
-use crate::prop::ground_patch;
+use crate::prop::{aimed, ground_patch, upload_parts};
 use crate::terrain::{SUN, VIEW_TIME, WIND, parse_xyz};
 
 #[derive(clap::Args)]
@@ -139,6 +139,8 @@ pub fn run(args: KitArgs) -> Result<Value, String> {
     let generate_ms = start.elapsed().as_secs_f64() * 1000.0;
     let solid = kit.build(&model, integra_detail::Parts::Solid)?;
     let levels: Vec<Mesh> = built.0.to_vec();
+    let plants = kit.plants();
+    let triangles = kit.triangles(&built);
     let report: Vec<Value> = Lod::ALL
         .iter()
         .map(|&lod| {
@@ -146,16 +148,17 @@ pub fn run(args: KitArgs) -> Result<Value, String> {
             let level = ["near", "mid", "far"][lod.index()];
             json!({
                 "level": level,
-                "triangles": mesh.triangles(),
+                "triangles": triangles[lod.index()],
+                "plant_triangles": triangles[lod.index()] - mesh.triangles(),
                 "solid_triangles": solid.0[lod.index()].triangles(),
-                "vertices": mesh.vertices.len(),
+                "vertices": mesh.vertices.len() + plants[lod.index()].iter().map(|p| p.vertices.len()).sum::<usize>(),
                 "budget": kit.recipe.budget[lod.index()],
                 "gpu_bytes": mesh.vertices.len() * size_of::<BuiltVertex>() + mesh.indices.len() * 4,
             })
         })
         .collect();
     let budget = kit.check_budget(&built);
-    let (lo, hi) = levels[0].bounds();
+    let (lo, hi) = kit.bounds(&built);
     let centre = [0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5);
     let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.2f32, f32::max);
 
@@ -166,7 +169,7 @@ pub fn run(args: KitArgs) -> Result<Value, String> {
     let up = distance * args.pitch;
     let flat = (distance * distance - up * up).max(0.01).sqrt();
     let eye = [centre[0] + yaw.sin() * flat, centre[1] + up, centre[2] + yaw.cos() * flat];
-    let camera = Camera { eye, target: centre, fov_y, near: 0.02, far: 2000.0, up: Camera::UP };
+    let camera = Camera { eye, target: aimed(eye, centre), fov_y, near: 0.02, far: 2000.0, up: Camera::UP };
     let lighting =
         Lighting { shadow_distance: (distance * 3.0).max(10.0), ..Lighting::daylight(args.sun.unwrap_or(SUN)) };
 
@@ -180,7 +183,7 @@ pub fn run(args: KitArgs) -> Result<Value, String> {
     let looks = looks(&kit, args.town.as_deref())?;
     let weatherings: Vec<_> = looks.iter().map(|l| renderer.weathering(&l.weathering)).collect();
     let mut sheet = Vec::new();
-    for mesh in &levels {
+    for (mesh, plants) in levels.iter().zip(&plants) {
         let vertices: Vec<BuiltVertex> = mesh
             .vertices
             .iter()
@@ -199,13 +202,12 @@ pub fn run(args: KitArgs) -> Result<Value, String> {
                 dressing.vertex(v.position, v.normal, look.color, v.u, v.rise, v.height, v.ends)
             })
             .collect();
-        let id = renderer.upload_built(&vertices, &mesh.indices);
+        let mut ids = upload_parts(&mut renderer, plants);
+        ids.extend((!mesh.indices.is_empty()).then(|| renderer.upload_built(&vertices, &mesh.indices)));
         let ground_at = [MeshInstance { transform: IDENTITY, color: [1.0, 1.0, 1.0, 0.0] }];
         let kit_at = [MeshInstance { transform: IDENTITY, color: [1.0, 1.0, 1.0, 0.0] }];
-        let meshes = [
-            MeshBatch::Transient { mesh: ground, instances: &ground_at },
-            MeshBatch::Transient { mesh: id, instances: &kit_at },
-        ];
+        let mut meshes = vec![MeshBatch::Transient { mesh: ground, instances: &ground_at }];
+        meshes.extend(ids.iter().map(|&mesh| MeshBatch::Transient { mesh, instances: &kit_at }));
         let frame = Frame {
             vfx: integra_render::Vfx::NONE,
             camera,
@@ -235,7 +237,7 @@ pub fn run(args: KitArgs) -> Result<Value, String> {
             handover: integra_render::Handover::NONE,
         };
         sheet.extend(renderer.render_image(&frame).map_err(|e| e.to_string())?);
-        renderer.remove_mesh(id);
+        ids.into_iter().for_each(|id| renderer.remove_mesh(id));
     }
     write_png(&args.out, width, height * 3, &sheet)?;
     Ok(json!({

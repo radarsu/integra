@@ -1,14 +1,48 @@
 /// A model's surface maps as the blocks GPUs sample (`ig.model`'s `Blocks`), each with its whole chain of smaller
-/// levels: BC7 for desktops, ASTC 4×4 for phones, by `ig.codec`'s encoders.
+/// levels: BC7 and BC5 for desktops, ASTC 4×4 for phones, by `ig.codec`'s encoders; and what they lose ([[Lost]]).
+///
+/// A normal map goes as its x and y alone, the shader taking z from their length (`common.wgsl`'s `mapped_normal`). In
+/// the BC family that is BC5, which gives each of the two a line of its own through every block: told to keep all three
+/// as a colour, BC7 draws one line through a block's directions, which turns fine relief into 4×4 facets under a
+/// highlight. ASTC, its other two channels constant, keeps them as well as it did three.
+///
+/// A client compresses the RGBA8 maps it is sent itself (`ig.model`'s `Textures.compressed`, BC7's mode 6 and BC5: of
+/// real props' maps within 5 dB of these encoders' colour, and the same normals).
 namespace ig.assets
 
+/// What a map holds: how its texels are encoded.
+@derive(Copy, Eq)
+priv enum MapKind {
+    /// sRGB colour with coverage in alpha.
+    Color
+    /// A tangent-space normal: its x and y in red and green, as they are.
+    Normal
+    /// Linear data (occlusion, roughness, metalness, subsurface).
+    Linear
+}
+
+/// How ASTC weighs a map's errors.
+priv fn MapKind.space(k: MapKind) -> ig.codec.AstcSpace { if k is .Color { .Color } else { .Linear } }
+
 priv fn encoded(
-    rgba: [u8], width: u32, height: u32, format: ig.model.BlockFormat, space: ig.codec.AstcSpace
+    rgba: [u8], width: u32, height: u32, format: ig.model.BlockFormat, kind: MapKind
 ) -> Vec<u8> needs { std.tasks.Tasks } {
     let (texels, size) = ig.model.padded(rgba, width, height)
     match format {
-        .Bc7 => ig.codec.bc7_encode(texels, size.w, size.h, .Basic),
-        .Astc4x4 => ig.codec.astc_encode(texels, size.w, size.h, space),
+        .Bc7 => if kind is .Normal {
+            ig.codec.bc5_encode(texels, size.w, size.h)
+        } else {
+            ig.codec.bc7_encode(texels, size.w, size.h, .Basic)
+        }
+        .Astc4x4 => {
+            if kind is .Normal {
+                for i in 0..texels.len() / 4 {
+                    texels[i * 4 + 2] = 0
+                    texels[i * 4 + 3] = 255
+                }
+            }
+            ig.codec.astc_encode(texels, size.w, size.h, kind.space())
+        }
     }
 }
 
@@ -25,25 +59,99 @@ pub fn compress(
     }
     for level in maps.clone().chain() {
         blocks.base_color.push(encoded(level.base_color, level.width, level.height, format, .Color))
-        blocks.normal.push(encoded(level.normal, level.width, level.height, format, .Linear))
+        blocks.normal.push(encoded(level.normal, level.width, level.height, format, .Normal))
         blocks.orm.push(encoded(level.orm, level.width, level.height, format, .Linear))
     }
     blocks
 }
 
-/// The largest level of `blocks` as a GPU samples it.
+/// The largest level of `blocks` as a GPU samples it, a normal's z made of its x and y as the shader makes it.
 pub fn decompress(blocks: ig.model.Blocks) -> ig.model.Textures needs { std.tasks.Tasks } {
+    let normal = decoded(blocks, blocks.normal[0], .Normal)
+    for i in 0..normal.len() / 4 {
+        let x = normal[i * 4].to_f32() / 127.5 - 1.0
+        let y = normal[i * 4 + 1].to_f32() / 127.5 - 1.0
+        normal[i * 4 + 2] = (((1.0 - x * x - y * y).max(0.0).sqrt() + 1.0) * 127.5).round().to_u8()
+        normal[i * 4 + 3] = 255
+    }
     ig.model.Textures {
-        width: blocks.width, height: blocks.height, base_color: decoded(blocks, blocks.base_color[0], .Color),
-        normal: decoded(blocks, blocks.normal[0], .Linear), orm: decoded(blocks, blocks.orm[0], .Linear)
+        width: blocks.width, height: blocks.height, base_color: decoded(blocks, blocks.base_color[0], .Color), normal
+        orm: decoded(blocks, blocks.orm[0], .Linear)
     }
 }
 
-priv fn decoded(
-    blocks: ig.model.Blocks, level: [u8], space: ig.codec.AstcSpace
-) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn decoded(blocks: ig.model.Blocks, level: [u8], kind: MapKind) -> Vec<u8> needs { std.tasks.Tasks } {
     match blocks.format {
-        .Bc7 => ig.codec.bc7_decode(level, blocks.width, blocks.height),
-        .Astc4x4 => ig.codec.astc_decode(level, blocks.width, blocks.height, space),
+        .Bc7 => if kind is .Normal {
+            ig.codec.bc5_decode(level, blocks.width, blocks.height)
+        } else {
+            ig.codec.bc7_decode(level, blocks.width, blocks.height)
+        }
+        .Astc4x4 => ig.codec.astc_decode(level, blocks.width, blocks.height, kind.space()),
     }
+}
+
+/// What blocks lose of the maps they were made from, at the size those are.
+@derive(Copy, Show)
+pub struct Lost {
+    /// Peak signal to noise of the colour's three channels, and of occlusion, roughness and metalness together, in
+    /// decibels.
+    pub color: f64
+    pub orm: f64
+    /// How far the normals turn, in degrees: on average, and what all but one in a hundred stay within.
+    pub normal: f64
+    pub normal_most: f64
+}
+
+/// As a pack's report has it, to a hundredth.
+pub fn Lost.report(l: Lost) -> std.json.Value {
+    ig.kernel.json_object([
+        ("color_db", hundredths(l.color)), ("orm_db", hundredths(l.orm)), ("normal_degrees", hundredths(l.normal)),
+        ("normal_degrees_most", hundredths(l.normal_most))
+    ])
+}
+
+priv fn hundredths(x: f64) -> std.json.Value { std.json.Value.from_f64((x * 100.0).round() / 100.0) }
+
+/// How far `blocks` are from `maps`.
+pub fn Lost.of(maps: ig.model.Textures, blocks: ig.model.Blocks) -> Lost needs { std.tasks.Tasks } {
+    let got = decompress(blocks)
+    let turned = turns(maps.normal, got.normal)
+    turned.sort()
+    let sum: f64 = 0.0
+    for t in turned { sum += t }
+    Lost {
+        color: decibels(maps.base_color, got.base_color), orm: decibels(maps.orm, got.orm)
+        normal: sum / turned.len().to_f64(), normal_most: turned[turned.len() * 99 / 100]
+    }
+}
+
+priv fn decibels(a: [u8], b: [u8]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len {
+        if i % 4 == 3 { continue }
+        let off = a[i].to_f64() - b[i].to_f64()
+        sum += off * off
+    }
+    10.0 * (255.0 * 255.0 * (a.len / 4 * 3).to_f64() / sum.max(1.0)).log10()
+}
+
+/// The direction a normal map's texel stands for.
+priv fn direction(texel: [u8]) -> [f64; 3] {
+    let n: [f64; 3] = [texel[0].to_f64() - 127.5, texel[1].to_f64() - 127.5, texel[2].to_f64() - 127.5]
+    let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-9)
+    [n[0] / length, n[1] / length, n[2] / length]
+}
+
+/// The angle between each two texels of two normal maps, degrees.
+priv fn turns(a: [u8], b: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(a.len / 4)
+    for i in 0..a.len / 4 {
+        let (from, to) = (direction(a[i * 4..i * 4 + 4]), direction(b[i * 4..i * 4 + 4]))
+        let square: f64 = 0.0
+        for k in 0u64..3 { square += (from[k] - to[k]) * (from[k] - to[k]) }
+        // By the chord between them, which small angles keep their precision in.
+        out.push(2.0 * (square.sqrt() / 2.0).min(1.0).asin() * 180.0 / f64.PI)
+    }
+    out
 }

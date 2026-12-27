@@ -224,7 +224,7 @@ pub struct Prepared {
     pub surface: Option<integra_model::bake::Textures>,
     /// The same maps block-compressed, with their mip chains: uploaded instead of `surface`
     /// where the renderer takes their format ([`Renderer::compressed_formats`]).
-    pub compressed: Option<CompressedSurface>,
+    pub compressed: Option<integra_model::tiers::Blocks>,
     /// The groom's strands (none: no strand hair).
     pub strands: Option<integra_model::hair::Strands>,
 }
@@ -238,17 +238,15 @@ impl Prepared {
         Prepared { surface: textures.filter(textures::valid), compressed: None, strands: groom.map(|g| g.strands()) }
     }
 
-    /// What `baked` needs (its textures copied).
+    /// What `baked` needs (its maps copied).
     pub fn of(baked: &Baked) -> Prepared {
-        Prepared::new(baked.textures.clone(), baked.groom.as_ref())
+        Prepared { compressed: baked.blocks.clone(), ..Prepared::new(baked.textures.clone(), baked.groom.as_ref()) }
     }
 
     /// Bytes this adds on the GPU.
     pub fn bytes(&self) -> u64 {
         let strands = self.strands.as_ref().map_or(0, |s| std::mem::size_of_val(s.points.as_slice()) as u64);
-        let compressed = self.compressed.as_ref().map(|c| {
-            [&c.base_color, &c.normal, &c.orm].iter().flat_map(|chain| chain.iter()).map(|l| l.len() as u64).sum()
-        });
+        let compressed = self.compressed.as_ref().map(integra_model::tiers::Blocks::bytes);
         let surface = || {
             self.surface
                 .as_ref()

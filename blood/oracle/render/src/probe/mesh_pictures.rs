@@ -165,9 +165,9 @@ fn figure() -> (integra_model::bake::Baked, Vec<u8>) {
     let baked = integra_model::bake(&integra_model::load("figure.json", &read).expect("recipe")).expect("bakes");
     let strands = baked.groom.as_ref().expect("a groom").strand_count();
     println!(
-        "figure: {} vertices, {} indices, {strands} strands, {} cloth, far {:?}, textured {}", baked.vertices.len(),
-        baked.indices.len(), baked.cloth.as_ref().expect("cloth").render.len(), baked.far.as_ref().map(|f| f.indices.len()),
-        baked.textures.is_some()
+        "figure: {} vertices, {} indices, {strands} strands, {} cloth, levels {:?}, textured {}", baked.vertices.len(),
+        baked.indices.len(), baked.cloth.as_ref().expect("cloth").render.len(),
+        baked.levels.iter().map(|l| l.indices.len()).collect::<Vec<_>>(), baked.textures.is_some()
     );
     let asset = integra_model::asset::write(&baked, 0, None).expect("an asset");
     (integra_model::asset::read(&asset).expect("read back"), asset)

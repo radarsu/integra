@@ -1581,11 +1581,8 @@ impl Job<'_> {
             detailed = (x.n - x.t * (g[0] * 0.25) - x.b * (g[1] * 0.25)).normalize();
         }
 
-        // In the frame the renderer rebuilds: interpolated vertex normal, chart tangent, w = 1.
-        let tn = (chart.u - mesh_n * chart.u.dot(mesh_n)).normalize();
-        let tn = if tn == V3::ZERO { mesh_n.cross(V3::X).normalize() } else { tn };
-        let bn = mesh_n.cross(tn);
-        let local = V3::new(detailed.dot(tn), detailed.dot(bn), detailed.dot(mesh_n).max(0.05)).normalize();
+        let local = chart.local(tri.map(|i| s.normals[i]), bary, detailed);
+        let local = V3::new(local.x, local.y, local.z.max(0.05)).normalize();
         let enc = |v: f32| ((v * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
 
         let l = look(&layers, &x, material_def);

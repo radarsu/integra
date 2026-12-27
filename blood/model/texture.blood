@@ -1,4 +1,4 @@
-/// Building a model's [[Textures]]: images resized, packed side by side into one atlas (each in its
+/// Building a model's [[Textures]]: images fitted, packed side by side into one atlas (each in its
 /// own region, so meshes, and later baked detail, share one set of textures), and the texture-space
 /// rasterising that per-material work (tints, material factors, coverage) needs.
 namespace ig.model
@@ -72,70 +72,92 @@ pub fn Image.texel(i: Image, x: u32, y: u32) -> [u8; 4] {
     [i.rgba[at], i.rgba[at + 1], i.rgba[at + 2], i.rgba[at + 3]]
 }
 
-/// Which texels of a side a smaller side's texel `at` averages.
-priv fn covered(at: u32, scale: f32, side: u32) -> (u32, u32) {
-    let from = (at.to_f32() * scale).to_u32()
-    let to = std.num.clamp(((at + 1).to_f32() * scale).to_u32(), 1, side)
-    (from, std.num.max(to, from + 1))
+/// Grown to `width`×`height` (neither less than its own), between texels as the GPU samples between them: colour in
+/// linear light, directions renormalised. Shrinking is [[Textures.resized]]'s, which knows what a map loses by it.
+pub fn Image.grown(i: Image, width: u32, height: u32, texels: Texels) -> Image
+    requires width >= i.width && height >= i.height
+{
+    if width == i.width && height == i.height { return i.clone() }
+    let out = Vec.with_capacity<u8>((width * height).to_u64() * 4)
+    let sx = i.width.to_f32() / width.to_f32()
+    let sy = i.height.to_f32() / height.to_f32()
+    for y in 0..height {
+        let (y0, y1, ty) = between(y, sy, i.height)
+        for x in 0..width {
+            let (x0, x1, tx) = between(x, sx, i.width)
+            let a = i.value(x0, y0, texels)
+            let b = i.value(x1, y0, texels)
+            let c = i.value(x0, y1, texels)
+            let d = i.value(x1, y1, texels)
+            let v: [f32; 4] = [0.0; 4]
+            for k in 0u64..4 {
+                let top = a[k] + (b[k] - a[k]) * tx
+                let bottom = c[k] + (d[k] - c[k]) * tx
+                v[k] = top + (bottom - top) * ty
+            }
+            match texels {
+                .Color => for k in 0u64..3 { out.push(ig.math.linear_to_srgb8(v[k])) }
+                .Normal => {
+                    let to = 127.5 / (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6)
+                    for k in 0u64..3 { out.push((v[k] * to + 127.5).round().to_u8()) }
+                }
+                .Linear => for k in 0u64..3 { out.push(v[k].round().to_u8()) }
+            }
+            out.push(v[3].round().to_u8())
+        }
+    }
+    Image { width, height, rgba: out }
 }
 
 /// The two texels of a side a larger side's texel `at` lies between, and how far along.
+@inline(always)
 priv fn between(at: u32, scale: f32, side: u32) -> (u32, u32, f32) {
     let f = ((at.to_f32() + 0.5) * scale - 0.5).clamp(0.0, (side - 1).to_f32())
     let from = f.to_u32()
     (from, std.num.min(from + 1, side - 1), f - from.to_f32())
 }
 
-/// Resampled to `width`×`height`: area average when shrinking, bilinear when growing.
-pub fn Image.resized(i: Image, width: u32, height: u32) -> Image {
-    if width == i.width && height == i.height { return i.clone() }
-    let out = Vec.with_capacity<u8>((width * height).to_u64() * 4)
-    let sx = i.width.to_f32() / width.to_f32()
-    let sy = i.height.to_f32() / height.to_f32()
-    for y in 0..height {
-        for x in 0..width {
-            if sx >= 1.0 && sy >= 1.0 {
-                let (x0, x1) = covered(x, sx, i.width)
-                let (y0, y1) = covered(y, sy, i.height)
-                // Bytes add up exactly in f32 far beyond any image's size.
-                let sum: [u64; 4] = [0, 0, 0, 0]
-                for yy in y0..y1 {
-                    for xx in x0..x1 {
-                        let t = i.texel(std.num.min(xx, i.width - 1), std.num.min(yy, i.height - 1))
-                        for c in 0u64..4 { sum[c] += t[c].to_u64() }
-                    }
-                }
-                let n = ((x1 - x0) * (y1 - y0)).to_f32()
-                for s in sum { out.push((s.to_f32() / n).round().clamp(0.0, 255.0).to_u8()) }
-            } else {
-                let (x0, x1, tx) = between(x, sx, i.width)
-                let (y0, y1, ty) = between(y, sy, i.height)
-                let a = i.texel(x0, y0)
-                let b = i.texel(x1, y0)
-                let c = i.texel(x0, y1)
-                let d = i.texel(x1, y1)
-                for k in 0u64..4 {
-                    let top = a[k].to_f32() * (1.0 - tx) + b[k].to_f32() * tx
-                    let bottom = c[k].to_f32() * (1.0 - tx) + d[k].to_f32() * tx
-                    out.push((top * (1.0 - ty) + bottom * ty).round().clamp(0.0, 255.0).to_u8())
-                }
-            }
-        }
+/// What a texel holds, as values that may be averaged.
+@inline(always)
+priv fn Image.value(i: Image, x: u32, y: u32, texels: Texels) -> [f32; 4] {
+    let t = i.texel(x, y)
+    let alpha = t[3].to_f32()
+    match texels {
+        .Color => [ig.math.srgb8_to_linear(t[0]), ig.math.srgb8_to_linear(t[1]), ig.math.srgb8_to_linear(t[2]), alpha]
+        .Normal => [t[0].to_f32() - 127.5, t[1].to_f32() - 127.5, t[2].to_f32() - 127.5, alpha]
+        .Linear => [t[0].to_f32(), t[1].to_f32(), t[2].to_f32(), alpha]
     }
-    Image { width, height, rgba: out }
 }
 
-/// Shrunk (never grown) so its longer side is at most `limit`.
-pub fn Image.limited(move i: Image, limit: Option<u32>) -> Image {
-    let longer = std.num.max(i.width, i.height)
-    if limit is .Some(asked) && longer > std.num.max(asked, 1) {
-        let scale = std.num.max(asked, 1).to_f32() / longer.to_f32()
-        return i.resized(
-            std.num.max((i.width.to_f32() * scale).round().to_u32(), 1),
-            std.num.max((i.height.to_f32() * scale).round().to_u32(), 1),
-        )
+/// Shrunk (never grown, [[Textures.resized]]) to what an atlas holds of it: its longer side at most `limit`, and each
+/// side [[tucked]].
+pub fn Region.fitted(move r: Region, limit: Option<u32>) -> Region {
+    let (width, height) = (r.base_color.width, r.base_color.height)
+    let share = 1.0f32
+    if limit is .Some(most) {
+        share = (std.num.max(most, 1).to_f32() / std.num.max(width, height).to_f32()).min(1.0)
     }
-    i
+    let w = tucked(std.num.max((width.to_f32() * share).round().to_u32(), 1))
+    let h = tucked(std.num.max((height.to_f32() * share).round().to_u32(), 1))
+    if w == width && h == height { return r }
+    let maps = Textures {
+        width, height, base_color: r.base_color.rgba, normal: r.normal.rgba, orm: r.orm.rgba
+    }.resized(w, h)
+    Region {
+        base_color: Image { width: w, height: h, rgba: maps.base_color }
+        normal: Image { width: w, height: h, rgba: maps.normal }
+        orm: Image { width: w, height: h, rgba: maps.orm }
+    }
+}
+
+/// A region's `side` as it goes beside others: a power of two (as most maps are) less the gutter round it, so an atlas
+/// of such maps is a power of two itself. Two maps of 2048 with their gutters are 4112 texels, a little over what the
+/// finest texture tier takes, which would then hold them at half size; one of them, in an atlas a power of two wide,
+/// leaves the other half of it empty. Small maps keep their size: a gutter is too much of them.
+priv fn tucked(side: u32) -> u32 {
+    let whole = 1u32
+    while whole < side { whole *= 2 }
+    if whole < 256 { side } else { std.num.min(side, whole - 2 * PADDING) }
 }
 
 /// Pack `regions` into one set of textures. Returns the textures and, per region, where it landed as
@@ -433,14 +455,12 @@ pub fn AtlasLayout.blit(l: AtlasLayout, mut textures: Textures, id: u64, maps: R
     l.blit_map(mut textures.orm, id, maps.orm)
 }
 
-/// Copy `image` into the region's place in `atlas` (this layout's RGBA8 texels), resized to the region
-/// if it differs, and fill its gutter as the plan's [[Fill]] says.
-pub fn AtlasLayout.blit_map(l: AtlasLayout, mut atlas: [u8], id: u64, image: Image) {
+/// Copy `image` (of the region's size) into the region's place in `atlas` (this layout's RGBA8 texels), and
+/// fill its gutter as the plan's [[Fill]] says.
+pub fn AtlasLayout.blit_map(l: AtlasLayout, mut atlas: [u8], id: u64, image: Image)
+    requires image.width == l.sizes[id].w && image.height == l.sizes[id].h
+{
     let size = l.sizes[id]
-    if image.width != size.w || image.height != size.h {
-        l.blit_map(mut atlas, id, image.resized(size.w, size.h))
-        return
-    }
     let pad = if l.gutter.fill == .Edge { l.gutter.texels.to_u64() } else { 0 }
     let row = size.w.to_u64() * 4
     let left = l.origins[id].0.to_u64() * 4

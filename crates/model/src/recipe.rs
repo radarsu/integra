@@ -115,7 +115,7 @@ struct RecipeFile {
     /// Bake only these (an attachment): see [`Keep`].
     #[serde(default)]
     keep: Option<KeepSpec>,
-    /// A far level of detail: see [`crate::far`].
+    /// What it is drawn as far off, besides its levels of detail: see [`crate::far`].
     #[serde(default)]
     far: Option<crate::far::FarSpec>,
     /// The whole model made this many times bigger at bake (see [`Model::scale`]).
@@ -413,7 +413,8 @@ struct MeshSpec {
     /// armpit, the navel, between the fingers; default 0, none). See [`crate::surface`].
     #[serde(default)]
     occlusion: Option<f32>,
-    /// Fine bumps baked into its normal map (skin's grain): their size and height in metres.
+    /// Fine bumps baked into its normal map (skin's grain, hide's, stone's): their size and height in
+    /// metres. What is finer than its texels the renderer goes on with, close up.
     #[serde(default)]
     grain: Option<GrainSpec>,
     #[serde(default)]
@@ -721,8 +722,9 @@ pub struct Model {
     pub cloth: Vec<crate::cloth::Piece>,
     /// What of it to bake, if not all of it (the recipe's `keep`).
     pub keep: Option<Keep>,
-    /// Its far level of detail, if it has one (the recipe's `far`: [`crate::far`]).
-    pub far: Option<crate::far::Settings>,
+    /// The least share of its strand hair drawn, however small it is on screen, if it says (the
+    /// recipe's `far`: [`crate::far::FarSpec`]).
+    pub least_strands: Option<f32>,
     /// How many times bigger than it is made the whole of it is baked (the recipe's `scale`, 1
     /// if none): its surface, its hair cards and its skeleton's joints, so a body made at life
     /// size (a human's mesh, its morphs and gear) is posed and drawn as a giant of it, its feet

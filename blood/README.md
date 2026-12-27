@@ -42,7 +42,7 @@ One for each crate of [the engine's table](../README.md#architecture), under the
 | `ig.webgl` | the same interface over WebGL2, with a WGSL compiler of its own | `wgpu`'s traits, `naga` |
 | `ig.net` | Noise, WebSocket, QUIC and WebTransport, S3 | `snow`, `tungstenite`, `wtransport`, `quinn`, `object_store`, `tokio` |
 | `ig.font` | fonts, shaping, line breaking, glyph rasters | `cosmic-text`, `swash`, `rustybuzz` |
-| `ig.codec` | xxh3, LZ4, the brotli encoder, BC7 and ASTC | `xxhash-rust`, `lz4_flex`, `brotli`, `intel_tex_2`, `astcenc` |
+| `ig.codec` | xxh3, LZ4, the brotli encoder, BC7, BC5 and ASTC | `xxhash-rust`, `lz4_flex`, `brotli`, `intel_tex_2`, `astcenc` |
 | `ig.ground` | a land and what stands on it, as physics, navigation and fire take it | written by the game |
 | `ig.scenery` | a land, its props and a town as the renderer's meshes | written by the game |
 | `ig.demo` | a small whole game, from its server to its page (`demo/play.sh`) | none: the Rust's is Shinobi Society |

@@ -40,8 +40,8 @@ Later   may be needed in this visit    fetched into the browser's cache only: on
   (`Streamer::renew_where`). Whether an answer is had is tapped where it is taken (the `build` and
   `bake` taps), so a replay takes each where the browser did.
 - **Off the page's thread.** A look's costly part (decoding its asset and its maps, growing its
-  strands: `assets::unpack`; an RGBA8 look's mip chains are generated on the GPU at upload, a
-  block-compressed one arrives with its chains) runs on the model workers (`assets::looks`, the
+  strands: `assets::unpack`; block-compressed maps arrive with their mip chains, and RGBA8 ones are
+  compressed there where the GPU takes BC7, else get their chains on the GPU at upload) runs on the model workers (`assets::looks`, the
   `look` kind of work: the worker fetches the look's file itself, so its bytes never cross the
   page). A worker posts the parts back as transferables; the page copies them in and uploads them
   (tens of milliseconds, inside the frame budget). Workers idle for 8 s are let go, giving back
@@ -92,13 +92,21 @@ Later   may be needed in this visit    fetched into the browser's cache only: on
   by kind.
 - **Texture tiers.** `integra model pack` writes every look once per texture tier (its maps at
   most `pack::TIERS` texels on a side, 512 to 4096: the full maps' own mip levels,
-  `integra_model::tiers`) and format: RGBA8 (JPEG/PNG on the wire, the GPU makes the chains), BC7
-  and ASTC 4×4 (whole chains, a quarter of RGBA8's memory or less), each its own content-hashed
+  `integra_model::tiers`) and format: RGBA8 (JPEG/PNG on the wire, the GPU makes the chains), BC7 (BC5
+  for the normals) and ASTC 4×4 (whole chains, a quarter of RGBA8's memory or less), each its own content-hashed
   asset in the manifest's `variants`. The client takes the best block format its renderer takes
   (`Renderer::compressed_formats`), else RGBA8. A model fetched whole at one tier (a monster, a
   colossus: `assets::Want::of`) comes at the largest at most the graphics' texture size and what
   the look budget holds a few of (`loading::look_tier`); the renderer drops the levels over the
   texture size at upload.
+- **Small on the wire and on the GPU.** Blocks are a quarter of RGBA8 on the GPU and in what the
+  renderer keeps for a lost device, but up to eight times its JPEG and PNG to download (a prop's 512
+  texels most of all, a skinned monster's least). So a library of many small models is packed in
+  RGBA8 alone (`integra model pack --as-written`, `assets::Want::uncompressed`), and on a connection
+  that saves data every look comes so (`Want::lean`); the worker that unpacks one compresses its maps
+  (`integra_model::encode`: BC7's mode 6, BC5 for the normals) where the renderer takes BC7. That is
+  0.2 s of a worker for three maps of 1024 texels and under 1 s for 2048 (a desktop's core), within
+  5 dB of the native encoder's colour and with its normals.
 - **Looks sharpened by need.** A character's look comes at its smallest tier, its **tail**, held
   for as long as the look is (a figure's 268 to 328 texels, a hair's 512: a third of a megabyte to
   half of one in BC7), so a crowd costs a crowd of tails. Its finer tiers are held by need, within

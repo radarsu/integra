@@ -4,78 +4,33 @@
 use std::borrow::Cow;
 
 use integra_math::vec::dot;
+use integra_model::tiers::{BlockFormat, Blocks};
 
 use super::*;
 
-/// A block-compressed format model textures can be uploaded in ([`CompressedSurface`]): what the
-/// adapter decodes ([`Renderer::compressed_formats`]), with RGBA8 maps the fallback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Compressed {
-    /// BC7 (desktop GPUs: `TEXTURE_COMPRESSION_BC`).
-    Bc7,
-    /// ASTC 4×4 (mobile GPUs: `TEXTURE_COMPRESSION_ASTC`).
-    Astc4x4,
-}
+/// The features a device decodes block-compressed maps with, a [`BlockFormat`] each.
+pub(crate) const BLOCK_FEATURES: wgpu::Features =
+    wgpu::Features::TEXTURE_COMPRESSION_BC.union(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
 
-impl Compressed {
-    pub(crate) const ALL: [Compressed; 2] = [Compressed::Bc7, Compressed::Astc4x4];
-    pub(crate) const FEATURES: wgpu::Features =
-        wgpu::Features::TEXTURE_COMPRESSION_BC.union(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
-
-    pub(crate) fn feature(self) -> wgpu::Features {
-        match self {
-            Compressed::Bc7 => wgpu::Features::TEXTURE_COMPRESSION_BC,
-            Compressed::Astc4x4 => wgpu::Features::TEXTURE_COMPRESSION_ASTC,
-        }
-    }
-
-    /// The formats of the base colour (sRGB), normal and ORM maps.
-    pub(crate) fn formats(self) -> [wgpu::TextureFormat; 3] {
-        use wgpu::{AstcBlock, AstcChannel, TextureFormat as F};
-        match self {
-            Compressed::Bc7 => [F::Bc7RgbaUnormSrgb, F::Bc7RgbaUnorm, F::Bc7RgbaUnorm],
-            Compressed::Astc4x4 => [
-                F::Astc { block: AstcBlock::B4x4, channel: AstcChannel::UnormSrgb },
-                F::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
-                F::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
-            ],
-        }
+/// What a device must have to sample maps in `format`.
+pub(crate) fn block_feature(format: BlockFormat) -> wgpu::Features {
+    match format {
+        BlockFormat::Bc7 => wgpu::Features::TEXTURE_COMPRESSION_BC,
+        BlockFormat::Astc4x4 => wgpu::Features::TEXTURE_COMPRESSION_ASTC,
     }
 }
 
-/// A model's three surface maps block-compressed by the caller: each map's mip chain, largest
-/// level first, each level its blocks row by row (the renderer filters nothing).
-#[derive(Clone, Debug, PartialEq)]
-pub struct CompressedSurface {
-    pub format: Compressed,
-    pub width: u32,
-    pub height: u32,
-    pub base_color: Vec<Vec<u8>>,
-    pub normal: Vec<Vec<u8>>,
-    pub orm: Vec<Vec<u8>>,
-}
-
-impl CompressedSurface {
-    /// Whether every map has the same chain and each level the bytes its size takes.
-    pub(crate) fn valid(&self) -> bool {
-        let format = self.format.formats()[0];
-        let (bw, bh) = format.block_dimensions();
-        let block = format.block_copy_size(None).unwrap_or(16) as usize;
-        let size = wgpu::Extent3d { width: self.width, height: self.height, depth_or_array_layers: 1 };
-        let levels = self.base_color.len();
-        self.width > 0
-            && self.height > 0
-            && self.width.is_multiple_of(bw)
-            && self.height.is_multiple_of(bh)
-            && levels > 0
-            && levels as u32 <= size.max_mips(wgpu::TextureDimension::D2)
-            && [&self.base_color, &self.normal, &self.orm].iter().all(|chain| {
-                chain.len() == levels
-                    && chain.iter().enumerate().all(|(level, bytes)| {
-                        let s = size.mip_level_size(level as u32, wgpu::TextureDimension::D2);
-                        bytes.len() == (s.width.div_ceil(bw) * s.height.div_ceil(bh)) as usize * block
-                    })
-            })
+/// The textures of maps in `format`: the base colour (sRGB), the normal (x and y: `mapped_normal`,
+/// surface/mapped.wgsl, makes z) and the ORM.
+pub(crate) fn block_textures(format: BlockFormat) -> [wgpu::TextureFormat; 3] {
+    use wgpu::{AstcBlock, AstcChannel, TextureFormat as F};
+    match format {
+        BlockFormat::Bc7 => [F::Bc7RgbaUnormSrgb, F::Bc5RgUnorm, F::Bc7RgbaUnorm],
+        BlockFormat::Astc4x4 => [
+            F::Astc { block: AstcBlock::B4x4, channel: AstcChannel::UnormSrgb },
+            F::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
+            F::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
+        ],
     }
 }
 
@@ -83,13 +38,13 @@ impl CompressedSurface {
 pub(crate) fn upload_compressed(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    surface: &CompressedSurface,
+    surface: &Blocks,
     most: u32,
 ) -> [wgpu::TextureView; 3] {
     let full = wgpu::Extent3d { width: surface.width, height: surface.height, depth_or_array_layers: 1 };
     let levels = surface.base_color.len() as u32;
     // Whole blocks at the top level kept, as a compressed texture's size must be.
-    let (bw, bh) = surface.format.formats()[0].block_dimensions();
+    let (bw, bh) = block_textures(surface.format)[0].block_dimensions();
     let whole = |level: u32| {
         let s = full.mip_level_size(level, wgpu::TextureDimension::D2);
         s.width.is_multiple_of(bw) && s.height.is_multiple_of(bh)
@@ -100,7 +55,7 @@ pub(crate) fn upload_compressed(
     }
     let chains = [&surface.base_color, &surface.normal, &surface.orm];
     std::array::from_fn(|map| {
-        let format = surface.format.formats()[map];
+        let format = block_textures(surface.format)[map];
         let (bw, bh) = format.block_dimensions();
         let block = format.block_copy_size(None).unwrap_or(16);
         let size = full.mip_level_size(dropped, wgpu::TextureDimension::D2);
@@ -158,14 +113,13 @@ pub fn baked_mesh(baked: &Baked) -> Vec<MeshVertex> {
 pub(crate) struct ModelSource<'a> {
     name: Cow<'a, str>,
     vertices: Cow<'a, [ModelVertex]>,
-    /// Its indices with the hair cards last ([`hair::partition`]), from `hair_start` on, then its
-    /// far level's from `far_start` on.
+    /// Its indices with the hair cards last ([`hair::partition`]), from `hair_start` on, then each
+    /// of its levels' (`levels`: where they are and how far they stray, metres).
     ordered: Vec<u32>,
     hair_start: u32,
-    far_start: u32,
-    /// How far its far level strays from its surface (metres) and the least share of its strands
-    /// drawn (none: it has no far level).
-    far: Option<(f32, Option<f32>)>,
+    index_count: u32,
+    levels: Vec<(std::ops::Range<u32>, f32)>,
+    least_strands: Option<f32>,
     /// Its cloth's triangles (indices from its first vertex), its first vertex and how many.
     cloth: Option<(Vec<u32>, u32, u32)>,
     /// Its groom's strands and their material.
@@ -181,7 +135,7 @@ pub(crate) struct ModelSource<'a> {
 
 /// A model's surface maps, in the form the device takes them.
 enum SourceMaps<'a> {
-    Compressed(Cow<'a, CompressedSurface>),
+    Compressed(Cow<'a, Blocks>),
     Surface(Cow<'a, integra_model::bake::Textures>),
 }
 
@@ -195,8 +149,8 @@ impl<'a> SourceMaps<'a> {
         }
     }
 
-    fn usable(c: &CompressedSurface, features: wgpu::Features) -> bool {
-        features.contains(c.format.feature()) && c.valid()
+    fn usable(c: &Blocks, features: wgpu::Features) -> bool {
+        features.contains(block_feature(c.format)) && c.valid()
     }
 }
 
@@ -288,11 +242,16 @@ impl<'a> ModelSource<'a> {
     /// it decodes them, else the plain ones).
     fn of(baked: &'a Baked, prepared: Cow<'a, Prepared>, features: wgpu::Features) -> ModelSource<'a> {
         let (mut ordered, hair_start) = hair::partition(baked);
-        let far_start = ordered.len() as u32;
-        let far = baked.far.as_ref().filter(|f| !f.indices.is_empty()).map(|f| {
-            ordered.extend_from_slice(&f.indices);
-            (f.error, f.strands)
-        });
+        let index_count = ordered.len() as u32;
+        let levels = baked
+            .levels
+            .iter()
+            .map(|level| {
+                let from = ordered.len() as u32;
+                ordered.extend_from_slice(&level.indices);
+                (from..ordered.len() as u32, level.error)
+            })
+            .collect();
         let cloth = baked.cloth.as_ref().filter(|c| !c.is_empty()).map(|c| {
             let local: Vec<u32> =
                 baked.indices[c.first_index as usize..].iter().map(|&i| i.saturating_sub(c.first_vertex)).collect();
@@ -301,7 +260,7 @@ impl<'a> ModelSource<'a> {
         let (strands, maps) = match prepared {
             Cow::Borrowed(p) => (p.strands.as_ref().map(Cow::Borrowed), SourceMaps::of(p, features)),
             Cow::Owned(p) => {
-                let usable = |c: &CompressedSurface| SourceMaps::usable(c, features);
+                let usable = |c: &Blocks| SourceMaps::usable(c, features);
                 let maps = match p.compressed {
                     Some(c) if usable(&c) => Some(SourceMaps::Compressed(Cow::Owned(c))),
                     _ => p.surface.filter(textures::valid).map(|t| SourceMaps::Surface(Cow::Owned(t))),
@@ -330,8 +289,9 @@ impl<'a> ModelSource<'a> {
             vertices: Cow::Borrowed(&baked.vertices),
             ordered,
             hair_start,
-            far_start,
-            far,
+            index_count,
+            levels,
+            least_strands: baked.least_strands,
             cloth,
             strands,
             // Most models have no decals: they share one transparent stand-in instead of an upload.
@@ -473,13 +433,10 @@ impl Renderer {
         GpuModel {
             vertices,
             indices,
-            index_count: source.far_start,
+            index_count: source.index_count,
             hair_start: source.hair_start,
-            far: source.far.map(|(error, strands)| FarLevel {
-                indices: source.far_start..source.ordered.len() as u32,
-                error,
-                strands,
-            }),
+            levels: source.levels.iter().map(|(indices, error)| GpuLevel { indices: indices.clone(), error: *error }).collect(),
+            least_strands: source.least_strands,
             cloth,
             strands,
             textures,
@@ -499,7 +456,7 @@ impl Renderer {
         let (device, queue, most) = (&self.device, &self.queue, self.settings.texture_size);
         match maps {
             SourceMaps::Compressed(c) => {
-                device.features().contains(c.format.feature()).then(|| upload_compressed(device, queue, c, most))
+                device.features().contains(block_feature(c.format)).then(|| upload_compressed(device, queue, c, most))
             }
             SourceMaps::Surface(t) => Some(
                 self.mipmaps
@@ -641,17 +598,21 @@ impl Renderer {
         self.meshes.write_built(&self.queue, mesh, first, vertices)
     }
 
-    /// A plain mesh of `vertices` and `indices` ([`Renderer::upload_mesh`], [`Shading::Plain`]) whose
+    /// A mesh of `vertices` and `indices` drawn with `shading` ([`Renderer::upload_mesh`]) whose
     /// vertices are still to be written, for one too large to go up in a frame: every one of them by
-    /// [`Renderer::write_mesh`] before the mesh is drawn.
-    pub fn reserve_mesh(&mut self, vertices: &[MeshVertex], indices: &[u32]) -> MeshId {
-        self.meshes.reserve_plain(&self.device, &self.queue, vertices, indices)
+    /// [`Renderer::write_mesh`] before the mesh is drawn. Blade cards among them have been through
+    /// [`with_blade_partners`](crate::with_blade_partners), which asks for the whole card.
+    pub fn reserve_mesh(&mut self, vertices: &[MeshVertex], indices: &[u32], shading: Shading) -> MeshId {
+        if shading == Shading::Foliage {
+            self.ensure_leaf_cards();
+        }
+        self.meshes.reserve_mesh(&self.device, &self.queue, vertices, indices, shading)
     }
 
     /// Write `vertices` over a mesh's reserved by [`Renderer::reserve_mesh`] from `first` on, as
     /// [`Renderer::write_built`] writes a building's.
     pub fn write_mesh(&mut self, mesh: MeshId, first: usize, vertices: &[MeshVertex]) {
-        self.meshes.write_plain(&self.queue, mesh, first, vertices)
+        self.meshes.write_mesh(&self.queue, mesh, first, vertices)
     }
 
     /// The id boxes and building meshes weathered as `weathering` says are drawn with

@@ -2,7 +2,7 @@
 use integra_math::{hash::Fnv64, random::Rng};
 use integra_model::asset::{self, Decoded};
 use integra_model::cloth::ColliderShape;
-use integra_model::far::Far;
+use integra_model::far::Level;
 use integra_model::hair::{Cover, Groom, Lock, Pass, Scalp};
 use integra_model::math::V3;
 use integra_model::sling::{Gear, Sentinel, Sling};
@@ -166,7 +166,8 @@ fn whole(r: &mut Rng) -> Baked {
             })
             .collect(),
     )];
-    m.far = Some(Far { indices: m.indices[..600].to_vec(), error: 0.0125, strands: Some(0.3) });
+    m.levels = [(600, 0.0125), (240, 0.05)].map(|(n, error)| Level { indices: m.indices[..n].to_vec(), error }).into();
+    m.least_strands = Some(0.3);
     let (w, t) = (48, 40);
     let mut smooth = |lo: u32, hi: u32| -> Vec<u8> {
         (0..w * t).flat_map(|i| [lo + i % w, hi - i / w, (i % w + i / w) / 2, 200 + r.below(56)]).map(|x| x as u8).collect()
@@ -238,5 +239,9 @@ pub fn hash() -> u64 {
     let bytes = asset::write(&m, 3, Some(&blocks)).unwrap();
     h.write(&bytes);
     assert_eq!(asset::decode_maps(&bytes).unwrap().1.unwrap(), blocks);
+    // A model that came with them keeps them.
+    let back = asset::read(&bytes).unwrap();
+    assert_eq!(back.blocks.as_ref(), Some(&blocks));
+    h.write(&asset::write(&back, 3, None).unwrap());
     h.finish()
 }

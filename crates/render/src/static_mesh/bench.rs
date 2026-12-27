@@ -441,7 +441,8 @@ fn layered_draw_gpu_cost() {
             MeshInstance { transform, color: [1.0, 1.0, 1.0, 0.0] }
         })
         .collect();
-    let sets = [renderer.upload_mesh_instances(textured, &instances), renderer.upload_mesh_instances(layered, &instances)];
+    let sets =
+        [renderer.upload_mesh_instances(textured, &instances), renderer.upload_mesh_instances(layered, &instances)];
     let camera =
         Camera { eye: [0.0, 5.0, 16.0], target: [0.0, 1.0, -8.0], fov_y: 1.0, near: 0.1, far: 100.0, up: Camera::UP };
     let mut samples: [BTreeMap<&str, Vec<f32>>; 2] = Default::default();
@@ -461,14 +462,65 @@ fn layered_draw_gpu_cost() {
         }
     }
     for (kind, values) in samples.iter_mut().enumerate() {
-        println!(
-            "{}, 64 × {} triangles, 1920×1080:",
-            ["single-layer textured", "layered"][kind],
-            indices.len() / 3
-        );
+        println!("{}, 64 × {} triangles, 1920×1080:", ["single-layer textured", "layered"][kind], indices.len() / 3);
         for (pass, times) in values {
             println!("  {pass}: {:.4} ms", median(times));
         }
     }
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// What relief below the texel costs a frame (`finer_than_map`, surface/mapped.wgsl), at its worst: a
+/// surface whose map is far coarser than the screen, filling it; with and without
+/// [`Settings::surface_detail`], alternated frame by frame.
+#[test]
+#[ignore = "measures a real GPU; run by hand"]
+fn finer_relief_gpu_cost() {
+    let settings = Settings {
+        msaa: false,
+        shadow_resolution: 256,
+        image_samples: 1,
+        clouds: CloudDetail::Off,
+        gpu_timing: true,
+        ..Settings::default()
+    };
+    let (vertices, indices) = geometry();
+    let mut renderers = [false, true].map(|surface_detail| {
+        let settings = Settings { surface_detail, ..settings };
+        let mut renderer = pollster::block_on(Renderer::headless(1920, 1080, settings)).expect("adapter");
+        renderer.capture_errors();
+        assert!(renderer.gpu_timed(), "GPU timestamps required");
+        let maps = renderer.upload_surface_maps(&crate::scenery::tests::maps(64, [130, 120, 105])).unwrap();
+        let mesh = renderer.upload_textured_mesh(&vertices, &indices, maps).unwrap();
+        let one = MeshInstance { transform: crate::IDENTITY, color: [1.0, 1.0, 1.0, 0.0] };
+        let set = renderer.upload_mesh_instances(mesh, &[one]);
+        (renderer, set)
+    });
+    println!("adapter: {} ({:?})", renderers[0].0.adapter_name(), renderers[0].0.tier());
+    let camera = Camera { eye: [0.0, 0.0, 1.15], target: [0.0; 3], fov_y: 1.0, near: 0.05, far: 100.0, up: Camera::UP };
+    let mut samples: [BTreeMap<&str, Vec<f32>>; 2] = Default::default();
+    for iteration in 0..48 {
+        for on in [iteration % 2, 1 - iteration % 2] {
+            let (renderer, set) = &mut renderers[on];
+            renderer.draw(&frame(camera, &[MeshBatch::Retained(*set)], &[])).expect("draws");
+            renderer.finish().expect("finishes");
+            if iteration >= 8 {
+                let timing = renderer.gpu_timings().unwrap().clone();
+                samples[on].entry("total").or_default().push(timing.total_ms);
+                for pass in timing.passes {
+                    samples[on].entry(pass.pass).or_default().push(pass.ms);
+                }
+            }
+        }
+    }
+    for (on, values) in samples.iter_mut().enumerate() {
+        println!("{} relief below the texel, 1920×1080:", ["without", "with"][on]);
+        for (pass, times) in values {
+            println!("  {pass}: {:.4} ms", median(times));
+        }
+    }
+    for (renderer, _) in &mut renderers {
+        let errors = renderer.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 }

@@ -1,4 +1,4 @@
-//! Compressed textures through wgpu's standard paths on a real GL context: BC7 and ASTC 4×4 mip
+//! Compressed textures through wgpu's standard paths on a real GL context: BC7, BC5 and ASTC 4×4 mip
 //! chains written with `write_texture` (rows padded) and `copy_buffer_to_texture` (rows padded
 //! to buffer copies' alignment), then read back texel by texel through a shader. Runs over a CPU
 //! GL context only (`scripts/soft.sh`), and only where the adapter has the formats:
@@ -66,6 +66,13 @@ fn bc7_solid(color: Rgba) -> [u8; 16] {
 /// What [`bc7_solid`] decodes to: every channel's low bit is the red channel's.
 fn bc7_decoded(color: Rgba) -> Rgba {
     color.map(|c| (c & !1) | (color[0] & 1))
+}
+
+/// A BC5 block of one colour's red and green: both endpoints of each half the channel, so every index
+/// decodes to it.
+fn bc5_solid([r, g, ..]: Rgba) -> [u8; 16] {
+    let half = |c: u8| [c, c, 0, 0, 0, 0, 0, 0];
+    [half(r), half(g)].concat().try_into().expect("two halves of eight bytes")
 }
 
 /// Blocks of level 0 (2×2 blocks), row-major from the top left.
@@ -279,6 +286,11 @@ fn read_level(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Textur
 #[test]
 fn bc7_mip_chains_upload_through_write_texture_and_buffer_copies() {
     check_format(wgpu::TextureFormat::Bc7RgbaUnorm, bc7_solid, bc7_decoded);
+}
+
+#[test]
+fn bc5_mip_chains_upload_through_write_texture_and_buffer_copies() {
+    check_format(wgpu::TextureFormat::Bc5RgUnorm, bc5_solid, |[r, g, ..]| [r, g, 0, 255]);
 }
 
 #[test]

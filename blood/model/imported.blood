@@ -43,11 +43,16 @@ priv const NO_REGION: u32 = std.u32.MAX
 priv struct Worked {
     p: ig.math.Vec3
     n: ig.math.Vec3
+    /// The tangent its normal map is read along, and the bitangent's sign.
+    t: ig.math.Vec3 = ig.math.Vec3.X
+    sign: f32 = 1.0
     uv: ig.math.Vec2 = ig.math.Vec2.ZERO
     /// Strongest first; unused slots have weight 0.
     bones: [Influence; 4]
     material: u8 = 0
     textured: bool = false
+    /// Its mesh has a grain ([[FINE]]).
+    fine: bool = false
     /// Texture region (when textured).
     tile: u32 = 0
     /// Centre of rotation.
@@ -67,11 +72,14 @@ priv fn Worked.lerp(w: Worked, o: Worked, t: f32) -> Worked {
     Worked {
         p: w.p.lerp(o.p, t),
         n: w.n.lerp(o.n, t).normalize_or_zero(),
+        t: w.t.lerp(o.t, t).normalize_or_zero(),
+        sign: w.sign,
         c: w.c.lerp(o.c, t),
         uv: w.uv.lerp(o.uv, t),
         bones: four_slots(mut bones),
         material: w.material,
         textured: w.textured,
+        fine: w.fine,
         tile: w.tile,
     }
 }
@@ -98,7 +106,7 @@ priv fn bake_meshes(model: Model, field: Field) -> Imported needs { std.tasks.Ta
     // Per mesh, its vertices and triangles: morphed, textured, bound to the model's bones.
     let built: Vec<Working> = Vec.with_capacity(model.meshes.len())
     for mesh in model.meshes {
-        let skins = mesh.skins(model.materials, out.regions.len().to_u32())?
+        let skins = mesh_skins(mesh, model.materials, out.regions.len().to_u32())?
         built.push(mesh.geometry(skins.of, false))
         out.regions.append_move(skins.regions)
         out.colors.append_move(skins.colors)
@@ -175,7 +183,6 @@ priv fn bake_meshes(model: Model, field: Field) -> Imported needs { std.tasks.Ta
         out.occlusion.append_move(ao)
     }
 
-    let tangents = tangents_of(vertices, out.triangles)
     out.vertices = Vec.with_capacity(vertices.len())
     for i in 0..vertices.len() {
         let w = vertices[i]
@@ -183,14 +190,15 @@ priv fn bake_meshes(model: Model, field: Field) -> Imported needs { std.tasks.Ta
         let (joints, weights) = quantise_weights(used_slots(w.bones))
         let sampled = w.textured && w.tile.to_u64() < out.regions.len()
         out.vertex_regions.push(if sampled { w.tile } else { NO_REGION })
+        let maps: u32 = if !w.textured { 0 } else if w.fine { TEXTURED | FINE } else { TEXTURED }
         let v = Vertex {
             position: w.p,
             normal: w.n,
-            tangent: if w.textured { tangents[i] } else { ig.math.Vec4 {} },
+            tangent: if w.textured { w.squared() } else { ig.math.Vec4 {} },
             uv: if sampled { ig.math.vec2(w.uv.x.clamp(0.0, 1.0), w.uv.y.clamp(0.0, 1.0)) } else { ig.math.Vec2.ZERO },
             joints,
             weights,
-            material: w.material.to_u32() | NO_DECAL.to_u32() << 8 | (if w.textured { TEXTURED } else { 0 }),
+            material: w.material.to_u32() | NO_DECAL.to_u32() << 8 | maps,
             centre: w.c,
         }
         take_decal(mut v, model.decals, w.material)
@@ -349,7 +357,16 @@ priv fn MeshInstance.geometry(mesh: MeshInstance, regions: [Option<u32>], rest: 
         }
         let tile: Option<u32> = if regions.len() == 0 { .None } else { regions[prim.material] }
         let base = out.vertices.len()
-        for i in 0..positions.len() {
+        // The frame its normal map was baked in: the whole mesh's, before parts cull any of it, and split alike at rest
+        // and morphed (gear is fitted from one to the other, vertex by vertex).
+        let corners = prim.triangles.clone()
+        let rest_normals: Option<[ig.math.Vec3]> = if prim.normals is .Some(own) { .Some(own.view_of()) } else { .None }
+        let frames = ig.mesh.tangents(ig.mesh.Mapped {
+            positions, normals, uvs: prim.uvs, rest: prim.positions, rest_normals
+        }, mut corners.view_of_mut())
+        for at in 0..frames.tangents.len() {
+            let i = if at < positions.len() { at } else { frames.copies[at - positions.len()].to_u64() }
+            let frame = frames.tangents[at]
             let bones: Vec<Influence> = Vec.with_capacity(4)
             for k in 0u64..4 {
                 let joint = prim.joints[i][k].to_u64()
@@ -359,65 +376,38 @@ priv fn MeshInstance.geometry(mesh: MeshInstance, regions: [Option<u32>], rest: 
             out.vertices.push(Worked {
                 p: positions[i],
                 n: normals[i],
+                t: ig.math.vec3(frame.x, frame.y, frame.z),
+                sign: frame.w,
                 uv: prim.uvs[i],
                 bones: four_slots(mut bones),
                 material: drawn ?? 0,
                 textured: tile.is_some(),
+                fine: mesh.surface.grain.is_some(),
                 tile: tile ?? 0,
                 c: positions[i],
             })
         }
-        append_triangles(mut out.triangles, prim.triangles, base.to_u32())
+        append_triangles(mut out.triangles, corners, base.to_u32())
         if mesh.asset.materials[prim.material].double_sided {
             let back = out.vertices.len()
             for i in base..back {
                 let w = out.vertices[i]
                 w.n = w.n.neg()
+                // Its bitangent stays the way it is: up the image from behind too.
+                w.sign = -w.sign
                 out.vertices.push(w)
             }
-            let turned = [ig.math.Triangle { a: t.a, b: t.c, c: t.b } for t in prim.triangles]
+            let turned = [ig.math.Triangle { a: t.a, b: t.c, c: t.b } for t in corners]
             append_triangles(mut out.triangles, turned, back.to_u32())
         }
     }
     out
 }
 
-/// MikkTSpace-style per-vertex tangents from the UVs (xyz tangent, w bitangent sign).
-priv fn tangents_of(vertices: [Worked], triangles: [ig.math.Triangle]) -> Vec<ig.math.Vec4> {
-    let along: Vec<ig.math.Vec3> = Vec.filled(vertices.len(), ig.math.Vec3.ZERO)
-    let across: Vec<ig.math.Vec3> = Vec.filled(vertices.len(), ig.math.Vec3.ZERO)
-    for t in triangles {
-        let a = vertices[t.a.to_u64()]
-        if !a.textured { continue }
-        let b = vertices[t.b.to_u64()]
-        let c = vertices[t.c.to_u64()]
-        let e1 = b.p.sub(a.p)
-        let e2 = c.p.sub(a.p)
-        let d1 = b.uv.sub(a.uv)
-        let d2 = c.uv.sub(a.uv)
-        let det = d1.x * d2.y - d2.x * d1.y
-        if det.abs() < 1e-12 { continue }
-        let r = 1.0 / det
-        let u = e1.scale(d2.y).sub(e2.scale(d1.y)).scale(r)
-        let v = e2.scale(d1.x).sub(e1.scale(d2.x)).scale(r)
-        for i in [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()] {
-            along[i] = along[i].add(u)
-            across[i] = across[i].add(v)
-        }
-    }
-    let out: Vec<ig.math.Vec4> = Vec.with_capacity(vertices.len())
-    for i in 0..vertices.len() {
-        let n = vertices[i].n
-        let t = along[i].sub(n.scale(n.dot(along[i]))).normalize_or_zero()
-        let sign: f32 = if t != ig.math.Vec3.ZERO && n.cross(t).dot(across[i]) < 0.0 { -1.0 } else { 1.0 }
-        if t == ig.math.Vec3.ZERO {
-            // Any tangent perpendicular to the normal.
-            let other = if n.x.abs() < 0.9 { ig.math.Vec3.X } else { ig.math.Vec3.UP }
-            t = other.sub(n.scale(n.dot(other))).normalize_or_zero()
-        }
-        out.push(ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: sign })
-    }
-    out
+/// Its tangent as a vertex keeps it: square to the normal, and unit.
+priv fn Worked.squared(w: Worked) -> ig.math.Vec4 {
+    let t = w.t.sub(w.n.scale(w.n.dot(w.t))).normalize_or_zero()
+    ig.math.Vec4 { x: t.x, y: t.y, z: t.z, w: w.sign }
 }
 
 // ---- parts acting on the mesh --------------------------------------------------------------------
@@ -596,7 +586,7 @@ priv struct Factors { roughness: f32, metalness: f32, subsurface: f32 }
 priv fn Factors.texel(f: Factors) -> [u8; 4] { [255, unorm8(f.roughness), unorm8(f.metalness), unorm8(f.subsurface)] }
 
 /// The mesh's textures as the model draws them, their regions numbered from `first`.
-priv fn MeshInstance.skins(mesh: MeshInstance, palette: [Material], first: u32) -> Skins fails { Unreadable } {
+priv fn mesh_skins(mesh: MeshInstance, palette: [Material], first: u32) -> Skins fails { Unreadable } {
     let out = Skins {}
     // Each tile's image: a material's own override, or one of the asset's.
     let images: Vec<Option<u64>> = []
@@ -618,34 +608,58 @@ priv fn MeshInstance.skins(mesh: MeshInstance, palette: [Material], first: u32) 
         }
     }
     let decoded: Vec<Option<Image>> = Vec.from_fn(mesh.asset.images.len(), { _ => .None })
+    for m in 0..mesh.materials.len() {
+        if out.of[m].is_none() { continue }
+        let own = mesh.asset.materials[m]
+        let base: Option<u64> = if mesh.materials[m].texture.is_some() { .None } else { own.base_color_texture }
+        for image in [base, own.normal_texture, own.metallic_roughness_texture, own.occlusion_texture] {
+            if image is .Some(i) && decoded[i].is_none() { decoded[i] = .Some(mesh.asset.images[i].decode()?) }
+        }
+    }
     for r in 0..images.len() {
         let base = if images[r] is .Some(i) {
-            mesh.asset.image(mut decoded, i)?
+            need(decoded[i].clone(), "no image")?
         } else {
             need(mesh.materials[users[r][0]].texture.clone(), "no image")?.decode()?
         }
-        base = base.limited(mesh.texture_size)
+        // As fine as the finest of its maps on either axis: none loses detail to another.
         let (w, h) = (base.width, base.height)
+        for m in users[r] {
+            let own = mesh.asset.materials[m]
+            for image in [own.normal_texture, own.metallic_roughness_texture, own.occlusion_texture] {
+                if image is .Some(i) && decoded[i] is .Some(map) {
+                    w = std.num.max(w, map.width)
+                    h = std.num.max(h, map.height)
+                }
+            }
+        }
         let tile = Region {
-            base_color: base,
+            base_color: base.grown(w, h, .Color),
             normal: Image.filled(w, h, [128, 128, 255, 255]),
             orm: Image.filled(w, h, mesh.factors(users[r][0], palette).texel()),
         }
-        for m in users[r] {
-            let average = mesh.skin(m, palette, mut decoded, mut tile)?
+        // Which texels each material's triangles lie on. What none lies on is the first's too: the padding its maps
+        // carry round their islands, which coarser mips blend in.
+        let covered = [mesh.coverage(m, w, h) for m in users[r]]
+        for k in 0..users[r].len() {
+            let m = users[r][k]
+            let its = if k == 0 { with_padding(covered) } else { covered[k].clone() }
+            let average = mesh.skin(m, palette, decoded, covered[k], its, mut tile)
             if mesh.materials[m].tint.is_none() && mesh.materials[m].material is .Some(i) { out.colors.push((i, average)) }
         }
-        out.regions.push(tile)
+        out.regions.push(tile.fitted(mesh.texture_size))
     }
     out
 }
 
-/// Image `i`, decoded the first time it is asked for.
-priv fn MeshAsset.image(a: MeshAsset, mut decoded: Vec<Option<Image>>, i: u64) -> Image fails { Unreadable } {
-    if decoded[i] is .Some(image) { return image.clone() }
-    let image = a.images[i].decode()?
-    decoded[i] = .Some(image.clone())
-    image
+/// The texels of the first of `covered`, and those of none.
+priv fn with_padding(covered: [Vec<bool>]) -> Vec<bool> {
+    Vec.from_fn(covered[0].len(), { t => covered[0][t] || !covered.any({ mask => mask[t] }) })
+}
+
+/// The image `at` of those decoded, grown to `w`×`h`.
+priv fn grown_map(decoded: [Option<Image>], at: Option<u64>, w: u32, h: u32, texels: Texels) -> Option<Image> {
+    if at is .Some(i) && decoded[i] is .Some(map) { .Some(map.grown(w, h, texels)) } else { .None }
 }
 
 /// Material `m`'s surface factors: one the recipe defines (it tints the texture) brings its own; one made from
@@ -659,21 +673,22 @@ priv fn MeshInstance.factors(mesh: MeshInstance, m: u64, palette: [Material]) ->
     Factors { roughness: own.roughness, metalness: own.metallic, subsurface: own.subsurface }
 }
 
-/// Finishes the texels of `region` that material `m` covers: its alpha, tint and other maps. Returns its average
-/// colour (linear, its factor in it).
+/// Finishes `its` texels of `tile`, material `m`'s: their alpha, tint and other maps. Returns its average colour over
+/// those its triangles lie on, `mask` (linear, its factor in it).
 priv fn MeshInstance.skin(
     mesh: MeshInstance,
     m: u64,
     palette: [Material],
-    mut decoded: Vec<Option<Image>>,
+    decoded: [Option<Image>],
+    mask: [bool],
+    its: [bool],
     mut tile: Region,
-) -> ig.math.Vec3 fails { Unreadable } {
+) -> ig.math.Vec3 {
     let (w, h) = (tile.base_color.width, tile.base_color.height)
     let own = mesh.asset.materials[m].clone()
-    let mask = mesh.coverage(m, w, h)
-    let normal: Option<Image> = if own.normal_texture is .Some(i) { .Some(mesh.asset.image(mut decoded, i)?.resized(w, h)) } else { .None }
-    let rough: Option<Image> = if own.metallic_roughness_texture is .Some(i) { .Some(mesh.asset.image(mut decoded, i)?.resized(w, h)) } else { .None }
-    let occlusion: Option<Image> = if own.occlusion_texture is .Some(i) { .Some(mesh.asset.image(mut decoded, i)?.resized(w, h)) } else { .None }
+    let normal = grown_map(decoded, own.normal_texture, w, h, .Normal)
+    let rough = grown_map(decoded, own.metallic_roughness_texture, w, h, .Linear)
+    let occlusion = grown_map(decoded, own.occlusion_texture, w, h, .Linear)
     let factors = mesh.factors(m, palette)
     let plain = factors.texel()
     let factor = [own.base_color.x, own.base_color.y, own.base_color.z]
@@ -683,19 +698,19 @@ priv fn MeshInstance.skin(
     let sum: [f64; 3] = [0.0, 0.0, 0.0]
     let count = 0u64
     for t in 0..mask.len() {
-        if !mask[t] { continue }
+        if !its[t] { continue }
         let i = t * 4
         let open = if own.alpha_cutoff is .Some(cut) { tile.base_color.rgba[i + 3].to_f32() / 255.0 * own.base_color.w >= cut } else { true }
         tile.base_color.rgba[i + 3] = if open { 255 } else { 0 }
-        if open {
+        if open && mask[t] {
             for c in 0u64..3 { sum[c] += linear[tile.base_color.rgba[i + c].to_u64()].to_f64() }
             count += 1
         }
         if normal is .Some(n) { for c in 0u64..4 { tile.normal.rgba[i + c] = n.rgba[i + c] } }
         let texel = plain
         if rough is .Some(src) {
-            texel[1] = (src.rgba[i + 1].to_f32() * factors.roughness).to_u8()
-            texel[2] = (src.rgba[i + 2].to_f32() * factors.metalness).to_u8()
+            texel[1] = (src.rgba[i + 1].to_f32() * factors.roughness).round().to_u8()
+            texel[2] = (src.rgba[i + 2].to_f32() * factors.metalness).round().to_u8()
         }
         if occlusion is .Some(src) { texel[0] = src.rgba[i] }
         for c in 0u64..4 { tile.orm.rgba[i + c] = texel[c] }
@@ -715,7 +730,7 @@ priv fn MeshInstance.skin(
         let table: [u8; 256] = [0; 256]
         for v in 0u64..256 { table[v] = ig.math.linear_to_srgb8(linear[v] * scale[c]) }
         for t in 0..mask.len() {
-            if mask[t] { tile.base_color.rgba[t * 4 + c] = table[tile.base_color.rgba[t * 4 + c].to_u64()] }
+            if its[t] { tile.base_color.rgba[t * 4 + c] = table[tile.base_color.rgba[t * 4 + c].to_u64()] }
         }
     }
     ig.math.Vec3.from_array(average)

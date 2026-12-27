@@ -7,7 +7,7 @@ use integra_model::sdf::Field;
 use integra_model::skin::{SkinField, Surface};
 use integra_model::texture::{AtlasPlan, Fill, Gutter, Region, rasterise};
 use integra_model::tiers::{self, Texels};
-use integra_model::{Baked, Material, Pose, Report, Vertex, detail, gltf::Image, pose, unwrap};
+use integra_model::{Baked, Material, Pose, Report, Vertex, detail, far, gltf::Image, pose, unwrap};
 
 use crate::maths::{f, q, quat, v, vector};
 use crate::{bake, deform, surface, weights};
@@ -123,7 +123,7 @@ fn model(parts: Vec<Part>) -> Model {
         hair: None,
         cloth: vec![],
         keep: None,
-        far: None,
+        least_strands: None,
         scale: 1.0,
     }
 }
@@ -316,7 +316,7 @@ pub fn refined() -> u64 {
     h.finish()
 }
 
-/// Charts, their vertices and the triangles over them.
+/// Charts, their vertices, the triangles over them, and directions as their normal maps hold them.
 pub fn unwrapped() -> u64 {
     let mut h = Fnv64::default();
     let r = &mut Rng::seeded(24);
@@ -345,6 +345,21 @@ pub fn unwrapped() -> u64 {
             x.uv.iter().for_each(|&c| f(&mut h, c));
         }
         u.triangles.iter().flatten().for_each(|&i| h.write_u64(i as u64));
+        for c in &u.charts {
+            for k in 0..8 {
+                // The chart's own normal leaned a little, any direction, and what has no tangent in it.
+                let normals: [V3; 3] = std::array::from_fn(|_| match k {
+                    7 => c.u,
+                    6 => V3::ZERO,
+                    5 => vector(r).normalize(),
+                    _ => (c.normal + vector(r) * 0.3).normalize(),
+                });
+                let (a, b) = (r.unit(), r.unit());
+                let bary = [a, (1.0 - a) * b, (1.0 - a) * (1.0 - b)];
+                v(&mut h, c.tangent(normals[0]));
+                v(&mut h, c.local(normals, bary, vector(r).normalize()));
+            }
+        }
     }
     h.finish()
 }
@@ -361,18 +376,25 @@ fn hash_maps(h: &mut Fnv64, t: &integra_model::Textures) {
     }
 }
 
-/// Images resized, packed and rasterised over.
+/// Images grown, regions fitted and packed, and triangles rasterised over them.
 pub fn textures() -> u64 {
     let mut h = Fnv64::default();
     let r = &mut Rng::seeded(25);
     for _ in 0..40 {
         let (w, t) = (1 + r.below(40), 1 + r.below(40));
         let i = image(r, w, t);
-        let small = i.resized(1 + r.below(60), 1 + r.below(60));
-        h.write(&small.rgba);
-        let limited = i.limited(Some(1 + r.below(40)));
-        h.write_u64(((limited.width as u64) << 32) | limited.height as u64);
-        h.write(&limited.rgba);
+        for kind in [Texels::Color, Texels::Normal, Texels::Linear] {
+            h.write(&i.clone().grown(w + r.below(30), t + r.below(30), kind).rgba);
+        }
+    }
+    for round in 0..16 {
+        let (w, t) = (1 + r.below(300), 1 + r.below(300));
+        let region = Region { base_color: image(r, w, t), normal: image(r, w, t), orm: image(r, w, t) };
+        let fitted = region.fitted((round % 4 > 0).then(|| r.below(300)));
+        for m in [&fitted.base_color, &fitted.normal, &fitted.orm] {
+            h.write_u64(((m.width as u64) << 32) | m.height as u64);
+            h.write(&m.rgba);
+        }
     }
     for round in 0..60 {
         let gutter = if round % 2 == 0 { Gutter::SURFACE } else { Gutter { texels: 8, fill: Fill::Clear, inset: true } };
@@ -406,9 +428,21 @@ pub fn textures() -> u64 {
     h.finish()
 }
 
-/// Occlusion and grain baked into a mesh's textures.
+/// Which layers have a grain, and occlusion and grain baked into a mesh's textures.
 pub fn grained() -> u64 {
     let mut h = Fnv64::default();
+    let layers = [
+        detail::Layer::Grain { scale: 0.004, depth: 0.0003 },
+        detail::Layer::Weave { scale: 0.002, depth: 0.0002, angle: 0.0, twill: true },
+        detail::Layer::Knit { scale: 0.004, depth: 0.0006, angle: 0.0 },
+        detail::Layer::Brushed { scale: 0.0015, strength: 0.5, angle: 0.0 },
+        detail::Layer::Wrinkles { scale: 0.02, depth: 0.0006, angle: 0.0 },
+        detail::Layer::Scratches { scale: 0.02, strength: 0.5, width: 0.0004 },
+    ];
+    for some in 0..1usize << layers.len() {
+        let of: Vec<_> = (0..layers.len()).filter(|k| some >> k & 1 == 1).map(|k| layers[k].clone()).collect();
+        h.write_u64(surface::grainy(&of) as u64);
+    }
     let r = &mut Rng::seeded(26);
     let b = body(r);
     let normals = b.normals();
@@ -473,15 +507,39 @@ pub fn baked(r: &mut Rng) -> (Baked, usize) {
         materials: vec![],
         atlas: integra_model::Atlas::empty(),
         textures: None,
+        blocks: None,
         decal_rects: vec![],
         bounds: (V3::new(-0.9, 0.0, -0.2), V3::new(0.9, 1.7, 0.2)),
         cloth: None,
         groom: None,
         slings: vec![],
-        far: None,
+        levels: vec![],
+        least_strands: None,
         report: Report { part_vertices: parts, ..Report::default() },
     };
     (baked, parts)
+}
+
+/// The body's levels of detail, and how far a surface may stray.
+pub fn levels() -> u64 {
+    let mut h = Fnv64::default();
+    let r = &mut Rng::seeded(30);
+    let (m, _) = baked(r);
+    // At its own size, too small for a level of any distance, and a giant's, which keeps more of itself.
+    for scale in [1.0, 0.1, 6.0] {
+        let mut vertices = m.vertices.clone();
+        vertices.iter_mut().for_each(|v| v.position = v.position.map(|c| c * scale));
+        let levels = far::build(&vertices, &m.indices);
+        h.write_u64(levels.len() as u64);
+        for level in levels {
+            f(&mut h, level.error);
+            level.indices.iter().for_each(|&i| h.write_u64(i as u64));
+        }
+    }
+    for _ in 0..200 {
+        f(&mut h, far::allowed(r.range(0.0, 90.0), r.range(0.1, 2.0), r.range(100.0, 4000.0)));
+    }
+    h.finish()
 }
 
 /// Skinning, centres of rotation, clothes following the skin, and how well it all keeps its shape.
@@ -537,6 +595,56 @@ pub fn deformed() -> u64 {
             }
         }
         deform::poke_through(&m, &poses, how).into_iter().for_each(|x| f(&mut h, x));
+    }
+    h.finish()
+}
+
+/// A map to compress: noise, ramps, a colour and its neighbours, two colours, one, or one channel alone.
+fn blocky_map(r: &mut Rng, w: u32, t: u32, kind: u32) -> Vec<u8> {
+    if kind == 0 {
+        return image(r, w, t).rgba;
+    }
+    let p: [u32; 4] = std::array::from_fn(|_| r.below(256));
+    let q: [u32; 4] = std::array::from_fn(|_| r.below(256));
+    let mut out = Vec::new();
+    for y in 0..t {
+        for x in 0..w {
+            for c in 0..4u32 {
+                let (a, b) = (p[c as usize], q[c as usize]);
+                out.push(match kind {
+                    1 => (a + x * (b % 9) + y * (a % 7)) % 256,
+                    2 => (a + r.below(1 + b % 12)).min(255),
+                    3 => if (x * 3 + y * 2) % 11 < 5 { a } else { b },
+                    4 => a,
+                    _ => if c == b % 4 { (a + x * 5 + y * 3) % 256 } else { 128 },
+                } as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Maps compressed on the device that draws them, and what is not whole blocks given back.
+pub fn blocks() -> u64 {
+    let mut h = Fnv64::default();
+    let r = &mut Rng::seeded(31);
+    for (w, t) in [(4, 4), (8, 4), (12, 20), (64, 64), (16, 100), (128, 96), (6, 4), (5, 3)] {
+        for kind in 0..6 {
+            let maps = integra_model::Textures {
+                width: w,
+                height: t,
+                base_color: blocky_map(r, w, t, kind),
+                normal: blocky_map(r, w, t, (kind + 1) % 6),
+                orm: blocky_map(r, w, t, (kind + 3) % 6),
+            };
+            match integra_model::encode::compress(maps) {
+                Ok(blocks) => {
+                    assert!(blocks.valid());
+                    [blocks.base_color, blocks.normal, blocks.orm].iter().flatten().for_each(|level| h.write(level));
+                }
+                Err(back) => hash_maps(&mut h, &back),
+            }
+        }
     }
     h.finish()
 }

@@ -35,6 +35,10 @@
 //!   (rope, paper, cloth: not held to `PROUD`), and a soft part may `sway` in the wind (0..1:
 //!   how far, most at its foot or, lying level, its middle; [`Kit::swaying`]), which a client
 //!   draws from the same wind as its plants.
+//! - **Plants.** `plants`: what grows in it (a tree in a yard, a pine in its pot), each a plant
+//!   recipe of its own ([`crate::plants::Planted`]: `{"name": "maple", "plant": {…}, "seed": 3,
+//!   "at": [0, 0, 0], "yaw": 0, "scale": 1}`), its colours its own: it takes no slot. A client
+//!   draws them as it draws the wild's ([`Kit::plants`]).
 //! - **Levels.** `lods`: the distances, metres, up to which the near and the mid levels are
 //!   drawn; the far level beyond. `budget`: triangles at most at each level, which the game's
 //!   tests hold every kit to.
@@ -55,6 +59,7 @@ use crate::lathe::Lathe;
 use crate::lattice::Lattice;
 use crate::leaf::Leaf;
 use crate::loose::Loose;
+use crate::plants::{Planted, grown};
 use crate::plaster::Plaster;
 use crate::roof::Roof;
 use crate::rope::{Rope, Streamers};
@@ -245,7 +250,7 @@ impl Parts {
     }
 }
 
-fn one() -> f32 {
+pub(crate) fn one() -> f32 {
     1.0
 }
 fn every() -> [bool; 3] {
@@ -259,10 +264,14 @@ pub struct Recipe {
     pub name: String,
     #[serde(default, skip_serializing)]
     pub note: Option<String>,
+    #[serde(default)]
     pub slots: BTreeMap<String, Slot>,
     pub lods: [f32; 2],
     pub budget: [usize; 3],
+    #[serde(default)]
     pub parts: Vec<Part>,
+    #[serde(default)]
+    pub plants: Vec<Planted>,
 }
 
 /// A kit, checked: its slots in order (a vertex's material is its slot's index there).
@@ -286,14 +295,17 @@ impl Kit {
     pub fn from_json(text: &str) -> Result<Kit, String> {
         let recipe: Recipe = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let n = &recipe.name;
-        if recipe.slots.is_empty() || recipe.slots.len() > u16::MAX as usize {
-            return Err(format!("`{n}`: slots: at least one"));
+        if recipe.slots.len() > u16::MAX as usize {
+            return Err(format!("`{n}`: slots: at most {}", u16::MAX));
         }
         if !(recipe.lods[0] > 0.0 && recipe.lods[1] > recipe.lods[0]) {
             return Err(format!("`{n}`: lods: two distances, the second further"));
         }
-        if recipe.parts.is_empty() {
-            return Err(format!("`{n}`: parts: at least one"));
+        if recipe.parts.is_empty() && recipe.plants.is_empty() {
+            return Err(format!("`{n}`: at least one of parts and plants"));
+        }
+        for p in &recipe.plants {
+            p.check().map_err(|e| format!("`{n}`: plants: {e}"))?;
         }
         for (k, p) in recipe.parts.iter().enumerate() {
             let what = p.name.clone().unwrap_or_else(|| format!("parts[{k}]"));
@@ -346,6 +358,12 @@ impl Kit {
     /// `parts` says.
     pub fn build(&self, model: &dyn Fn(&str) -> Option<Mesh>, parts: Parts) -> Result<Lods, String> {
         Ok(self.assemble(model, &|p| parts.takes(p))?.0)
+    }
+
+    /// Its plants at its three levels, each level one part per shading: drawn with its other
+    /// meshes, as a client draws the plants of its wild.
+    pub fn plants(&self) -> [Vec<integra_props::Part>; 3] {
+        grown(&self.recipe.plants)
     }
 
     /// Whether any of its parts sways in the wind.
@@ -412,10 +430,26 @@ impl Kit {
         Ok((Lods(levels), sway))
     }
 
-    /// Whether `lods` keep to its budget; else which level is over and by how much.
+    /// Triangles at each level: `lods`, all its parts built, and its plants.
+    pub fn triangles(&self, lods: &Lods) -> [usize; 3] {
+        let plants = self.plants().map(|level| level.iter().map(integra_props::Part::triangles).sum::<usize>());
+        [0, 1, 2].map(|k| lods.0[k].triangles() + plants[k])
+    }
+
+    /// The box its near level fills: `lods`, all its parts built, and its plants.
+    pub fn bounds(&self, lods: &Lods) -> ([f32; 3], [f32; 3]) {
+        let [near, ..] = self.plants();
+        let leaves = near.iter().flat_map(|part| &part.vertices).map(|v| v.position);
+        (lods.0[0].vertices.iter().map(|v| v.position).chain(leaves))
+            .map(|p| (p, p))
+            .reduce(|(lo, hi), (p, _)| ([0, 1, 2].map(|k| lo[k].min(p[k])), [0, 1, 2].map(|k| hi[k].max(p[k]))))
+            .unwrap_or_default()
+    }
+
+    /// Whether `lods` and its plants keep to its budget; else which level is over and by how much.
     pub fn check_budget(&self, lods: &Lods) -> Result<(), String> {
-        for (k, mesh) in lods.0.iter().enumerate() {
-            let (have, may) = (mesh.triangles(), self.recipe.budget[k]);
+        for (k, have) in self.triangles(lods).into_iter().enumerate() {
+            let may = self.recipe.budget[k];
             if have > may {
                 let level = ["near", "mid", "far"][k];
                 return Err(format!("`{}`: {have} triangles at its {level} level, over its budget of {may}", self.recipe.name));

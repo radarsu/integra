@@ -1075,8 +1075,8 @@ fn stone_surface(in: MeshOut) -> Surface {
 
 // A tangent-space normal `t` (OpenGL's convention: +y up the image, which is -v in glTF's
 // coordinates) at `p` with coordinates `uv` on a surface whose normal is `n`, in world space: the
-// frame from the screen-space derivatives of `p` and `uv` (Schüler's cotangent frame), so no
-// vertex carries a tangent.
+// frame from the screen-space derivatives of `p` and `uv` (Schüler's cotangent frame, by the
+// sign of its determinant right on a screen whose y runs down), so no vertex carries a tangent.
 fn scan_normal_world(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, t: vec3<f32>) -> vec3<f32> {
     let dp1 = dpdx(p);
     let dp2 = dpdy(p);
@@ -1086,7 +1086,7 @@ fn scan_normal_world(n: vec3<f32>, p: vec3<f32>, uv: vec2<f32>, t: vec3<f32>) ->
     let dp1perp = cross(n, dp1);
     let tangent = dp2perp * duv1.x + dp1perp * duv2.x;
     let bitangent = dp2perp * duv1.y + dp1perp * duv2.y;
-    let scale = inverseSqrt(max(max(dot(tangent, tangent), dot(bitangent, bitangent)), 1e-20));
+    let scale = sign(dot(dp1, dp2perp)) * inverseSqrt(max(max(dot(tangent, tangent), dot(bitangent, bitangent)), 1e-20));
     return normalize(tangent * scale * t.x - bitangent * scale * t.y + n * t.z);
 }
 
@@ -1106,13 +1106,25 @@ fn hot_rock(base: vec3<f32>, glow: f32) -> vec3<f32> {
 @fragment
 fn fs_textured(in: MeshOut) -> @location(0) vec4<f32> {
     let geometric = normalize(in.normal);
-    let uv = in.params.xy;
-    // Sampled before any discard: derivatives need every fragment of the quad.
-    let base = textureSampleBias(scan_base, scan_sampler, uv, view.wind.w).rgb * in.color;
-    let t = textureSampleBias(scan_normal, scan_sampler, uv, view.wind.w).xyz * 2.0 - 1.0;
+    let scan = scan_texel(in.params.xy, in.world);
+    let n = scan_normal_world(geometric, in.world, in.params.xy, scan.n);
+    return scan_shaded(in, geometric, scan.base * in.color, n, scan.orm);
+}
+
+// A scan's maps at `uv`, and what goes on below their texels: before any discard (its derivatives).
+struct ScanTexel {
+    base: vec3<f32>,
+    n: vec3<f32>,
+    orm: vec3<f32>,
+};
+
+fn scan_texel(uv: vec2<f32>, world: vec3<f32>) -> ScanTexel {
+    let n = mapped_normal(textureSampleBias(scan_normal, scan_sampler, uv, view.wind.w));
     let orm = textureSampleBias(scan_orm, scan_sampler, uv, view.wind.w).rgb;
-    let n = scan_normal_world(geometric, in.world, uv, t);
-    return scan_shaded(in, geometric, base, n, orm);
+    let size = vec2<f32>(textureDimensions(scan_base, 0));
+    let finer = finer_than_map(uv * size, map_laid(uv, size, world), n, orm.g, finer_relief(orm.g, orm.b, 0.0));
+    let base = textureSampleBias(scan_base, scan_sampler, uv, view.wind.w).rgb * finer.tone;
+    return ScanTexel(base, finer.n, vec3<f32>(orm.r, finer.roughness, orm.b));
 }
 
 // A scan's surface lit: its tinted base colour, world normal and ORM at the fragment `in`, its
@@ -1145,18 +1157,16 @@ fn fs_layered(in: MeshOut, @location(10) layer_uv: vec2<f32>) -> @location(0) ve
     let geometric = normalize(in.normal);
     let uv = in.params.xy;
     // Sampled before any discard: derivatives need every fragment of the quad.
-    let base = textureSampleBias(scan_base, scan_sampler, uv, view.wind.w).rgb;
-    let t = textureSampleBias(scan_normal, scan_sampler, uv, view.wind.w).xyz * 2.0 - 1.0;
-    let orm = textureSampleBias(scan_orm, scan_sampler, uv, view.wind.w).rgb;
+    let scan = scan_texel(uv, in.world);
     let over = textureSampleBias(layer_base, scan_sampler, layer_uv, view.wind.w);
-    let over_t = textureSampleBias(layer_normal, scan_sampler, layer_uv, view.wind.w).xyz * 2.0 - 1.0;
+    let over_t = mapped_normal(textureSampleBias(layer_normal, scan_sampler, layer_uv, view.wind.w));
     let over_orm = textureSampleBias(layer_orm, scan_sampler, layer_uv, view.wind.w).rgb;
     // The two sets of coordinates may run (and turn) independently: each normal is resolved in
     // its own frame before they are blended.
-    let n = scan_normal_world(geometric, in.world, uv, t);
+    let n = scan_normal_world(geometric, in.world, uv, scan.n);
     let over_n = scan_normal_world(geometric, in.world, layer_uv, over_t);
     let a = over.a;
-    return scan_shaded(in, geometric, mix(base, over.rgb, a) * in.color, normalize(mix(n, over_n, a)), mix(orm, over_orm, a));
+    return scan_shaded(in, geometric, mix(scan.base, over.rgb, a) * in.color, normalize(mix(n, over_n, a)), mix(scan.orm, over_orm, a));
 }
 
 // ---- foliage --------------------------------------------------------------------------------
@@ -1196,12 +1206,11 @@ fn card_facing(world: vec3<f32>, params: vec3<f32>) -> f32 {
 // from the eye to it (and of the eye), all from three and a half on. A camera brushing past
 // a tree, or set down in its crown by a wall beside you, would otherwise see nothing but the
 // leaves in front of its lens (a dark screen of needles). Blades (grass, reeds: low and seen
-// through) are cleared only in a cone that narrows from that at the lens to a little round the
-// subject: a third-person camera's subject stands over the figure, so a clearing as wide there
-// takes in every tuft round the figure's feet, and running, they faded in and out as the camera
-// followed.
+// through) and a tended plant's cards (`Pattern::TENDED`: a yard's tree is no larger than the
+// clearing) are cleared only in a cone that narrows to a little round the subject, or every tuft
+// and pot a figure passes would fade out and in as the camera follows it.
 const CLEAR_AT_EYE: vec2<f32> = vec2<f32>(2.0, 3.5);
-const BLADES_CLEAR_AT_SUBJECT: vec2<f32> = vec2<f32>(0.8, 1.3);
+const NARROW_AT_SUBJECT: vec2<f32> = vec2<f32>(0.8, 1.3);
 fn clear_view(world: vec3<f32>, params: vec3<f32>) -> f32 {
     if (view.subject.w < 0.5) {
         return 1.0;
@@ -1209,7 +1218,8 @@ fn clear_view(world: vec3<f32>, params: vec3<f32>) -> f32 {
     let eye = view.eye.xyz;
     let line = view.subject.xyz - eye;
     let t = clamp(dot(world - eye, line) / max(dot(line, line), 1e-6), 0.0, 1.0);
-    let clear = select(CLEAR_AT_EYE, mix(CLEAR_AT_EYE, BLADES_CLEAR_AT_SUBJECT, t), params.z > 1.5);
+    let narrow = params.z > 1.5 || fract(params.z) > 0.1;
+    let clear = select(CLEAR_AT_EYE, mix(CLEAR_AT_EYE, NARROW_AT_SUBJECT, t), narrow);
     return smoothstep(clear.x, clear.y, distance(world, eye + line * t));
 }
 

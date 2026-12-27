@@ -62,10 +62,10 @@ fn report(recipe: &Path, baked: &Baked, bake_ms: f64) -> Value {
             .collect::<serde_json::Map<_, _>>(),
         "materials": baked.materials.iter().map(|m| m.name.clone()).collect::<Vec<_>>(),
         "culled_triangles": baked.report.culled,
-        "far": baked.far.as_ref().map(|f| json!({
-            "triangles": f.indices.len() / 3,
-            "error_mm": (f.error as f64 * 10_000.0).round() / 10.0,
-        })),
+        "levels": baked.levels.iter().map(|level| json!({
+            "triangles": level.indices.len() / 3,
+            "error_mm": (level.error as f64 * 10_000.0).round() / 10.0,
+        })).collect::<Vec<_>>(),
         "hair_cards": baked.report.hair_cards,
         "cloth": baked.cloth.as_ref().map(|c| json!({
             "pieces": c.pieces.iter().map(|p| json!({ "name": p.name, "particles": p.end - p.start }))
@@ -568,12 +568,12 @@ pub enum Fit {
 /// Which of a model's levels of detail a turnaround draws (`integra_model::far`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Level {
-    /// The one the renderer picks by its size on screen (the far level where that strays under
-    /// half a pixel).
+    /// The one the renderer picks by its size on screen (the coarsest that strays under half a
+    /// pixel).
     Auto,
     /// Its full mesh, however small.
     Full,
-    /// Its far level (its recipe's `far`), however close: to look at it.
+    /// Its coarsest level, however close: to look at it.
     Far,
 }
 
@@ -620,12 +620,12 @@ pub fn turnaround(
         }
         Some(path) => packed(path, &renderer)?,
     };
-    match (level, &mut baked.far) {
+    match (level, baked.levels.last_mut()) {
         (Level::Auto, _) => {}
-        (Level::Full, far) => *far = None,
-        // Straying nothing, it stands in for the full mesh at any distance.
-        (Level::Far, Some(far)) => far.error = 0.0,
-        (Level::Far, None) => return Err(format!("{}: no far level (`far` in its recipe)", recipe.display())),
+        (Level::Full, _) => baked.levels.clear(),
+        // Straying nothing, it is drawn at any distance.
+        (Level::Far, Some(coarsest)) => coarsest.error = 0.0,
+        (Level::Far, None) => return Err(format!("{}: too few triangles for levels of detail", recipe.display())),
     }
     let tints: Vec<(String, [f32; 3])> = tint
         .iter()
@@ -676,8 +676,6 @@ pub fn turnaround(
 /// A packed asset as a client has it: its model, its maps as the renderer takes them (block
 /// compressed where the adapter samples the format, else decoded on the CPU), and which.
 fn packed(path: &Path, renderer: &Renderer) -> Result<(Baked, f64, integra_render::Prepared, String), String> {
-    use integra_model::tiers::BlockFormat;
-    use integra_render::{Compressed, CompressedSurface};
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut decoded = integra_model::asset::decode(&bytes)?;
     let blocks = decoded.blocks.take();
@@ -687,14 +685,9 @@ fn packed(path: &Path, renderer: &Renderer) -> Result<(Baked, f64, integra_rende
         let size = baked.textures.as_ref().map_or(0, |t| t.width.max(t.height));
         return Ok((baked, 0.0, prepared, format!("rgba8 {size}")));
     };
-    let format = match blocks.format {
-        BlockFormat::Bc7 => Compressed::Bc7,
-        BlockFormat::Astc4x4 => Compressed::Astc4x4,
-    };
     let what = format!("{} {}", blocks.format.name(), blocks.width.max(blocks.height));
-    if renderer.compressed_formats().contains(&format) {
-        let integra_model::tiers::Blocks { width, height, base_color, normal, orm, .. } = blocks;
-        prepared.compressed = Some(CompressedSurface { format, width, height, base_color, normal, orm });
+    if renderer.compressed_formats().contains(&blocks.format) {
+        prepared.compressed = Some(blocks);
         prepared.surface = None;
         Ok((baked, 0.0, prepared, format!("{what}, sampled compressed")))
     } else {

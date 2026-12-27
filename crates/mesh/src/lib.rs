@@ -2,3 +2,4 @@
 //! plants and rocks, `integra-model`'s bakes): pure Rust, deterministic on every target.
 
 pub mod order;
+pub mod tangents;

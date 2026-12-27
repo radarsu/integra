@@ -119,6 +119,8 @@ mod retained;
 mod upload;
 mod weld;
 
+pub use upload::with_blade_partners;
+
 pub(crate) use chunks::{Page, multi_draw_features};
 pub use lods::{LOD_BAND, Level, Lods, MAX_LEVELS};
 
@@ -178,7 +180,8 @@ pub enum Shading {
     /// coordinates, 0..1 across and along (with a whole-number offset per card, which picks one of
     /// its pattern's 16 leaf arrangements, baked for the shadows: leaf_cards.rs), `params[2]` the
     /// pattern: 0 broad leaves on a twig, 1 needles, 2 one tapering
-    /// blade (reeds, grass). Normals should point out of the crown (not along the card), so a
+    /// blade (reeds, grass); a quarter more marks a tended plant's (a yard's tree, a potted pine), which
+    /// give way to the camera's subject only as near it as blades do. Normals should point out of the crown (not along the card), so a
     /// crown shades as one volume; light through the leaves is added where the sun is behind
     /// them. A blade card is two vertices across per row (the same `params[1]`, `params[0]` one
     /// apart): it is drawn at least about a pixel wide from any side, fainter by as much, as

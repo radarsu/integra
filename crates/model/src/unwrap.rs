@@ -34,6 +34,29 @@ pub struct Chart {
     pub size: [u32; 2],
 }
 
+impl Chart {
+    /// The tangent a vertex of normal `n` has in it: its `u` laid square to the normal, unit.
+    pub fn tangent(&self, n: V3) -> V3 {
+        let t = (self.u - n * self.u.dot(n)).normalize();
+        if t == V3::ZERO { n.cross(V3::X).normalize() } else { t }
+    }
+
+    /// Direction `v` at `bary` of a triangle whose corners have `normals`, as its normal map holds
+    /// it: in the frame the renderer rebuilds there, the corners' normals and tangents interpolated
+    /// (not made unit or square again), the bitangent their cross product (w = 1). What the renderer
+    /// multiplies by, this divides by.
+    pub fn local(&self, normals: [V3; 3], bary: [f32; 3], v: V3) -> V3 {
+        let across = |of: [V3; 3]| of.into_iter().zip(bary).fold(V3::ZERO, |sum, (d, b)| sum + d * b);
+        let (n, t) = (across(normals), across(normals.map(|n| self.tangent(n))));
+        let b = n.cross(t);
+        let volume = t.dot(b.cross(n));
+        if volume.abs() < 1e-9 {
+            return V3::Z;
+        }
+        V3::new(v.dot(b.cross(n)), v.dot(n.cross(t)), v.dot(t.cross(b))) * (1.0 / volume)
+    }
+}
+
 /// The result: charts, the split vertices (original vertex, chart, texel position within the
 /// chart) and the triangles re-indexed onto them (same order as given).
 #[derive(Clone, Debug, PartialEq)]

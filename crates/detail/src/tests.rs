@@ -598,3 +598,46 @@ fn no_face_parts_from_its_neighbour_by_a_hair() {
     }
     assert!(cracked.is_empty(), "cracks: {cracked:?}");
 }
+
+#[test]
+fn a_kit_s_plants_are_grown_as_the_wild_s_and_stand_where_it_says() {
+    use integra_props::{Pattern, Shading};
+    let sapling = |at: &str| {
+        format!(
+            r##"{{"name": "sapling", "seed": 3, "at": {at}, "scale": 0.5, "plant": {{
+            "height": [2, 2], "trunk": {{"radius": 0.1, "colors": ["#55504a"]}},
+            "branches": [{{"count": [6, 6], "from": 0.4, "angle": [40, 60], "length": [1, 1]}}],
+            "leaves": {{"pattern": "broad", "size": [0.3, 0.3], "density": 12, "angle": [20, 60], "colors": ["#a8321e"]}}}}}}"##
+        )
+    };
+    let kit = |plants: &str, budget: &str| {
+        crate::Kit::from_json(&format!(r#"{{"name": "yard", "lods": [10, 30], "budget": {budget}, "plants": [{plants}]}}"#))
+    };
+    // A kit may be its plants alone, but not nothing; a plant that cannot be built is refused.
+    assert!(kit("", "[1, 1, 1]").expect_err("empty").contains("parts and plants"));
+    let bare = sapling("[0, 0, 0]").replace(r##"["#a8321e"]"##, "[]");
+    assert!(kit(&bare, "[1, 1, 1]").expect_err("no colour").contains("leaves.colors"));
+
+    let one = kit(&sapling("[4, 1, 0]"), "[9000, 9000, 9000]").expect("reads");
+    let levels = one.plants();
+    for level in &levels {
+        // Bark and leaves each a part of their own, the leaves' cards marked as a tended plant's.
+        let shadings: Vec<Shading> = level.iter().map(|p| p.shading).collect();
+        assert_eq!(shadings, [Shading::Bark, Shading::Foliage]);
+        let marked = Pattern::Broad.code() + Pattern::TENDED;
+        assert!(level[1].vertices.iter().all(|v| v.params[2] == marked));
+    }
+    let lods = one.build(&|_| None, crate::Parts::All).expect("builds");
+    let triangles = one.triangles(&lods);
+    assert!(triangles[0] > triangles[1] && triangles[1] > triangles[2] && triangles[2] > 0, "{triangles:?}");
+    // Half as large as its recipe, its foot at the place it was given.
+    let (lo, hi) = one.bounds(&lods);
+    assert!((0.9..1.0).contains(&lo[1]) && hi[1] > 1.8 && hi[1] < 2.8, "{lo:?} to {hi:?}");
+    assert!(lo[0] > 3.0 && hi[0] < 5.0, "{lo:?} to {hi:?}");
+    // They count against its budget, and two plants of one kind are one part a shading.
+    let tight = format!("[{}, 9000, 9000]", triangles[0] - 1);
+    assert!(kit(&sapling("[4, 1, 0]"), &tight).expect("reads").check_budget(&lods).is_err());
+    let two = kit(&format!("{}, {}", sapling("[0, 0, 0]"), sapling("[4, 1, 0]")), "[1, 1, 1]").expect("reads");
+    assert_eq!(two.triangles(&lods), triangles.map(|n| 2 * n));
+    assert!(two.plants().iter().all(|level| level.len() == 2));
+}

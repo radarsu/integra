@@ -35,5 +35,7 @@ const TEXTURED: u32 = 65536u;
 // so a recoloured material (a player's tint) keeps its detail.
 const DETAIL: u32 = 262144u;
 const DETAIL_RANGE: f32 = 4.0;
+// With TEXTURED: a surface with a grain (`integra_model::bake::FINE`): its relief goes on below the texel.
+const FINE: u32 = 1048576u;
 // A cloth vertex: with params.y set, already posed in model space by the cloth simulation.
 const CLOTH: u32 = 524288u;

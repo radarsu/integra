@@ -54,7 +54,7 @@ impl Renderer {
     pub fn upload_surface_maps(&mut self, prepared: &Prepared) -> Option<SurfaceMapsId> {
         let device = &self.device;
         let compressed =
-            prepared.compressed.as_ref().filter(|c| device.features().contains(c.format.feature()) && c.valid());
+            (prepared.compressed.as_ref()).filter(|c| device.features().contains(crate::models::block_feature(c.format)) && c.valid());
         let views: [wgpu::TextureView; 3] = match compressed {
             Some(c) => crate::models::upload_compressed(device, &self.queue, c, self.settings.texture_size),
             None => {

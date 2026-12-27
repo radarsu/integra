@@ -43,7 +43,7 @@ mod surface;
 #[path = "../../../../crates/model/src/weights.rs"]
 mod weights;
 
-const PARTS: [(&str, fn() -> u64); 20] = [
+const PARTS: [(&str, fn() -> u64); 22] = [
     ("math", maths::hash),
     ("deflate", codecs::deflate),
     ("png", codecs::png),
@@ -59,6 +59,8 @@ const PARTS: [(&str, fn() -> u64); 20] = [
     ("grained", forms::grained),
     ("deformed", forms::deformed),
     ("mips", forms::mips),
+    ("blocks", forms::blocks),
+    ("levels", forms::levels),
     ("decals", codecs::decals),
     ("asset", assets::hash),
     ("gltf", bakes::gltf),

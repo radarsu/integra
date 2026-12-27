@@ -1,0 +1,211 @@
+/// The tangent frame a normal map is read in: the one it was baked in, or its relief leans the wrong way.
+///
+/// A tangent-space normal map means nothing by itself: its texels are directions in a frame the baker made at every
+/// point of the low mesh, and only a renderer making the very same frame gets the high mesh's normals back. The
+/// industry's one frame is MikkTSpace's (Mikkelsen 2008: what Blender, Substance and xNormal bake in and glTF asks for),
+/// so [[tangents]] makes that one:
+///
+/// - **The convention is glTF's.** Coordinates run down the image (`v` = 0 is its top), a normal map's green up it. The
+///   tangent points along +u; the bitangent, `w · normal × tangent`, *up the image*, along -v. Where the mapping mirrors
+///   the image, `w` says so.
+/// - **A corner's tangent is its smooth group's**: the triangles round a point joined by shared edges and mapped the same
+///   way round, each one's direction laid in the plane of the vertex's normal, made unit, and weighed by the angle it
+///   fills there. So how a surface is cut into triangles, or how densely its image is laid on it, does not turn its frame.
+/// - **Where a mapping mirrors, a vertex is two.** Both sides of a mirrored island may name one vertex (same place, same
+///   coordinates), whose two frames have no mean: it is split, the copies after the mesh's own vertices
+///   ([[Tangents.copies]]).
+///
+/// A pixel's frame is the vertices' interpolated and *not* made unit or square again, the bitangent their cross product:
+/// what a baker divides by is what a shader must multiply by (the renderer's `model.wgsl`, and `ig.model`'s own texel
+/// bake).
+namespace ig.mesh
+
+/// A mesh's tangents, and the vertices it had to add for them.
+@derive(Eq, Show)
+pub struct Tangents {
+    /// Per vertex, the added ones after the mesh's own: the unit tangent and the bitangent's sign. Of a vertex no
+    /// triangle maps, any direction square to its normal.
+    pub tangents: Vec<ig.math.Vec4> = []
+    /// Per vertex added, the one it is a copy of.
+    pub copies: Vec<u32> = []
+}
+
+/// What of a mesh its tangents come from.
+pub struct Mapped {
+    /// The surface the tangents lie on, and its unit normals.
+    pub positions: [ig.math.Vec3]
+    pub normals: [ig.math.Vec3]
+    /// Texture coordinates, `v` down the image.
+    pub uvs: [ig.math.Vec2]
+    /// The mesh as it is asked which of its vertices are one point: its positions and, if it has any of its own, normals;
+    /// a morphed mesh's at rest, so that whatever its morphs do the same vertices are split.
+    pub rest: [ig.math.Vec3]
+    pub rest_normals: Option<[ig.math.Vec3]>
+}
+
+/// How a triangle's image lies on it.
+@derive(Copy)
+priv struct Laid {
+    /// The way +u runs over it (not unit).
+    along: ig.math.Vec3
+    /// Whether it shows the image mirrored (seen from outside).
+    mirrored: bool
+}
+
+/// A frame a vertex has: its smooth group's, and the vertex that has it.
+@derive(Copy)
+priv struct Framed { group: u32, vertex: u32 }
+
+/// The tangents of `triangles` over `mesh`; a triangle naming a vertex that is two is pointed at its own copy.
+pub fn tangents(mesh: Mapped, mut triangles: [ig.math.Triangle]) -> Tangents {
+    let vertices = mesh.positions.len
+    let count = triangles.len
+    let faces: Vec<Option<Laid>> = Vec.with_capacity(count)
+    for t in triangles { faces.push(laid(mesh, t)) }
+    let groups = smooth_groups(triangles, faces, points_of(mesh))
+    let sums: Vec<ig.math.Vec3> = Vec.filled(count * 3, ig.math.Vec3.ZERO)
+    for t in 0..count {
+        let .Some(face) = faces[t] else { continue }
+        for k in 0u64..3 {
+            let v = corner(triangles[t], k).to_u64()
+            let n = mesh.normals[v]
+            let at = mesh.positions[v]
+            let next = laid_flat(mesh.positions[corner(triangles[t], (k + 1) % 3).to_u64()].sub(at), n)
+            let other = laid_flat(mesh.positions[corner(triangles[t], (k + 2) % 3).to_u64()].sub(at), n)
+            let angle = ig.math.acos(next.dot(other).clamp(-1.0, 1.0))
+            let group = root_of(mut groups, t * 3 + k)
+            sums[group] = sums[group].add(laid_flat(face.along, n).scale(angle))
+        }
+    }
+
+    let out = Tangents { tangents: Vec.filled(vertices, ig.math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }) }
+    let had: Vec<Vec<Framed>> = Vec.from_fn(vertices, { _ => [] })
+    for t in 0..count {
+        let .Some(face) = faces[t] else { continue }
+        let own: [u32; 3] = [0; 3]
+        for k in 0u64..3 {
+            let v = corner(triangles[t], k)
+            let group = root_of(mut groups, t * 3 + k)
+            own[k] = framed(mut out, mut had[v.to_u64()], v, group.to_u32()) {
+                let sum = sums[group].normalize_or_zero()
+                let along = if sum == ig.math.Vec3.ZERO { mesh.normals[v.to_u64()].perpendicular() } else { sum }
+                ig.math.Vec4 { x: along.x, y: along.y, z: along.z, w: if face.mirrored { -1.0 } else { 1.0 } }
+            }
+        }
+        triangles[t] = ig.math.Triangle { a: own[0], b: own[1], c: own[2] }
+    }
+    for v in 0..vertices {
+        if !had[v].is_empty() { continue }
+        let any = mesh.normals[v].perpendicular()
+        out.tangents[v] = ig.math.Vec4 { x: any.x, y: any.y, z: any.z, w: 1.0 }
+    }
+    out
+}
+
+/// The vertex that has `v`'s frame in `group`: `v` itself for the first of its groups, a copy of it for each other.
+priv fn framed(mut out: Tangents, mut had: Vec<Framed>, v: u32, group: u32, tangent: () -> ig.math.Vec4) -> u32 {
+    for f in had { if f.group == group { return f.vertex } }
+    let vertex = v
+    if had.is_empty() {
+        out.tangents[v.to_u64()] = tangent()
+    } else {
+        vertex = out.tangents.len().to_u32()
+        out.copies.push(v)
+        out.tangents.push(tangent())
+    }
+    had.push(Framed { group, vertex })
+    vertex
+}
+
+@inline(always)
+priv fn corner(t: ig.math.Triangle, k: u64) -> u32 { match k { 0 => t.a, 1 => t.b, _ => t.c } }
+
+/// `d` laid in the plane of the normal `n`, unit.
+@inline(always)
+priv fn laid_flat(d: ig.math.Vec3, n: ig.math.Vec3) -> ig.math.Vec3 { d.sub(n.scale(n.dot(d))).normalize_or_zero() }
+
+/// How the image lies on a triangle: none where it has no area on it, or the triangle has none itself, as it turns no
+/// frame.
+priv fn laid(mesh: Mapped, t: ig.math.Triangle) -> Option<Laid> {
+    let a = mesh.positions[t.a.to_u64()]
+    let e1 = mesh.positions[t.b.to_u64()].sub(a)
+    let e2 = mesh.positions[t.c.to_u64()].sub(a)
+    let p = mesh.uvs[t.a.to_u64()]
+    let d1 = mesh.uvs[t.b.to_u64()].sub(p)
+    let d2 = mesh.uvs[t.c.to_u64()].sub(p)
+    let area = d1.x * d2.y - d2.x * d1.y
+    if area == 0.0 || e1.cross(e2).length() == 0.0 { return .None }
+    // Counter-clockwise outside is counter-clockwise in an image whose v runs up, which is clockwise (a negative area) in
+    // one whose v runs down.
+    let mirrored = area > 0.0
+    let along = e1.scale(d2.y).sub(e2.scale(d1.y))
+    .Some(Laid { along: if mirrored { along } else { along.neg() }, mirrored })
+}
+
+/// What makes two vertices one point of their surface.
+@derive(Copy, Eq, Hash)
+priv struct PointKey { at: ig.math.WeldKey, normal: [i32; 3], uv: [i32; 2] }
+
+/// Per vertex, the first of those that are its point of its surface: same place at rest, same normal, same coordinates.
+priv fn points_of(mesh: Mapped) -> Vec<u32> {
+    let first: Map<PointKey, u32> = Map.new()
+    let out: Vec<u32> = Vec.with_capacity(mesh.rest.len)
+    for i in 0..mesh.rest.len {
+        let normal: [i32; 3] = [0; 3]
+        if mesh.rest_normals is .Some(normals) {
+            let n = normals[i]
+            normal = [(n.x * 1024.0).round().to_i32(), (n.y * 1024.0).round().to_i32(), (n.z * 1024.0).round().to_i32()]
+        }
+        let uv = mesh.uvs[i]
+        let key = PointKey {
+            at: ig.math.weld_key(mesh.rest[i]), normal
+            uv: [(uv.x * 65536.0).round().to_i32(), (uv.y * 65536.0).round().to_i32()]
+        }
+        if first.lookup(key) is .Some(known) {
+            out.push(known)
+        } else {
+            first.insert(key, i.to_u32())
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// Triangles' corners joined into smooth groups (a union-find): two triangles mapped the same way round that share an
+/// edge (each running along it its own way) share the frame at both its ends.
+priv fn smooth_groups(triangles: [ig.math.Triangle], faces: [Option<Laid>], point: [u32]) -> Vec<u64> {
+    let groups: Vec<u64> = Vec.from_fn(triangles.len * 3, { i => i })
+    let edges: Map<(u32, u32, bool), u64> = Map.new()
+    for t in 0..triangles.len {
+        let .Some(face) = faces[t] else { continue }
+        for k in 0u64..3 {
+            let from = point[corner(triangles[t], k).to_u64()]
+            let to = point[corner(triangles[t], (k + 1) % 3).to_u64()]
+            if edges.remove((to, from, face.mirrored)) is .Some(other) {
+                let o = other / 3 * 3
+                let e = other % 3
+                join(mut groups, t * 3 + k, o + (e + 1) % 3)
+                join(mut groups, t * 3 + (k + 1) % 3, o + e)
+            } else {
+                edges.insert((from, to, face.mirrored), t * 3 + k)
+            }
+        }
+    }
+    groups
+}
+
+/// The corner a group is known by.
+priv fn root_of(mut groups: Vec<u64>, corner: u64) -> u64 {
+    let at = corner
+    while groups[at] != at {
+        groups[at] = groups[groups[at]]
+        at = groups[at]
+    }
+    at
+}
+
+priv fn join(mut groups: Vec<u64>, a: u64, b: u64) {
+    let from = root_of(mut groups, a)
+    let to = root_of(mut groups, b)
+    groups[std.num.max(from, to)] = std.num.min(from, to)
+}

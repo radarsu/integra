@@ -44,13 +44,25 @@ fn hash_mesh(m: &Mesh, h: &mut Fnv64) {
 
 fn hash_lods(lods: &Lods, h: &mut Fnv64) { for m in &lods.0 { hash_mesh(m, h) } }
 
+/// A kit's plants (a kit without any adds nothing).
+fn hash_plants(kit: &Kit, h: &mut Fnv64) {
+    for part in kit.plants().iter().flatten() {
+        h.write_u64(part.shading as u64);
+        for v in &part.vertices {
+            let floats = v.position.into_iter().chain(v.normal).chain(v.color).chain([v.occlusion, v.sway]).chain(v.params);
+            for x in floats { h.write_u64((x + 0.0).to_bits() as u64) }
+        }
+        for &i in &part.indices { h.write_u64(i as u64) }
+    }
+}
+
 fn alone(shape: Shape) -> Kit {
     let preview = Preview { color: "#808080".into(), pattern: integra_kernel::Pattern::Plain, scale: 1.0, roughness: 1.0, emissive: 0.0 };
     let part = Part {
         name: None, note: None, slot: "a".into(), shape, at: [0.0; 3], yaw: 0.0, scale: 1.0, repeat: None, levels: [true; 3], soft: false, sway: 0.0,
     };
     let recipe = Recipe {
-        name: "alone".into(), note: None, slots: BTreeMap::from([("a".into(), Slot { note: None, preview })]), lods: [1.0, 2.0], budget: [0; 3], parts: vec![part],
+        name: "alone".into(), note: None, slots: BTreeMap::from([("a".into(), Slot { note: None, preview })]), lods: [1.0, 2.0], budget: [0; 3], parts: vec![part], plants: vec![],
     };
     Kit { recipe, slots: vec!["a".into()] }
 }
@@ -117,6 +129,7 @@ fn main() {
             let (lods, sway) = kit.swaying(&model).unwrap();
             hash_lods(&lods, &mut h);
             for w in sway.iter().flatten() { h.write_u64((w + 0.0).to_bits() as u64) }
+            hash_plants(&kit, &mut h);
             let key = path.split("/kits/").nth(1).unwrap().strip_suffix(".json").unwrap();
             println!("{} {} {}", key.split('/').next().unwrap(), key.split('/').nth(1).unwrap(), h.finish());
         }

@@ -1,7 +1,13 @@
 //! Every shader module as assembled: a hash per tier and variant of `examples/wgsl.rs`, and the bytes of all
 //! 3072 variants of a tier.
 use super::H;
-use crate::{CloudDetail, EffectDetail, Tier, Variant, shaders};
+use crate::{CloudDetail, EffectDetail, Tier, Variant};
+
+/// The modules `render/shaders` has; the Rust's ribbon trails are not in it yet.
+fn shaders(tier: Tier, variant: Variant) -> Vec<(&'static str, String)> {
+    crate::shaders(tier, variant).into_iter().filter(|(label, _)| !label.starts_with("trails")).collect()
+}
+
 pub fn run() {
     let full = Variant::FULL;
     let plain = Variant { flat: false, clouds: CloudDetail::Off, shadows: false, ao: false, shelter: false, lens: false, effects: EffectDetail::Low, skin: false, packed: false, soft: false, screen: false };

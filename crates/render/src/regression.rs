@@ -14,6 +14,7 @@ mod materials;
 mod meshes;
 mod occlusion;
 mod passes;
+mod relief;
 mod restore;
 mod settings;
 mod shadows;

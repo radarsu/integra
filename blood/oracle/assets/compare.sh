@@ -34,7 +34,9 @@ for side in rust blood; do
     cp "$here/ui/fixtures/"*.json "$work/$side/web/" 2> /dev/null || cp "$here/README.md" "$work/$side/web/"
     (
         time "$program" model pack "${paths[@]}" --root "$data" --out "$work/$side/models"
-        "$program" model pack "$data/props/models/debris/shard.json" --root "$data" --out "$work/$side/written" --as-written
+        # One without maps, and one with maps of several tiers.
+        "$program" model pack "$data"/props/models/debris/shard.json "$data"/characters/looks/duelist/kiri-topknot.json \
+            --root "$data" --out "$work/$side/written" --as-written
         "$program" sound pack "$work/scroll" --out "$work/$side/sounds"
         "$program" web precompress "$work/$side/web/"*
     ) > "$work/$side.json" 2> "$work/$side.time" || { cat "$work/$side.json" "$work/$side.time"; exit 1; }

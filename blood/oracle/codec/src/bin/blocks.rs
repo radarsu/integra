@@ -3,8 +3,9 @@
 //!
 //!     blocks <verb> <in> <out> [width height]
 //!
-//! `bc7-basic`, `bc7-slow`, `astc-color` and `astc-linear` read raw RGBA behind a 4+4 byte width and
-//! height; `unbc7`, `unastc-color` and `unastc-linear` read blocks and need the size named.
+//! `bc7-basic`, `bc7-slow`, `bc5` (red and green alone), `astc-color` and `astc-linear` read raw RGBA behind a
+//! 4+4 byte width and height; `unbc7`, `unbc5`, `unastc-color` and `unastc-linear` read blocks and need the size
+//! named.
 //! `psnr` reads two raw images and prints the error of all four channels and of the colour alone.
 
 use ctt_astcenc::{Context, Flags, Preset, Profile, Swizzle, bindings};
@@ -24,6 +25,11 @@ fn main() {
             };
             intel_tex_2::bc7::compress_blocks(&settings, &surface)
         }
+        "bc5" => {
+            let (width, height) = (side(0), side(4));
+            let two: Vec<u8> = data[8..].as_chunks::<4>().0.iter().flat_map(|t| [t[0], t[1]]).collect();
+            intel_tex_2::bc5::compress_blocks(&intel_tex_2::RgSurface { data: &two, width, height, stride: width * 2 })
+        }
         "astc-color" | "astc-linear" => {
             let (width, height) = (side(0), side(4));
             let mut context = context(verb == "astc-color", Preset::Medium, Flags::USE_DECODE_UNORM8);
@@ -33,10 +39,11 @@ fn main() {
             context.compress(&mut image(width, height, &mut plane), Swizzle::IDENTITY, &mut out).unwrap();
             out
         }
-        "unbc7" => {
+        "unbc7" | "unbc5" => {
             let (width, height) = (args[4].parse::<u32>().unwrap(), args[5].parse::<u32>().unwrap());
             let mut pixels = vec![0u32; (width * height) as usize];
-            texture2ddecoder::decode_bc7(&data, width as usize, height as usize, &mut pixels).unwrap();
+            let decode = if verb == "unbc5" { texture2ddecoder::decode_bc5 } else { texture2ddecoder::decode_bc7 };
+            decode(&data, width as usize, height as usize, &mut pixels).unwrap();
             let rgba = pixels.iter().flat_map(|p| {
                 let [b, g, r, a] = p.to_le_bytes();
                 [r, g, b, a]

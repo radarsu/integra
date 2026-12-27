@@ -18,14 +18,16 @@ use std::collections::HashMap;
 
 use integra_math::color::{linear_to_srgb8, srgb8_to_linear};
 use integra_math::vec;
+use integra_mesh::tangents::{Mapped, tangents};
 
-use crate::bake::{NO_DECAL, TEXTURED, Vertex, decal_at, quantise_weights};
+use crate::bake::{FINE, NO_DECAL, TEXTURED, Vertex, decal_at, quantise_weights};
 use crate::deform::{SkinPoint, centres_of_rotation};
 use crate::gltf::Image;
 use crate::math::V3;
 use crate::recipe::{Material, MeshInstance, Model};
 use crate::sdf::Field;
 use crate::texture::{Region, rasterise};
+use crate::tiers::Texels;
 
 /// What the meshes add to a bake.
 pub(crate) struct Imported {
@@ -54,11 +56,16 @@ pub(crate) struct Imported {
 struct W {
     p: V3,
     n: V3,
+    /// The tangent its normal map is read along, and the bitangent's sign.
+    t: V3,
+    sign: f32,
     uv: [f32; 2],
     /// (model bone, weight), strongest first; unused slots have weight 0.
     bones: [(u8, f32); 4],
     material: u8,
     textured: bool,
+    /// Its mesh has a grain ([`FINE`]).
+    fine: bool,
     /// Texture region (when textured).
     region: u32,
     /// Centre of rotation (see [`crate::deform`]).
@@ -83,6 +90,7 @@ impl W {
         W {
             p: self.p.lerp(o.p, t),
             n: self.n.lerp(o.n, t).normalize(),
+            t: self.t.lerp(o.t, t).normalize(),
             c: self.c.lerp(o.c, t),
             uv: [self.uv[0] + (o.uv[0] - self.uv[0]) * t, self.uv[1] + (o.uv[1] - self.uv[1]) * t],
             bones: top4(bones),
@@ -211,25 +219,29 @@ pub(crate) fn bake_meshes(model: &Model, field: &Field) -> Result<Imported, Stri
             painted[part] += 1;
         }
     }
-    let tangents = tangents(&verts, &tris);
     let mut vertices = Vec::with_capacity(verts.len());
     let mut vertex_regions = Vec::with_capacity(verts.len());
-    for (w, tangent) in verts.iter().zip(tangents) {
+    for w in &verts {
         let (joints, weights) =
             quantise_weights(&w.bones.iter().filter(|b| b.1 > 0.0).map(|&(b, x)| (b as usize, x)).collect::<Vec<_>>());
         let textured = w.textured && (w.region as usize) < regions.len();
         let uv = if textured { [w.uv[0].clamp(0.0, 1.0), w.uv[1].clamp(0.0, 1.0)] } else { [0.0, 0.0] };
         vertex_regions.push(if textured { w.region } else { u32::MAX });
+        let maps = match (w.textured, w.fine) {
+            (true, true) => TEXTURED | FINE,
+            (true, false) => TEXTURED,
+            _ => 0,
+        };
         let mut vertex = Vertex {
             position: w.p.to_array(),
             normal: w.n.to_array(),
-            tangent: if w.textured { tangent } else { [0.0; 4] },
+            tangent: if w.textured { square(w.t, w.n, w.sign) } else { [0.0; 4] },
             uv,
             joints,
             weights,
             decal_uv: [0.0, 0.0],
             decal_fade: 0.0,
-            material: w.material as u32 | (NO_DECAL as u32) << 8 | if w.textured { TEXTURED } else { 0 },
+            material: w.material as u32 | (NO_DECAL as u32) << 8 | maps,
             centre: w.c.to_array(),
         };
         if let Some((d, uv, fade)) = decal_at(model, w.p, w.n, w.material) {
@@ -267,7 +279,8 @@ fn fit(gear: &mut [W], rest: &[W], body: &[W]) {
     if rest.is_empty() {
         return;
     }
-    let key = |p: V3| [(p.x / FIT_CELL).floor() as i32, (p.y / FIT_CELL).floor() as i32, (p.z / FIT_CELL).floor() as i32];
+    let key =
+        |p: V3| [(p.x / FIT_CELL).floor() as i32, (p.y / FIT_CELL).floor() as i32, (p.z / FIT_CELL).floor() as i32];
     let mut grid: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
     for (i, w) in rest.iter().enumerate() {
         grid.entry(key(w.p)).or_default().push(i as u32);
@@ -425,7 +438,19 @@ fn geometry(mesh: &MeshInstance, region_of: impl Fn(usize) -> Option<u32>, rest:
         let Some(material) = mesh.materials[prim.material] else { continue };
         let region = region_of(prim.material);
         let base = verts.len() as u32;
-        for (i, (&p, &n)) in positions.iter().zip(&normals).enumerate() {
+        // The frame its normal map was baked in: the whole mesh's, before parts cull any of it, and
+        // split alike at rest and morphed (gear is fitted from one to the other, vertex by vertex).
+        let mut corners = prim.indices.as_chunks::<3>().0.to_vec();
+        let mapped = Mapped {
+            positions: bytemuck::cast_slice(&positions),
+            normals: bytemuck::cast_slice(&normals),
+            uvs: &prim.uvs,
+            rest: (bytemuck::cast_slice(&prim.positions), prim.normals.as_deref().map(bytemuck::cast_slice)),
+        };
+        let frames = tangents(mapped, &mut corners);
+        let own = 0..positions.len();
+        for (i, frame) in own.chain(frames.copies.iter().map(|&i| i as usize)).zip(&frames.tangents) {
+            let (p, n) = (positions[i], normals[i]);
             let mut bones = Vec::with_capacity(4);
             for (&j, &w) in prim.joints[i].iter().zip(&prim.weights[i]) {
                 if w > 0.0
@@ -444,15 +469,18 @@ fn geometry(mesh: &MeshInstance, region_of: impl Fn(usize) -> Option<u32>, rest:
             verts.push(W {
                 p,
                 n,
+                t: V3::new(frame[0], frame[1], frame[2]),
+                sign: frame[3],
                 uv: prim.uvs[i],
                 bones: top4(bones),
                 material,
                 textured: region.is_some(),
+                fine: mesh.surface.grain.is_some(),
                 region: region.unwrap_or(0),
                 c: p,
             });
         }
-        for t in prim.indices.as_chunks::<3>().0 {
+        for t in &corners {
             tris.push([base + t[0], base + t[1], base + t[2]]);
         }
         if asset.materials[prim.material].double_sided {
@@ -460,9 +488,11 @@ fn geometry(mesh: &MeshInstance, region_of: impl Fn(usize) -> Option<u32>, rest:
             for i in base..back {
                 let mut w = verts[i as usize];
                 w.n = -w.n;
+                // Its bitangent stays the way it is: up the image from behind too.
+                w.sign = -w.sign;
                 verts.push(w);
             }
-            for t in prim.indices.as_chunks::<3>().0 {
+            for t in &corners {
                 tris.push([back + t[0], back + t[2], back + t[1]]);
             }
         }
@@ -470,46 +500,10 @@ fn geometry(mesh: &MeshInstance, region_of: impl Fn(usize) -> Option<u32>, rest:
     (verts, tris)
 }
 
-/// MikkTSpace-style per-vertex tangents from the UVs (xyz tangent, w bitangent sign).
-fn tangents(verts: &[W], tris: &[[u32; 3]]) -> Vec<[f32; 4]> {
-    let mut tan = vec![V3::ZERO; verts.len()];
-    let mut bit = vec![V3::ZERO; verts.len()];
-    for t in tris {
-        let [a, b, c] = t.map(|i| &verts[i as usize]);
-        if !a.textured {
-            continue;
-        }
-        let (e1, e2) = (b.p - a.p, c.p - a.p);
-        let (du1, dv1) = (b.uv[0] - a.uv[0], b.uv[1] - a.uv[1]);
-        let (du2, dv2) = (c.uv[0] - a.uv[0], c.uv[1] - a.uv[1]);
-        let det = du1 * dv2 - du2 * dv1;
-        if det.abs() < 1e-12 {
-            continue;
-        }
-        let r = 1.0 / det;
-        let tt = (e1 * dv2 - e2 * dv1) * r;
-        let bb = (e2 * du1 - e1 * du2) * r;
-        for &i in t {
-            tan[i as usize] += tt;
-            bit[i as usize] += bb;
-        }
-    }
-    verts
-        .iter()
-        .enumerate()
-        .map(|(i, w)| {
-            let t = tan[i] - w.n * w.n.dot(tan[i]);
-            let t = t.normalize();
-            if t == V3::ZERO {
-                // Any tangent perpendicular to the normal.
-                let other = if w.n.x.abs() < 0.9 { V3::X } else { V3::Y };
-                let t = (other - w.n * w.n.dot(other)).normalize();
-                return [t.x, t.y, t.z, 1.0];
-            }
-            let sign = if w.n.cross(t).dot(bit[i]) < 0.0 { -1.0 } else { 1.0 };
-            [t.x, t.y, t.z, sign]
-        })
-        .collect()
+/// Tangent `t` as a vertex of normal `n` keeps it: square to the normal, and unit.
+fn square(t: V3, n: V3, sign: f32) -> [f32; 4] {
+    let t = (t - n * n.dot(t)).normalize();
+    [t.x, t.y, t.z, sign]
 }
 
 // ---- parts acting on the mesh --------------------------------------------------------------------
@@ -719,34 +713,47 @@ fn textures(
         }));
     }
     let mut decoded: HashMap<usize, Image> = HashMap::new();
-    let mut decode = |i: usize, size: Option<(u32, u32)>| -> Result<Image, String> {
-        if let std::collections::hash_map::Entry::Vacant(e) = decoded.entry(i) {
+    for i in
+        asset.materials.iter().enumerate().filter(|(m, _)| material_regions[*m].is_some()).flat_map(|(m, material)| {
+            let base = if mesh.textures[m].is_some() { None } else { material.base_color_texture };
+            [base, material.normal_texture, material.metallic_roughness_texture, material.occlusion_texture]
+        })
+    {
+        if let Some(i) = i
+            && let std::collections::hash_map::Entry::Vacant(e) = decoded.entry(i)
+        {
             e.insert(asset.images[i].decode()?);
         }
-        let img = decoded[&i].clone();
-        Ok(match size {
-            Some((w, h)) => img.resized(w, h),
-            None => img,
-        })
-    };
+    }
     let mut regions = Vec::new();
     let mut colors = Vec::new();
     for (r, s) in sources.iter().enumerate() {
-        let mut base = match *s {
-            Source::Override(m) => mesh.textures[m].as_ref().unwrap().decode()?,
-            Source::Asset(i) => decode(i, None)?,
-        }
-        .limited(mesh.texture_size);
-        let (w, h) = (base.width, base.height);
         let users: Vec<usize> = (0..asset.materials.len()).filter(|&m| material_regions[m] == Some(r as u32)).collect();
+        let base = match *s {
+            Source::Override(m) => mesh.textures[m].as_ref().unwrap().decode()?,
+            Source::Asset(i) => decoded[&i].clone(),
+        };
+        // As fine as the finest of its maps on either axis: none loses detail to another.
+        let (w, h) = users
+            .iter()
+            .map(|&m| &asset.materials[m])
+            .flat_map(|m| [m.normal_texture, m.metallic_roughness_texture, m.occlusion_texture])
+            .flatten()
+            .map(|i| (decoded[&i].width, decoded[&i].height))
+            .fold((base.width, base.height), |(w, h), (iw, ih)| (w.max(iw), h.max(ih)));
+        let map = |i: Option<usize>, holds: Texels| i.map(|i| decoded[&i].clone().grown(w, h, holds));
+        let mut base = base.grown(w, h, Texels::Color);
         let mut normal = Image::filled(w, h, [128, 128, 255, 255]);
         let mut orm = Image::filled(w, h, orm_of(factors(users[0])));
-        for &m in &users {
+        let masks: Vec<Vec<bool>> = users.iter().map(|&m| coverage(mesh, m, w, h)).collect();
+        for (k, (&m, mask)) in users.iter().zip(&masks).enumerate() {
             let material = &asset.materials[m];
-            let mask = coverage(mesh, m, w, h);
-            let normal_src = material.normal_texture.map(|i| decode(i, Some((w, h)))).transpose()?;
-            let rough_src = material.metallic_roughness_texture.map(|i| decode(i, Some((w, h)))).transpose()?;
-            let occl_src = material.occlusion_texture.map(|i| decode(i, Some((w, h)))).transpose()?;
+            // What no triangle covers is the first material's too: the padding its maps carry round their
+            // islands, which coarser mips blend in.
+            let its = |t: usize| mask[t] || k == 0 && !masks.iter().any(|m| m[t]);
+            let normal_src = map(material.normal_texture, Texels::Normal);
+            let rough_src = map(material.metallic_roughness_texture, Texels::Linear);
+            let occl_src = map(material.occlusion_texture, Texels::Linear);
             let factor = material.base_color;
             // Alpha (opaque, or cut out at the cutoff) and the average colour in linear light.
             let mut sum = [0f64; 3];
@@ -754,7 +761,7 @@ fn textures(
             let (roughness, metallic, subsurface) = factors(m);
             let o = orm_of((roughness, metallic, subsurface));
             for (t, &covered) in mask.iter().enumerate() {
-                if !covered {
+                if !its(t) {
                     continue;
                 }
                 let i = t * 4;
@@ -764,7 +771,7 @@ fn textures(
                     Some(cut) if px[3] as f32 / 255.0 * factor[3] >= cut => 255,
                     Some(_) => 0,
                 };
-                if px[3] > 0 {
+                if covered && px[3] > 0 {
                     for c in 0..3 {
                         sum[c] += srgb8_to_linear(px[c]) as f64;
                     }
@@ -775,8 +782,8 @@ fn textures(
                 }
                 let mut texel = o;
                 if let Some(src) = &rough_src {
-                    texel[1] = (src.rgba[i + 1] as f32 * roughness) as u8;
-                    texel[2] = (src.rgba[i + 2] as f32 * metallic) as u8;
+                    texel[1] = (src.rgba[i + 1] as f32 * roughness).round() as u8;
+                    texel[2] = (src.rgba[i + 2] as f32 * metallic).round() as u8;
                 }
                 if let Some(src) = &occl_src {
                     texel[0] = src.rgba[i];
@@ -797,12 +804,10 @@ fn textures(
                 let table: [[u8; 256]; 3] = std::array::from_fn(|c| {
                     std::array::from_fn(|v| linear_to_srgb8(srgb8_to_linear(v as u8) * scale[c]))
                 });
-                for (t, &covered) in mask.iter().enumerate() {
-                    if covered {
-                        let px = &mut base.rgba[t * 4..t * 4 + 3];
-                        for c in 0..3 {
-                            px[c] = table[c][px[c] as usize];
-                        }
+                for t in (0..mask.len()).filter(|&t| its(t)) {
+                    let px = &mut base.rgba[t * 4..t * 4 + 3];
+                    for c in 0..3 {
+                        px[c] = table[c][px[c] as usize];
                     }
                 }
             }
@@ -810,7 +815,7 @@ fn textures(
                 colors.push((i, average));
             }
         }
-        regions.push(Region { base_color: base, normal, orm });
+        regions.push(Region { base_color: base, normal, orm }.fitted(mesh.texture_size));
     }
     Ok((regions, material_regions, colors))
 }
@@ -907,14 +912,46 @@ pub(crate) mod tests {
         assert_eq!(surface(&[triangles(&[(true, Some(0)), (false, Some(1))])]).triangles.len(), 1);
     }
 
+    /// Materials that share one map each finish the texels their own triangles lie on, once; what none
+    /// lies on is the first's.
+    #[test]
+    fn materials_that_share_a_map_leave_each_other_s_texels_alone() {
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 32, 32);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[128, 128, 128, 100].repeat(32 * 32)).unwrap();
+        }
+        let mut mesh = triangles(&[(false, Some(0)), (false, Some(1))]);
+        let asset = std::sync::Arc::get_mut(&mut mesh.asset).unwrap();
+        asset.images.push(crate::gltf::EncodedImage { name: "shared".into(), bytes: png });
+        for (m, u) in [0.0, 0.5].into_iter().enumerate() {
+            asset.materials[m].base_color_texture = Some(0);
+            asset.primitives[m].uvs = vec![[u + 0.1, 0.1], [u + 0.4, 0.1], [u + 0.1, 0.6]];
+        }
+        // The first is opaque and half as bright; the second's alpha is under its cutoff.
+        asset.materials[0].base_color = [0.5, 0.5, 0.5, 1.0];
+        asset.materials[1].alpha_cutoff = Some(0.5);
+        let (regions, ..) = textures(&mesh, &[]).unwrap();
+        let texel = |x: usize, y: usize| regions[0].base_color.rgba[(y * 32 + x) * 4..][..4].to_vec();
+        let half = linear_to_srgb8(srgb8_to_linear(128) * 0.5);
+        assert_eq!(texel(5, 5), [half, half, half, 255], "the first's");
+        assert_eq!(texel(21, 5), [128, 128, 128, 0], "the second's: neither darkened nor made opaque");
+        assert_eq!(texel(28, 28), [half, half, half, 255], "nobody's");
+    }
+
     fn at(p: V3, n: V3, bone: u8) -> W {
         W {
             p,
             n,
+            t: V3::X,
+            sign: 1.0,
             uv: [0.0; 2],
             bones: [(bone, 1.0), (0, 0.0), (0, 0.0), (0, 0.0)],
             material: 0,
             textured: false,
+            fine: false,
             region: 0,
             c: p,
         }
@@ -927,10 +964,8 @@ pub(crate) mod tests {
             .map(|i| at(V3::new((i % 3) as f32 * 0.01, 0.0, (i / 3) as f32 * 0.01), V3::Y, 3))
             .chain((0..9).map(|i| at(V3::new(0.5 + (i % 3) as f32 * 0.01, 0.0, (i / 3) as f32 * 0.01), V3::Y, 5)))
             .collect();
-        let body: Vec<W> = rest
-            .iter()
-            .map(|w| if w.p.x < 0.25 { W { p: w.p + V3::Y * 0.02, ..*w } } else { *w })
-            .collect();
+        let body: Vec<W> =
+            rest.iter().map(|w| if w.p.x < 0.25 { W { p: w.p + V3::Y * 0.02, ..*w } } else { *w }).collect();
         let mut gear = vec![at(V3::new(0.01, 0.006, 0.01), V3::Y, 0), at(V3::new(0.51, 0.006, 0.01), V3::Y, 0)];
         fit(&mut gear, &rest, &body);
         assert!((gear[0].p.y - 0.026).abs() < 1e-5, "{:?}", gear[0].p);
@@ -942,9 +977,8 @@ pub(crate) mod tests {
     #[test]
     fn gear_covers_what_it_encloses_and_leaves_what_it_does_not() {
         // A closed box of gear, 4 cm a side.
-        let corners: Vec<V3> = (0..8)
-            .map(|c| V3::new((c & 1) as f32, ((c >> 1) & 1) as f32, ((c >> 2) & 1) as f32) * 0.04)
-            .collect();
+        let corners: Vec<V3> =
+            (0..8).map(|c| V3::new((c & 1) as f32, ((c >> 1) & 1) as f32, ((c >> 2) & 1) as f32) * 0.04).collect();
         let centre = V3::splat(0.02);
         let verts: Vec<W> = corners.iter().map(|&p| at(p, (p - centre).normalize(), 0)).collect();
         let quads = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]];

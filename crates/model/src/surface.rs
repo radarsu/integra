@@ -7,11 +7,13 @@
 //!   its ORM map. The renderer's screen-space occlusion adds what other surfaces cast (clothes).
 //! - **Grain**: fine bumps (skin's own texture, a few millimetres across) into its normal map,
 //!   from noise over the surface in model space, so they are the same size everywhere however
-//!   the texture is laid out, and break up highlights the way real skin does.
+//!   the texture is laid out, and break up highlights the way real skin does. What is finer than the
+//!   texels goes on in the renderer ([`grainy`]).
 //!
 //! Both run after morphs, on the whole mesh as it is before parts cull it, so what clothes cover
 //! still occludes what is beside it.
 
+use crate::detail::Layer;
 use crate::math::V3;
 use crate::texture::Region;
 
@@ -29,6 +31,14 @@ pub struct Settings {
     pub occlusion: f32,
     /// Grain: bump size and height (metres); `None`: none.
     pub grain: Option<(f32, f32)>,
+}
+
+/// Whether a surface with the detail `layers` has a grain that goes on below its maps' texels
+/// ([`crate::bake::FINE`]): skin, hide, leather, stone. Not what has a pattern of its own (a weave, a
+/// knit, a brushed metal): bumps in no order would break it up, and cloth would read as crumpled paper.
+pub(crate) fn grainy(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| matches!(l, Layer::Grain { .. }))
+        && !layers.iter().any(|l| matches!(l, Layer::Weave { .. } | Layer::Knit { .. } | Layer::Brushed { .. }))
 }
 
 /// One vertex of the mesh being baked.
@@ -107,13 +117,14 @@ fn texels(settings: Settings, points: &[Point], t: [u32; 3], ao: &[f32], regions
     if area.abs() < 1e-9 {
         return;
     }
-    // The triangle's tangent frame, as the renderer's tangents are made (along +u, and +v).
+    // The triangle's tangent frame, as the renderer's tangents are made (along +u, and up the
+    // image: `integra_mesh::tangents`).
     let (e1, e2) = (b.p - a.p, c.p - a.p);
     let (du1, dv1) = (b.uv[0] - a.uv[0], b.uv[1] - a.uv[1]);
     let (du2, dv2) = (c.uv[0] - a.uv[0], c.uv[1] - a.uv[1]);
     let det = du1 * dv2 - du2 * dv1;
     let (tt, bb) = if det.abs() > 1e-12 {
-        ((e1 * dv2 - e2 * dv1) * (1.0 / det), (e2 * du1 - e1 * du2) * (1.0 / det))
+        ((e1 * dv2 - e2 * dv1) * (1.0 / det), (e1 * du2 - e2 * du1) * (1.0 / det))
     } else {
         (V3::ZERO, V3::ZERO)
     };
@@ -323,4 +334,17 @@ fn intersect(o: V3, d: V3, a: V3, b: V3, c: V3) -> Option<f32> {
         return None;
     }
     Some(e2.dot(q) * inv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grain_goes_on_below_the_texel_but_never_over_a_pattern() {
+        let grain = Layer::Grain { scale: 0.004, depth: 0.0003 };
+        let weave = Layer::Weave { scale: 0.002, depth: 0.0002, angle: 0.0, twill: true };
+        assert!(grainy(&[grain.clone()]));
+        assert!(!grainy(&[]) && !grainy(&[weave.clone()]) && !grainy(&[weave, grain]));
+    }
 }

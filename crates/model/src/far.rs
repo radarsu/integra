@@ -1,15 +1,15 @@
-//! A model's **far level of detail**: its triangles simplified for when it is small on screen,
-//! over the same vertices (fewer of them used), so it is drawn from the same buffers, skinned the
-//! same way and textured with the same maps. Nothing is added but a second list of triangles
-//! ([`Far::indices`]); hair cards and cloth are drawn as they are at any distance.
+//! A model's **levels of detail**: its triangles simplified for when it is small on screen, over the
+//! same vertices (fewer of them used), so each is drawn from the same buffers, skinned the same way
+//! and textured with the same maps. Nothing is added but more lists of triangles
+//! ([`Level::indices`]); hair cards and cloth are drawn as they are at any distance.
 //!
-//! The recipe says from how far it is worth drawing (`"far": { "from": 30 }`: metres, on a
-//! [`LINES`]-line screen at the game's [`FOV_DEGREES`]° view). Baking simplifies it as far as
-//! [`PIXELS`] of a pixel there allows, then measures how far its surface strays from the full
-//! mesh's, both ways ([`Far::error`], metres). The renderer draws it wherever that is under
-//! [`PIXELS`] of a pixel on screen ([`stands_in`]), so it takes over where the two differ by less
-//! than half a pixel and never shows the switch: no band, no fade, nothing to keep from frame to
-//! frame.
+//! Every model of over [`WORTH`] triangles gets them, unasked. Baking simplifies it once for each
+//! distance of [`FROM`] (metres, on a [`LINES`]-line screen at the game's [`FOV_DEGREES`]° view),
+//! as far as [`PIXELS`] of a pixel there allows, each from the one before, keeps those that leave
+//! enough out ([`SAVES`]), and measures how far each one's surface strays from the full mesh's, both
+//! ways ([`Level::error`], metres). The renderer draws the coarsest that strays under [`PIXELS`] of
+//! a pixel on screen ([`allowed`]), so one takes over from another where they differ by less than
+//! half a pixel and never shows the switch: no band, no fade, nothing to keep from frame to frame.
 //!
 //! **Simplifying** is quadric edge collapse (Garland and Heckbert): each edge collapses onto one
 //! of its ends (no new vertex), in passes, the collapses that move the surface least first, until
@@ -47,93 +47,83 @@ pub const UV_SLACK: f64 = 1.5 / 1024.0;
 /// 0..1) for one to collapse onto the other.
 pub const SKIN_SLACK: f32 = 0.4;
 
-/// The recipe's `far`.
+/// The distances levels are made for, metres: a figure across a fight, across a yard, and small.
+pub const FROM: [f32; 3] = [6.0, 14.0, 32.0];
+/// A surface of no more triangles than this is drawn whole at any distance.
+pub const WORTH: usize = 2000;
+/// A level is kept if it has at most this share of the triangles of the one before it.
+pub const SAVES: f32 = 0.7;
+
+/// The recipe's `far`: what it says of itself small on screen (its levels of detail are made for
+/// every model).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FarSpec {
-    /// From how far it is drawn simplified, metres (on a [`LINES`]-line screen at [`FOV_DEGREES`]°).
-    pub from: f32,
     /// The least share of its strands drawn (from 0.01 to 1), however small it is on screen: a
-    /// coat far off drawn as a few strands, each as much wider (the renderer's own least if not
-    /// given).
-    #[serde(default)]
-    pub strands: Option<f32>,
+    /// coat far off drawn as a few strands, each as much wider.
+    pub strands: f32,
     #[serde(default)]
     #[allow(dead_code)]
     note: Option<String>,
 }
 
-/// A model's far level as its recipe asks for it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Settings {
-    /// See [`FarSpec::from`].
-    pub from: f32,
-    /// See [`FarSpec::strands`].
-    pub strands: Option<f32>,
-}
-
-impl Settings {
-    pub fn of(spec: &FarSpec) -> Result<Settings, String> {
-        if !(spec.from > 0.0 && spec.from.is_finite()) {
-            return Err(format!("`far`: `from` must be a distance past 0 m, not {}", spec.from));
+impl FarSpec {
+    pub(crate) fn least_strands(&self) -> Result<f32, String> {
+        if !(0.01..=1.0).contains(&self.strands) {
+            return Err(format!("`far`: `strands` is a share from 0.01 to 1, not {}", self.strands));
         }
-        if let Some(s) = spec.strands.filter(|s| !(0.01..=1.0).contains(s)) {
-            return Err(format!("`far`: `strands` is a share from 0.01 to 1, not {s}"));
-        }
-        Ok(Settings { from: spec.from, strands: spec.strands })
-    }
-
-    /// How far its surface may stray from the full mesh's (metres): [`PIXELS`] of a pixel at
-    /// `from` on the reference screen.
-    pub fn tolerance(&self) -> f32 {
-        PIXELS * self.from * 2.0 * (FOV_DEGREES.to_radians() * 0.5).tan() / LINES
+        Ok(self.strands)
     }
 }
 
-/// A far level: triangles over the model's own vertices, and how far they stray from the full
+/// One level: triangles over the model's own vertices, and how far they stray from the full
 /// mesh at most.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Far {
+pub struct Level {
     pub indices: Vec<u32>,
     /// Measured (metres, model space): the farthest any point of either surface lies from the
     /// other.
     pub error: f32,
-    /// The least share of its strands drawn ([`FarSpec::strands`]).
-    pub strands: Option<f32>,
 }
 
-/// Whether a far level straying `error` metres (scaled as drawn) stands in for its full mesh at
-/// `distance` metres, seen through a camera with `tan_half_fov` and `height` pixels: its error
-/// under [`PIXELS`] of a pixel there.
-pub fn stands_in(error: f32, distance: f32, tan_half_fov: f32, height: f32) -> bool {
-    error * height <= PIXELS * distance * 2.0 * tan_half_fov
+/// How far a surface seen `distance` metres off through a camera with `tan_half_fov` and `height`
+/// pixels may stray there (metres): [`PIXELS`] of a pixel.
+pub fn allowed(distance: f32, tan_half_fov: f32, height: f32) -> f32 {
+    PIXELS * distance * 2.0 * tan_half_fov / height
 }
 
-/// The far level `settings` ask of `indices` (triangles over `vertices`), straying no more than
-/// their tolerance: simplified with a tighter bound each time the measured error is over it, a
-/// few times at most; if none was within it, the last, its error as measured (at most
-/// [`FARTHEST`] times the tolerance: past that, nothing is simplified).
-pub fn build(vertices: &[Vertex], indices: &[u32], settings: Settings) -> Far {
-    let tolerance = settings.tolerance();
-    let mut limit = tolerance;
-    let mut simplified = Vec::new();
-    for _ in 0..TRIES {
-        simplified = simplify(vertices, indices, limit);
-        if let Some(error) = stray(vertices, indices, &simplified, tolerance) {
-            return Far { indices: simplified, error, strands: settings.strands };
+/// The levels of `indices` (triangles over `vertices`), finest first: one for each distance of
+/// [`FROM`] that is worth keeping.
+pub fn build(vertices: &[Vertex], indices: &[u32]) -> Vec<Level> {
+    let mut levels: Vec<Level> = Vec::new();
+    for from in FROM {
+        let last = levels.last().map_or(indices, |l| &l.indices);
+        if last.len() / 3 <= WORTH {
+            break;
         }
-        limit *= 0.75;
+        let tolerance = allowed(from, (FOV_DEGREES.to_radians() * 0.5).tan(), LINES);
+        if let Some(level) = simplified(vertices, indices, last, tolerance)
+            && level.indices.len() as f32 <= last.len() as f32 * SAVES
+        {
+            levels.push(level);
+        }
     }
-    match stray(vertices, indices, &simplified, tolerance * FARTHEST) {
-        Some(error) => Far { indices: simplified, error, strands: settings.strands },
-        None => Far { indices: indices.to_vec(), error: 0.0, strands: settings.strands },
-    }
+    levels
 }
 
-/// How many times [`build`] simplifies, each with a tighter bound.
+/// `from` (`full`, or a level of it) simplified to stray at most `tolerance` from `full`: with a
+/// tighter bound each time the measured error is over it, a few times at most; none if it still is.
+fn simplified(vertices: &[Vertex], full: &[u32], from: &[u32], tolerance: f32) -> Option<Level> {
+    let mut limit = tolerance;
+    (0..TRIES).find_map(|_| {
+        let indices = simplify(vertices, from, limit);
+        limit *= 0.75;
+        stray(vertices, full, &indices, tolerance).map(|error| Level { indices, error })
+    })
+}
+
+/// How many times [`simplified`] tries, each with a tighter bound.
 const TRIES: usize = 5;
-/// The most a far level built strays, in tolerances, if it strays more than one.
-const FARTHEST: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -840,11 +830,6 @@ impl std::hash::Hasher for Packed {
 mod tests {
     use super::*;
 
-    /// Settings whose tolerance is `metres`.
-    fn within(metres: f32) -> Settings {
-        Settings { from: metres / Settings { from: 1.0, strands: None }.tolerance(), strands: None }
-    }
-
     fn vertex(p: [f32; 3], uv: [f32; 2], bone: u8) -> Vertex {
         Vertex {
             position: p,
@@ -891,7 +876,7 @@ mod tests {
     #[test]
     fn a_sphere_simplifies_within_its_tolerance() {
         let (vertices, indices) = sphere(48, 96, false);
-        let far = build(&vertices, &indices, within(0.02));
+        let far = simplified(&vertices, &indices, &indices, 0.02).expect("within it");
         let (full, simple) = (indices.len() / 3, far.indices.len() / 3);
         assert!(simple * 6 < full, "{full} triangles became {simple}");
         assert!(far.error <= 0.02, "strays {} m", far.error);
@@ -904,7 +889,7 @@ mod tests {
         // Both sides of the meridian keep their own vertices: every far vertex at the seam's
         // positions is one the seam's own triangles used on that side.
         let (vertices, indices) = sphere(24, 48, false);
-        let far = build(&vertices, &indices, within(0.05));
+        let far = simplified(&vertices, &indices, &indices, 0.05).expect("within it");
         assert!(far.indices.len() < indices.len() / 4);
         for t in far.indices.as_chunks::<3>().0.iter() {
             let us: Vec<f32> = t.iter().map(|&i| vertices[i as usize].uv[0]).collect();
@@ -919,7 +904,7 @@ mod tests {
         // Two bones meet at the equator: no far triangle joins a vertex of one to one of the other
         // unless the full mesh did.
         let (vertices, indices) = sphere(24, 48, true);
-        let far = build(&vertices, &indices, within(0.05));
+        let far = simplified(&vertices, &indices, &indices, 0.05).expect("within it");
         assert!(far.indices.len() < indices.len() / 3);
         let bone = |i: u32| vertices[i as usize].joints[0];
         let joined =
@@ -927,53 +912,56 @@ mod tests {
         assert!(joined(&far.indices) <= joined(&indices), "{} > {}", joined(&far.indices), joined(&indices));
     }
 
-    /// A recipe's `far` is baked into a far level of its surface, every material keeping some of
-    /// its own, and an asset keeps it as baked.
+    /// A model of many triangles is baked with levels of its surface, each coarser than the last and
+    /// every material keeping some of its own in each, and an asset keeps them as baked.
     #[test]
-    fn a_recipes_far_level_is_baked_and_kept_in_its_asset() {
-        let text = r##"{ "name": "pebble", "resolution": 0.01,
-          "far": { "from": 40, "strands": 0.02 },
+    fn a_models_levels_are_baked_and_kept_in_its_asset() {
+        let text = r##"{ "name": "boulder", "resolution": 0.09,
+          "far": { "strands": 0.02 },
           "bones": [{ "name": "root", "at": [0, 0, 0] }],
           "materials": { "stone": { "color": "#808080" }, "moss": { "color": "#46552a" } },
           "parts": [
-            { "name": "body", "bone": "root", "material": "stone", "shape": { "ellipsoid": { "c": [0, 0.2, 0], "r": [0.3, 0.2, 0.25] } } },
-            { "name": "knob", "bone": "root", "material": "moss", "blend": 0.04,
-              "shape": { "capsule": { "a": [0, 0.3, 0], "b": [0.1, 0.6, 0], "r": 0.08 } } }
+            { "name": "body", "bone": "root", "material": "stone", "shape": { "ellipsoid": { "c": [0, 3, 0], "r": [4, 3, 3.5] } } },
+            { "name": "knob", "bone": "root", "material": "moss", "blend": 0.5,
+              "shape": { "capsule": { "a": [0, 5, 0], "b": [1, 8, 0], "r": 1 } } }
           ] }"##;
         let files = crate::FileSet {
-            text: |p: &str| (p == "pebble.model.json").then(|| text.to_string()),
+            text: |p: &str| (p == "boulder.model.json").then(|| text.to_string()),
             bytes: |_: &str| None,
         };
-        let baked = crate::bake_file("pebble.model.json", &files).expect("baked");
-        let far = baked.far.as_ref().expect("a far level");
-        assert!(far.indices.len() * 4 < baked.indices.len(), "{} of {}", far.indices.len(), baked.indices.len());
-        let tolerance = Settings { from: 40.0, strands: None }.tolerance();
-        assert!(far.error > 0.0 && far.error <= tolerance, "strays {} of {tolerance}", far.error);
-        assert_eq!(far.strands, Some(0.02));
+        let baked = crate::bake_file("boulder.model.json", &files).expect("baked");
+        assert!(baked.levels.len() > 1, "{} of {} triangles", baked.levels.len(), baked.indices.len() / 3);
+        assert_eq!(baked.least_strands, Some(0.02));
         let materials = |list: &[u32]| {
             let mut m: Vec<u8> = list.iter().map(|&i| baked.vertices[i as usize].material_index()).collect();
             m.sort_unstable();
             m.dedup();
             m
         };
-        assert_eq!(materials(&far.indices), materials(&baked.indices), "every material keeps a surface");
+        let (mut last, mut strayed) = (baked.indices.len(), 0.0);
+        for (level, from) in baked.levels.iter().zip(FROM) {
+            assert!(level.indices.len() as f32 <= last as f32 * SAVES, "{} of {last}", level.indices.len());
+            let most = allowed(from, (FOV_DEGREES.to_radians() * 0.5).tan(), LINES);
+            assert!(level.error > strayed && level.error <= most, "strays {} of {most}", level.error);
+            assert_eq!(materials(&level.indices), materials(&baked.indices), "every material keeps a surface");
+            (last, strayed) = (level.indices.len(), level.error);
+        }
         let read = crate::asset::read(&crate::asset::write(&baked, 0, None).expect("written")).expect("read");
         assert_eq!(read.indices, baked.indices);
-        let kept = read.far.expect("kept");
-        assert_eq!(
-            (kept.indices.as_slice(), kept.error, kept.strands),
-            (far.indices.as_slice(), far.error, far.strands)
-        );
+        assert_eq!((read.levels, read.least_strands), (baked.levels, baked.least_strands));
     }
 
     #[test]
-    fn it_takes_over_where_it_strays_under_half_a_pixel() {
-        let settings = Settings { from: 30.0, strands: None };
+    fn a_surface_may_stray_half_a_pixel_where_it_is_seen() {
         let tan_half = (FOV_DEGREES.to_radians() * 0.5).tan();
-        let error = settings.tolerance();
-        assert!(stands_in(error, 30.0, tan_half, LINES));
-        assert!(!stands_in(error, 29.0, tan_half, LINES));
-        // A taller screen takes it over further off.
-        assert!(!stands_in(error, 30.0, tan_half, 2160.0));
+        let near = allowed(30.0, tan_half, LINES);
+        assert!((near * LINES / (2.0 * 30.0 * tan_half) - 0.5).abs() < 1e-6, "{near}");
+        assert_eq!(allowed(30.0, tan_half, 2.0 * LINES), near / 2.0, "half as far on a screen twice as tall");
+    }
+
+    #[test]
+    fn a_surface_of_few_triangles_is_drawn_whole() {
+        let (vertices, indices) = sphere(16, 32, false);
+        assert!(indices.len() / 3 <= WORTH && build(&vertices, &indices).is_empty());
     }
 }

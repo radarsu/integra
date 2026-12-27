@@ -72,7 +72,7 @@ impl Layers {
     /// blocks where it decodes BC7 and they are here, else the texels.
     pub fn upload(&self, library: &Library, renderer: &mut integra_render::Renderer) {
         let ramps: Vec<_> = library.ramps.iter().map(|r| r.1).collect();
-        let bc7 = !self.blocks.is_empty() && renderer.compressed_formats().contains(&integra_render::Compressed::Bc7);
+        let bc7 = !self.blocks.is_empty() && renderer.compressed_formats().contains(&integra_render::BlockFormat::Bc7);
         let blocks: Vec<Vec<&[u8]>> = self.blocks.iter().map(|l| l.iter().map(Vec::as_slice).collect()).collect();
         let texels: Vec<&[u8]> = self.texels.iter().map(Vec::as_slice).collect();
         let layers = if bc7 { integra_render::VfxLayers::Bc7(&blocks) } else { integra_render::VfxLayers::Rgba8(&texels) };

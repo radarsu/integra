@@ -256,12 +256,10 @@
 //!   the body, `skin` parts are worn on the body) and the skeleton is the whole recipe's, so an
 //!   attachment of a character's layers (its hair, a mask) is drawn over a model of the same
 //!   layers posed by the same bones. Its cloth is not baked.
-//! - **`far`**: `{"from": 30, "strands": 0.015}` gives it a **far level of detail** (see [`far`]):
-//!   its surface simplified over its own vertices to within half a pixel at `from` metres on a
-//!   1080-line screen, which the renderer draws instead wherever it strays under half a pixel
-//!   (no switch to see); `strands` is the least share of its strand hair drawn far off (a coat as
-//!   a few wide strands; the renderer's own least if not given). For what has many triangles and
-//!   is seen from afar: a boss on its perch, a beast across a field.
+//! - **`far`**: `{"strands": 0.015}` is the least share of its strand hair drawn far off (a coat as a
+//!   few wide strands; the renderer's own least if not given). Its surface needs nothing said: every
+//!   model of many triangles is baked with **levels of detail** (see [`far`]), each drawn where it
+//!   strays under half a pixel from the full mesh.
 //! - **`scale`**: `2.0` bakes the whole model twice as big, uniformly (its surface, hair cards and
 //!   skeleton; [`Model::scale`]): a giant made from a life-size body (the human mesh, its morphs
 //!   and the gear fitted to it), posed by the same clips (their roots move in leg lengths) with
@@ -296,6 +294,7 @@ pub mod decal;
 pub mod deform;
 pub mod far;
 pub mod detail;
+pub mod encode;
 pub mod gltf;
 pub mod hair;
 mod imported;

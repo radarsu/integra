@@ -356,7 +356,7 @@ pub(super) fn model(path: &str, merged: Merged, files: &dyn Files) -> Result<Mod
     };
 
     let slung: Vec<usize> = specs.iter().filter(|(_, b)| b.slung).filter_map(|(_, b)| skeleton.find(&b.name)).collect();
-    let far = merged.far.as_ref().map(crate::far::Settings::of).transpose().map_err(|e| error(path, e))?;
+    let least_strands = merged.far.as_ref().map(|f| f.least_strands()).transpose().map_err(|e| error(path, e))?;
     let scale = merged.scale.unwrap_or(1.0);
     if !(0.1..=10.0).contains(&scale) {
         return Err(error(path, format!("scale {scale} is outside 0.1..10")));
@@ -370,7 +370,7 @@ pub(super) fn model(path: &str, merged: Merged, files: &dyn Files) -> Result<Mod
         hair,
         cloth,
         keep,
-        far,
+        least_strands,
         slung,
         file: path.to_string(),
         name: merged.name.unwrap_or_else(|| path.to_string()),

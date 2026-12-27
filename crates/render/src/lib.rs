@@ -396,6 +396,7 @@ use integra_math::vec::normalize_or_zero;
 use integra_model::Baked;
 use integra_model::bake::Vertex as ModelVertex;
 use integra_model::recipe::{MAX_BONES, MAX_DECALS, MAX_MATERIALS};
+pub use integra_model::tiers::BlockFormat;
 
 pub use crate::air::{FULL_SLICES, FULL_TILE, HALF_SLICES, HALF_TILE, MAX_FOG, Volumetrics};
 pub use crate::atmosphere::{Air, Atmosphere, Bearing, Daytime, Outdoors};
@@ -435,7 +436,7 @@ pub use crate::post::{Exposure, Focus, Lens};
 use crate::static_mesh::StaticMeshes;
 pub use crate::static_mesh::{
     Built, BuiltVertex, LOD_BAND, Level, Lods, MAX_LEVELS, MeshBatch, MeshId, MeshInstance, MeshInstancesId,
-    MeshVertex, SWAY_MARGIN, Shading, SurfaceMapsId,
+    MeshVertex, SWAY_MARGIN, Shading, SurfaceMapsId, with_blade_partners,
 };
 pub use crate::scenery::scan_levels;
 pub use crate::tier::{Tier, Variant, shaders};
@@ -1277,8 +1278,8 @@ impl Renderer {
 
     /// The block-compressed formats model textures may come in ([`Prepared::compressed`]): those
     /// the adapter decodes, at every tier.
-    pub fn compressed_formats(&self) -> Vec<Compressed> {
-        Compressed::ALL.into_iter().filter(|c| self.device.features().contains(c.feature())).collect()
+    pub fn compressed_formats(&self) -> Vec<BlockFormat> {
+        BlockFormat::ALL.into_iter().filter(|&f| self.device.features().contains(models::block_feature(f))).collect()
     }
 
     /// What the renderer holds for its settings: pipelines, shader modules, and the targets

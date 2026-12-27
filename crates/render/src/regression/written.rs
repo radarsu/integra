@@ -1,5 +1,5 @@
 //! Regressions for a mesh written a run of vertices at a time (a building's: `Renderer::reserve_built`,
-//! `Renderer::write_built`; a plain one: `Renderer::reserve_mesh`, `Renderer::write_mesh`): in the end
+//! `Renderer::write_built`; any other: `Renderer::reserve_mesh`, `Renderer::write_mesh`): in the end
 //! it is the mesh uploaded whole, whether its vertices are packed or not, and on a new device too. And
 //! for a field of blades some are cut out of (`Renderer::cut_blades`).
 
@@ -77,17 +77,24 @@ fn a_mesh_written_a_run_at_a_time_is_the_one_uploaded_whole() {
 }
 
 #[test]
-fn a_plain_mesh_written_a_run_at_a_time_is_the_one_uploaded_whole() {
-    for packed in [true, false] {
+fn a_mesh_of_any_shading_written_a_run_at_a_time_is_the_one_uploaded_whole() {
+    let kinds = [(Shading::Plain, 0.0), (Shading::Bark, 0.0), (Shading::Foliage, 0.0), (Shading::Foliage, 2.0)];
+    for (packed, (shading, pattern)) in [true, false].into_iter().flat_map(|packed| kinds.map(|kind| (packed, kind))) {
         let Some(mut renderer) = open(packed) else { return };
-        // The wall's faces, plain, and swaying more the higher they stand.
+        // The wall's faces, swaying more the higher they stand, each a card of leaves (or a blade) where
+        // the shading is of those.
         let (wall, indices) = wall(0..0, 1.0);
         let vertices: Vec<MeshVertex> = wall
             .iter()
-            .map(|v| MeshVertex { sway: (v.position[1] + 1.5) * 0.1, ..MeshVertex::new(v.position, [0.0, 0.0, 1.0], [0.6, 0.5, 0.4]) })
+            .map(|v| MeshVertex {
+                sway: (v.position[1] + 1.5) * 0.1,
+                params: [f32::from(v.position[0] > 0.0), (v.position[1] / 1.5 + 1.0).fract(), pattern],
+                ..MeshVertex::new(v.position, [0.0, 0.0, 1.0], [0.6, 0.5, 0.4])
+            })
             .collect();
-        let whole = renderer.upload_mesh(&vertices, &indices, Shading::Plain);
-        let written = renderer.reserve_mesh(&vertices, &indices);
+        let whole = renderer.upload_mesh(&vertices, &indices, shading);
+        let vertices = with_blade_partners(&vertices, &indices).unwrap_or(vertices);
+        let written = renderer.reserve_mesh(&vertices, &indices, shading);
         for (k, run) in vertices.chunks(5).enumerate() {
             renderer.write_mesh(written, k * 5, run);
         }
@@ -98,8 +105,8 @@ fn a_plain_mesh_written_a_run_at_a_time_is_the_one_uploaded_whole() {
             renderer.remove_mesh(mesh);
             picture
         });
-        assert!(whole.iter().any(|&b| b != whole[0]), "it is in the picture");
-        assert!(whole == written, "packed {packed}: written in runs, it draws the same, swaying alike");
+        assert!(whole.iter().any(|&b| b != whole[0]), "{shading:?} {pattern}: it is in the picture");
+        assert!(whole == written, "packed {packed}, {shading:?} {pattern}: written in runs, it draws the same, swaying alike");
         assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
     }
 }

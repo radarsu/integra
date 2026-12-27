@@ -3,8 +3,9 @@
 //!
 //! A case file is text: `== <case>`, then its files, each `-- <path>` and its lines. Files before the first case
 //! are in every case, and `made.json` (or `made.glb`) is the one loaded. A `.png` is written as `width height r g b
-//! a` (one colour); a `.glb` as its JSON, then a line `bin` of runs (`f32 0 1 | u16 0 1 2 | png 4 4 255 0 0 255`),
-//! each run on a boundary of four bytes and a buffer view of its own where the JSON says `VIEWS`.
+//! a` (one colour, or more after it, texel by texel over and over); a `.glb` as its JSON, then a line `bin` of runs
+//! (`f32 0 1 | u16 0 1 2 | png 4 4 255 0 0 255`), each run on a boundary of four bytes and a buffer view of its own
+//! where the JSON says `VIEWS`.
 use std::collections::BTreeMap;
 
 use integra_math::hash::Fnv64;
@@ -14,8 +15,8 @@ type Set = BTreeMap<String, Vec<u8>>;
 
 fn picture(numbers: &str) -> Vec<u8> {
     let n: Vec<u32> = numbers.split_whitespace().map(|x| x.parse().expect(numbers)).collect();
-    let texel: Vec<u8> = n[2..6].iter().map(|&x| x as u8).collect();
-    super::codecs::encode_png(n[0], n[1], png::ColorType::Rgba, &texel.repeat((n[0] * n[1]) as usize))
+    let texels = n[2..].iter().map(|&x| x as u8).cycle().take((n[0] * n[1] * 4) as usize);
+    super::codecs::encode_png(n[0], n[1], png::ColorType::Rgba, &texels.collect::<Vec<u8>>())
 }
 
 /// A `.glb` as a case file writes it.

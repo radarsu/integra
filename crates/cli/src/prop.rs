@@ -86,7 +86,12 @@ pub(crate) fn shading(shading: integra_props::Shading) -> Shading {
 
 /// Upload every part of `prop`, each as a mesh with its own shading.
 pub(crate) fn upload_prop(renderer: &mut Renderer, prop: &Prop) -> Vec<MeshId> {
-    prop.parts
+    upload_parts(renderer, &prop.parts)
+}
+
+/// Upload each of `parts` as a mesh with its own shading.
+pub(crate) fn upload_parts(renderer: &mut Renderer, parts: &[integra_props::Part]) -> Vec<MeshId> {
+    parts
         .iter()
         .map(|part| {
             let vertices: Vec<MeshVertex> = part
@@ -104,6 +109,14 @@ pub(crate) fn upload_prop(renderer: &mut Renderer, prop: &Prop) -> Vec<MeshId> {
             renderer.upload_mesh(&vertices, &part.indices, shading(part.shading))
         })
         .collect()
+}
+
+/// Where a picture of a plant is aimed: at `at` from `eye`, but past what counts as a picture's
+/// subject ([`Camera::SUBJECT_REACH`]), which would have its leaves cleared out of its own way.
+pub(crate) fn aimed(eye: [f32; 3], at: [f32; 3]) -> [f32; 3] {
+    let way = [0, 1, 2].map(|k| at[k] - eye[k]);
+    let past = 2.0 * Camera::SUBJECT_REACH / way.iter().map(|d| d * d).sum::<f32>().sqrt().max(1e-3);
+    [0, 1, 2].map(|k| eye[k] + way[k] * past.max(1.0))
 }
 
 fn detail_name(detail: Detail) -> &'static str {
@@ -246,7 +259,7 @@ pub fn run(args: PropArgs) -> Result<Value, String> {
     let flat = (distance * distance - (eye_y - look_y).powi(2)).max(0.01).sqrt();
     let target = [focus_x, look_y, 0.0];
     let eye = [focus_x + yaw.sin() * flat, eye_y, yaw.cos() * flat];
-    let camera = Camera { eye, target, fov_y, near: 0.05, far: 4000.0, up: Camera::UP };
+    let camera = Camera { eye, target: aimed(eye, target), fov_y, near: 0.05, far: 4000.0, up: Camera::UP };
     let reach = distance + span;
     let mut lighting =
         Lighting { shadow_distance: (reach * 1.5).max(20.0), ..Lighting::daylight(args.sun.unwrap_or(SUN)) };

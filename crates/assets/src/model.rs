@@ -13,9 +13,10 @@
 //! <out>/<name>.<content hash>.imodel
 //! ```
 //!
-//! With `--as-written` a recipe is baked as its own files say, no budget applied, and written once
-//! with its maps at the size baked, as RGBA8 (`"format": "rgba8"`, or `"none"` without maps): the
-//! very model a client baking it at run time would make, for a client that would otherwise bake it.
+//! With `--as-written` a recipe is baked as its own files say, no budget applied, and its tiers are
+//! written as RGBA8 alone: the very model a client baking it at run time would make, for a client that
+//! would otherwise bake it. RGBA8 is by far the smallest to download of small maps (as JPEG and PNG);
+//! a client whose GPU takes BC7 compresses it as it arrives (`integra_model::encode`).
 //!
 //! A `.glb` among the recipes is a scan (`integra_model::scan`): packed as it is, its levels of
 //! detail kept apart, its maps at the same tiers.
@@ -75,7 +76,7 @@ pub struct Pack {
     #[arg(long, default_value_t = 0.002)]
     pub texel: f32,
     /// Bake every recipe as its files say (no budget: `--resolution`, `--texture-size` and
-    /// `--texel` are not applied) and write it once, its maps as baked, in RGBA8.
+    /// `--texel` are not applied) and write its tiers in RGBA8 alone, the smallest to download.
     #[arg(long)]
     pub as_written: bool,
     /// Bake even what is up to date.
@@ -87,15 +88,10 @@ pub fn pack(job: Pack) -> Result<Value, String> {
     let budget = Budget { resolution: job.resolution, texture_size: job.texture_size, texel: job.texel };
     // What a recipe's source hash mixes in besides its files: the budget, or that none applies.
     let settings = |h: u64| {
-        if job.as_written {
-            let mut h = Fnv64::resume(h);
-            h.write(b"as written");
-            h.finish()
-        } else {
-            let mut h = Fnv64::resume(budget.hash(h));
-            TIERS.iter().for_each(|tier| h.write(&tier.to_le_bytes()));
-            h.finish()
-        }
+        let mut h = Fnv64::resume(if job.as_written { h } else { budget.hash(h) });
+        h.write(if job.as_written { b"as written" } else { b"" });
+        TIERS.iter().for_each(|tier| h.write(&tier.to_le_bytes()));
+        h.finish()
     };
     let manifest_path = job.out.join("manifest.json");
     let mut manifest: BTreeMap<String, Value> = std::fs::read_to_string(&manifest_path)
@@ -176,19 +172,16 @@ pub fn pack(job: Pack) -> Result<Value, String> {
         };
         let encode_start = Instant::now();
         let mut variants = Vec::new();
+        // What the finest tier's maps lose to each block format.
+        let mut lost = serde_json::Map::new();
         match &baked.textures {
             None => {
                 let (file, bytes) = write(&baked, None)?;
                 variants.push(json!({ "size": 0, "format": "none", "file": file, "bytes": bytes, "gpu": 0 }));
             }
-            Some(full) if job.as_written => {
-                let (file, bytes) = write(&baked, None)?;
-                let size = full.width.max(full.height);
-                let gpu = tiers::rgba8_bytes(full.width, full.height);
-                variants.push(json!({ "size": size, "format": "rgba8", "file": file, "bytes": bytes, "gpu": gpu }));
-            }
             Some(full) => {
                 let mut sizes = Vec::new();
+                let formats: &[BlockFormat] = if job.as_written { &[] } else { &BlockFormat::ALL };
                 for tier in TIERS {
                     let maps = tiers::at_most(full, tier);
                     let size = maps.width.max(maps.height);
@@ -203,8 +196,9 @@ pub fn pack(job: Pack) -> Result<Value, String> {
                     variants.push(
                         json!({ "tier": tier, "size": size, "format": "rgba8", "file": file, "bytes": bytes, "gpu": gpu }),
                     );
-                    for format in BlockFormat::ALL {
+                    for &format in formats {
                         let blocks = crate::blocks::compress(&maps, format).map_err(|e| format!("{key}: {e}"))?;
+                        lost.insert(format.name().into(), crate::blocks::lost(&maps, &blocks)?.report());
                         let (file, bytes) = write(&at_tier, Some(&blocks))?;
                         variants.push(json!({
                             "tier": tier, "size": size, "format": format.name(), "file": file, "bytes": bytes,
@@ -229,6 +223,7 @@ pub fn pack(job: Pack) -> Result<Value, String> {
             "encode_ms": (encode_start.elapsed().as_secs_f64() * 1000.0).round(),
             "triangles": baked.report.triangles,
             "textures": baked.textures.as_ref().map(|t| [t.width, t.height]),
+            "lost": lost,
             "texel": baked.report.texel,
             "warnings": baked.report.warnings,
         }));

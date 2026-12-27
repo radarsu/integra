@@ -6,6 +6,21 @@ use integra_math::vec::{dot, normalize_or_zero, sub};
 use super::*;
 use crate::fill::{EFFECTS_FILL, FillStats, Screen};
 
+/// How far a model drawn may stray from its full mesh where it is seen in view: `metres` as drawn,
+/// at `scale` times its own size.
+#[derive(Clone, Copy)]
+pub(crate) struct Slack {
+    metres: f32,
+    scale: f32,
+}
+
+impl Slack {
+    /// In the model's own metres, or in a shadow map a `texel` (metres) if that is more.
+    pub(crate) fn within(self, texel: Option<f32>) -> f32 {
+        self.metres.max(texel.unwrap_or(0.0)) / self.scale.max(1e-6)
+    }
+}
+
 /// One frame's decisions, made on the CPU before encoding.
 pub(crate) struct Plan {
     /// Main camera uniform, reused while jittering samples of one still image.
@@ -22,12 +37,9 @@ pub(crate) struct Plan {
     pub(crate) slot_models: Vec<usize>,
     /// Per draw slot, the share of its strand hair drawn in view and into shadows.
     pub(crate) strand_shares: Vec<[f32; 2]>,
-    /// Per draw slot, whether its model's far level is drawn for its surface
-    /// (`integra_model::far`).
-    pub(crate) far: Vec<bool>,
-    /// Per draw slot, how far its model's far level strays from its surface as drawn, metres
-    /// (infinite: it has none): a shadow map draws it wherever that is within a texel there.
-    pub(crate) far_error: Vec<f32>,
+    /// Per draw slot, how far its surface may stray from its model's full mesh for what is seen of
+    /// it in view.
+    pub(crate) slack: Vec<Slack>,
     /// Per cascade, the world size of one of its texels, metres.
     pub(crate) cascade_texels: Vec<f32>,
     /// Whether this encoding needs to populate the shadow atlas.
@@ -976,7 +988,7 @@ impl Renderer {
         };
         let receivers = (0..cascades.len()).map(|c| receivers.rect(c)).collect();
         self.profiler.mark("prepare draws");
-        let (far, far_error) = self.upload_draws(&instances, &tags, &motion, camera.eye, tan_half, h);
+        let slack = self.upload_draws(&instances, &tags, &motion, camera.eye, tan_half, h);
         // The history's work, once the models whose motion is drawn are known.
         let velocities = self.temporal.as_ref().is_some_and(|_| self.moved.upload(&self.device, &self.queue).is_some());
         let temporal = match &mut self.targets.temporal {
@@ -1023,8 +1035,7 @@ impl Renderer {
             cascades: casting,
             slot_models: instances.iter().map(|m| m.model.0).collect(),
             strand_shares: self.strand_shares.clone(),
-            far,
-            far_error,
+            slack,
             cascade_texels: cascades.iter().map(|c| c.texel).collect(),
             shadows,
             skin: true,
@@ -1081,10 +1092,8 @@ impl Renderer {
 
     /// The draw uniforms of `models`, one slot each, `tags` their tags (one per slot, or none),
     /// `motion` which model each is a frame later and whether its motion is drawn (one per slot
-    /// under temporal anti-aliasing, else none: `temporal::Moved`): per slot, whether its model's
-    /// far level stands in for its surface, seen from `eye` through a camera with `tan_half_fov`
-    /// and `height` pixels (`integra_model::far::stands_in`), and how far that level strays as
-    /// drawn (metres; infinite where there is none).
+    /// under temporal anti-aliasing, else none: `temporal::Moved`): per slot, how far its surface may
+    /// stray, seen from `eye` through a camera with `tan_half_fov` and `height` pixels.
     pub(crate) fn upload_draws(
         &mut self,
         models: &[&ModelInstance],
@@ -1093,7 +1102,7 @@ impl Renderer {
         eye: [f32; 3],
         tan_half_fov: f32,
         height: f32,
-    ) -> (Vec<bool>, Vec<f32>) {
+    ) -> Vec<Slack> {
         self.cloth.live.clear();
         self.strand_shares.clear();
         if models.len() as u64 > self.draws.capacity {
@@ -1114,10 +1123,9 @@ impl Renderer {
         }
         if models.is_empty() {
             self.draw_bytes.clear();
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
-        let mut far = Vec::with_capacity(models.len());
-        let mut far_error = Vec::with_capacity(models.len());
+        let mut slack = Vec::with_capacity(models.len());
         self.draw_bytes.resize(models.len() * DRAW_STRIDE as usize, 0);
         // Compute skinning (skinning.rs) while its pipelines are the ones drawn with: each
         // instance's run of the skinned vertices.
@@ -1196,11 +1204,11 @@ impl Renderer {
             let to = sub(center, eye);
             let distance = dot(to, to).sqrt();
             let scale = dot([t[0][0], t[0][1], t[0][2]], [t[0][0], t[0][1], t[0][2]]).sqrt();
-            let strays = model.far.as_ref().map_or(f32::INFINITY, |level| level.error * scale);
-            far.push(strays.is_finite() && integra_model::far::stands_in(strays, distance, tan_half_fov, height));
-            far_error.push(strays);
+            // Where it is nearest the eye.
+            let nearest = (distance - model.radius * scale).max(0.0);
+            slack.push(Slack { metres: integra_model::far::allowed(nearest, tan_half_fov, height), scale });
             if let Some(strands) = &model.strands {
-                let least = model.far.as_ref().and_then(|f| f.strands).unwrap_or(strands::LEAST_SHARE);
+                let least = model.least_strands.unwrap_or(strands::LEAST_SHARE);
                 let share = strands::share(distance, tan_half_fov, height, strands.detail, least);
                 // As many as the settings draw; into the shadows only above their share for it.
                 let share = share * self.settings.strands;
@@ -1235,6 +1243,6 @@ impl Renderer {
             let keep = self.temporal.is_some();
             skin.prepare(&self.device, &self.draws.buffer, layout, size_of::<DrawUniform>() as u64, keep);
         }
-        (far, far_error)
+        slack
     }
 }

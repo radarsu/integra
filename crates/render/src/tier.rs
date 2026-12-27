@@ -398,6 +398,7 @@ macro_rules! tagged {
         scene![
             wgsl!("skin.wgsl"),
             wgsl!("draw.wgsl"),
+            wgsl!("surface/mapped.wgsl"),
             wgsl!("model.wgsl"),
             wgsl!("skin_vertex.wgsl").when(When::Skin(false)),
             wgsl!("skin_compute.wgsl", Tier::High).when(When::Skin(true)),
@@ -437,6 +438,7 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
         // Keep the scene layout switches in the pipeline key, even though
         // reachability drops their unused functions and texture declarations.
         scene![
+            wgsl!("surface/mapped.wgsl"),
             wgsl!("static_mesh.wgsl"),
             wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
             wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),
@@ -447,6 +449,7 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
         "mesh directional",
         BOTH,
         scene![@sources [wgsl!("indirect_fallback.wgsl"), wgsl!("lights_off.wgsl"), NOISE_HASHED],
+            wgsl!("surface/mapped.wgsl"),
             wgsl!("static_mesh.wgsl"),
             wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
             wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),
@@ -456,6 +459,7 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
         "mesh plain",
         BOTH,
         scene![
+            wgsl!("surface/mapped.wgsl"),
             wgsl!("static_mesh.wgsl"),
             wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
             wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),
@@ -466,6 +470,7 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
         "static mesh",
         BOTH,
         dressed![
+            wgsl!("surface/mapped.wgsl"),
             wgsl!("static_mesh.wgsl"),
             wgsl!("leaf_cards.wgsl"),
             // The map's ground read from its bake (ground_cache.rs).
@@ -491,6 +496,7 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
         scene![
             wgsl!("skin.wgsl"),
             wgsl!("draw.wgsl"),
+            wgsl!("surface/mapped.wgsl"),
             wgsl!("model.wgsl"),
             wgsl!("skin_vertex.wgsl").when(When::Skin(false)),
             wgsl!("skin_compute.wgsl", Tier::High).when(When::Skin(true)),
@@ -588,6 +594,7 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
         crate::ground_cache::MODULE,
         &[Tier::High],
         dressed![
+            wgsl!("surface/mapped.wgsl"),
             wgsl!("static_mesh.wgsl"),
             wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
             wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),

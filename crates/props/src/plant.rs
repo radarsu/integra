@@ -121,6 +121,10 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    /// Added to the code of a tended plant's cards (a yard's tree, a pine in its pot): as small as it
+    /// is and standing where one walks, it is cleared from the camera's way no wider than grass is.
+    pub const TENDED: f32 = 0.25;
+
     pub fn code(self) -> f32 {
         match self {
             Pattern::Broad => 0.0,

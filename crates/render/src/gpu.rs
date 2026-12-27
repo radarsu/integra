@@ -458,12 +458,15 @@ pub(crate) const IMAGE_PIPELINES: &str = "image renderers build the image pipeli
 pub(crate) struct GpuModel {
     pub(crate) vertices: wgpu::Buffer,
     pub(crate) indices: wgpu::Buffer,
-    /// Its surface and its hair cards (its far level's indices follow).
+    /// Its surface and its hair cards (its levels' indices follow).
     pub(crate) index_count: u32,
     /// Indices from here on are hair cards (drawn by the hair pipelines).
     pub(crate) hair_start: u32,
-    /// Its far level of detail, drawn for its surface where that stands in for it.
-    pub(crate) far: Option<FarLevel>,
+    /// Its levels of detail, finest first, drawn for its surface where they stray little enough
+    /// ([`GpuModel::within`]).
+    pub(crate) levels: Vec<GpuLevel>,
+    /// The least share of its strands drawn, if it says (`integra_model::Baked::least_strands`).
+    pub(crate) least_strands: Option<f32>,
     /// Simulated cloth: its triangles (indices from its first vertex) and where its vertices
     /// start in `vertices`.
     pub(crate) cloth: Option<GpuCloth>,
@@ -482,6 +485,13 @@ pub(crate) struct GpuModel {
 }
 
 impl GpuModel {
+    /// The indices its surface is drawn by where it may stray `metres` (its own, unscaled) from its
+    /// full mesh: its coarsest level that strays no farther.
+    pub(crate) fn within(&self, metres: f32) -> std::ops::Range<u32> {
+        let level = self.levels.iter().rev().find(|level| level.error <= metres);
+        level.map_or(0..self.hair_start, |level| level.indices.clone())
+    }
+
     /// Free what is its own now (*What is let go is destroyed*): its buffers and textures, not the
     /// stand-ins it shares with other models.
     pub(crate) fn destroy(&self) {
@@ -513,14 +523,11 @@ impl GpuModel {
     }
 }
 
-/// A model's far level of detail on the GPU (`integra_model::far`): its indices, after the
-/// model's own, how far it strays from the model's surface (metres), and the least share of its
-/// strands drawn.
-pub(crate) struct FarLevel {
+/// A model's level of detail on the GPU (`integra_model::far`): its indices, after the model's
+/// own, and how far it strays from the model's surface (metres).
+pub(crate) struct GpuLevel {
     pub(crate) indices: std::ops::Range<u32>,
     pub(crate) error: f32,
-    /// The least share of its strands drawn (`integra_model::far::Far::strands`).
-    pub(crate) strands: Option<f32>,
 }
 
 pub(crate) struct GpuCloth {
@@ -991,12 +998,12 @@ pub(crate) async fn open_device(
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("integra"),
-            // Block-compressed textures wherever the adapter decodes them ([`Compressed`]), at
+            // Block-compressed textures wherever the adapter decodes them (`Renderer::compressed_formats`), at
             // every tier. Timestamps for the passes' GPU time (`timing`), where the adapter has
             // them: never at `Fallback` (WebGL2 has no queries, whatever a borrowed native context
             // reports). Pipeline cache natively on Vulkan to share compiled stages across PSOs.
             required_features: adapter.features()
-                & (Compressed::FEATURES
+                & (crate::models::BLOCK_FEATURES
                     | cache_feature
                     | if Tier::of(adapter) >= Tier::High {
                         wgpu::Features::TIMESTAMP_QUERY | crate::static_mesh::multi_draw_features(adapter.features())

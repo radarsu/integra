@@ -76,14 +76,15 @@
 //! - [`stairs::Stairs`]: a flight with nosings and strings.
 //! - [`block::Block`]: a plain bevelled box, for what a kit needs square.
 //! - [`soft::Cloth`] (hanging or stretched level), [`soft::Tuft`] (blades and leaves),
-//!   [`soft::Foliage`] (leafy masses) and [`soft::Litter`] (fallen leaves, pebbles, rubble):
+//!   [`soft::Foliage`] (small leafy masses: a tree or a shrub is a kit's plant) and [`soft::Litter`] (fallen leaves, pebbles, rubble):
 //!   the soft things of set dressing, thin and double-sided where seen from both sides.
 //!
 //! ## Kits
 //!
 //! [`kit::Kit`] is a named part written as JSON (`data/kits/` in a game): material slots, parts
 //! (each a generator with parameters, or a baked SDF model recipe, placed, repeated, in a slot,
-//! at some levels only), the distances its levels change at and its triangle budgets.
+//! at some levels only), plants of their own ([`plants::Planted`]), the distances its levels
+//! change at and its triangle budgets.
 //! [`kit::Library`] holds a game's kits by key. See [`kit`] for the format.
 //!
 //! ## Presentation only
@@ -106,6 +107,7 @@ pub mod lattice;
 pub mod leaf;
 pub mod loose;
 mod math;
+pub mod plants;
 pub mod plaster;
 pub use integra_mesh::order;
 pub mod roof;
