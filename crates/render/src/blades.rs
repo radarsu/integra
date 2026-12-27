@@ -255,6 +255,25 @@ impl BladeFields {
         BladesId(self.fields.len() - 1)
     }
 
+    /// Take the blades rooted where `cut` says (`(x, z)`, world metres) out of field `id`; the others
+    /// stand, and thin out with distance, exactly as they did.
+    pub(crate) fn cut(&mut self, queue: &wgpu::Queue, id: BladesId, cut: impl Fn(f32, f32) -> bool) {
+        let Some(Some(field)) = self.fields.get_mut(id.0) else { return };
+        let gone = |b: &GpuBlade| cut(b.position[0], b.position[2]);
+        let Some(first) = field.packed.iter().position(gone) else { return };
+        let mut at = 0;
+        field.packed.retain(|b| {
+            at += 1;
+            at <= first || !gone(b)
+        });
+        field.count = field.packed.len() as u32;
+        // What stands before the first one gone is where it was.
+        if first < field.packed.len() {
+            let offset = (first * size_of::<GpuBlade>()) as u64;
+            uploads::write_buffer(queue, &field.buffer, offset, bytemuck::cast_slice(&field.packed[first..]));
+        }
+    }
+
     /// Take over the fields of `lost` (a renderer's whose device is gone), each made again on this
     /// device under its own id from its blades as they were packed (`keep.rs`).
     pub(crate) fn take_over(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lost: BladeFields) {
@@ -309,7 +328,10 @@ impl BladeFields {
             // The shader fades by distance to each root. Round the bound towards the eye to
             // allow for shader arithmetic, and keep one extra rank bucket for UNORM8 packing.
             let root_share = kept(root_distance, blades.fade) / (1.0 - RANK_WINDOW) + 1.0 / 255.0;
-            let count = ((share.min(root_share) * field.count as f32).ceil() as u32 + 1).min(field.count);
+            // Those whose rank may still stand: counted by the ranks themselves, since a field some
+            // were cut out of ([`BladeFields::cut`]) no longer holds as many of each.
+            let last = (share.min(root_share) * 255.0).ceil();
+            let count = field.packed.partition_point(|b| f32::from(b.tip[3]) <= last) as u32;
             let vertices = if nearest < NEAR_DISTANCE {
                 0..2 * NEAR_SEGMENTS + 1
             } else {
@@ -355,6 +377,7 @@ fn blade_buffer(device: &wgpu::Device, queue: &wgpu::Queue, packed: &[GpuBlade])
     uploads::buffer_init(device, queue, &wgpu::util::BufferInitDescriptor {
         label: Some("blades"),
         contents: if packed.is_empty() { &[0u8; size_of::<GpuBlade>()] } else { bytemuck::cast_slice(packed) },
-        usage: wgpu::BufferUsages::VERTEX,
+        // (Written again where blades are cut out of it.)
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
     })
 }

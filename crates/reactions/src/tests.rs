@@ -69,6 +69,14 @@ const RULES: &str = r#"{
   ]
 }"#;
 
+/// [`RULES`] with no rule for fire on grass, not even the one that does nothing: fire is nothing to
+/// any bare ground.
+fn fireproof() -> String {
+    let rules = RULES.replace("    { \"when\": \"fire\", \"on\": \"grass\" },\n", "");
+    assert_ne!(rules, RULES);
+    rules
+}
+
 struct Lab {
     world: World,
     rules: Rules,
@@ -76,7 +84,11 @@ struct Lab {
 
 impl Lab {
     fn new() -> Lab {
-        let rules = Rules::from_json(RULES).expect("the test rules parse");
+        Lab::of(RULES)
+    }
+
+    fn of(rules: &str) -> Lab {
+        let rules = Rules::from_json(rules).expect("the test rules parse");
         let mut world = World::new(Arc::new(register(Schema::builder()).build()));
         rules.spawn(&mut world);
         Lab { world, rules }
@@ -253,11 +265,18 @@ fn roll(state: &mut u64) -> f32 {
 /// A host that says where its ground is plain is asked for far less of it, and nothing comes out
 /// differently: bodies of every size wander a shore for a long while, over its meadow, its lake,
 /// its rock, its seep and its ledge, while every stimulus rains on it, once under a host that
-/// tells and once under the same one that does not, and the two worlds are the same at every tick.
+/// tells and once under the same one that does not, and the two worlds are the same at every tick;
+/// by rules under which fire does something to the meadow, and by ones under which it does not.
 #[test]
 fn a_host_that_says_where_its_ground_is_plain_changes_nothing_but_what_it_is_asked() {
+    for rules in [RULES, &fireproof()] {
+        plain_ground_changes_nothing(rules);
+    }
+}
+
+fn plain_ground_changes_nothing(rules: &str) {
     let play = |tells: bool| {
-        let mut lab = Lab::new();
+        let mut lab = Lab::of(rules);
         let shore = Shore {
             grass: lab.material("grass"),
             water: lab.material("water"),
@@ -311,6 +330,37 @@ fn a_host_that_says_where_its_ground_is_plain_changes_nothing_but_what_it_is_ask
     assert!(told.2 > 1000, "the bodies were hardly touched: {} body ticks in a status", told.2);
     println!("asked for its ground {} times telling, {} not; {} body ticks in a status", told.3, asked.3, told.2);
     assert!(told.3 * 2 < asked.3, "a host that tells was asked for its ground {} times, one that does not {}", told.3, asked.3);
+}
+
+/// A body in flames on bare rock passes its fire to the floor all round it, and the host is never
+/// asked for that floor: fire does nothing to it. Where oil lies on it, it is asked for the oil's
+/// cell alone, and the oil goes up.
+#[test]
+fn ground_a_stimulus_does_nothing_to_is_not_asked_for() {
+    let mut lab = Lab::of(&fireproof());
+    let shore = Shore {
+        grass: lab.material("grass"),
+        water: lab.material("water"),
+        oil: lab.material("oil"),
+        tells: true,
+        asked: Default::default(),
+    };
+    let (fire, oil) = (lab.rules.stimulus("fire").unwrap(), lab.material("oil"));
+    let at = Vec3::new(12.0, 0.0, -1.0);
+    let burn = |lab: &mut Lab| {
+        shore.asked.set(0);
+        let heat = Application { entities: false, ..Application::new(fire, at, 2.0, EntityId::NONE) };
+        apply(&mut lab.world, &shore, &[], &[heat]);
+        shore.asked.get()
+    };
+    assert_eq!(burn(&mut lab), 0, "bare rock was asked for");
+
+    let mut field = lab.field();
+    let slick = field.coord(at.x + 1.0, at.z);
+    field.set(slick, Cell { ground: oil as u8 + 1, ..Cell::default() });
+    field.store(&mut lab.world);
+    assert_eq!(burn(&mut lab), 1, "only the oil's cell needs its ground");
+    assert_eq!(lab.field().get(slick).ground(), Some(lab.material("fire")));
 }
 
 /// What a field rule makes lasts as long as the rule says, where it says, else as long as the

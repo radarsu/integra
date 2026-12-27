@@ -198,13 +198,15 @@ pub struct Streamer<L: Layout> {
     /// Asked and not had: each's key and the priority it was last given.
     asked: BTreeMap<L::Cell, (String, f32)>,
     held: BTreeSet<L::Cell>,
+    /// Those of them to be had again ([`Streamer::renew_where`]), held as they were until they are.
+    renew: BTreeSet<L::Cell>,
 }
 
 impl<L: Layout> Streamer<L> {
     /// A streamer over `layout`, its keys starting with `prefix` (its own: no other's may start
     /// with it).
     pub fn new(prefix: impl Into<String>, layout: L) -> Streamer<L> {
-        Streamer { layout, prefix: prefix.into(), round: 0, asked: BTreeMap::new(), held: BTreeSet::new() }
+        Streamer { layout, prefix: prefix.into(), round: 0, asked: BTreeMap::new(), held: BTreeSet::new(), renew: BTreeSet::new() }
     }
 
     pub fn layout(&self) -> &L {
@@ -242,6 +244,7 @@ impl<L: Layout> Streamer<L> {
         let dropped: Vec<L::Cell> = self.held.iter().copied().filter(|&c| far(c)).collect();
         for cell in &dropped {
             self.held.remove(cell);
+            self.renew.remove(cell);
         }
         self.asked.retain(|&cell, (key, _)| {
             let kept = !far(cell);
@@ -261,6 +264,7 @@ impl<L: Layout> Streamer<L> {
             {
                 arrived.push((cell, built));
                 self.asked.remove(&cell);
+                self.renew.remove(&cell);
                 self.held.insert(cell);
             } else if !builds.asked(key) {
                 // Lost on the way (a worker that could not be kept): asked again below.
@@ -279,7 +283,7 @@ impl<L: Layout> Streamer<L> {
             if self.asked.len() >= budget.out {
                 break;
             }
-            if self.held.contains(&cell) || self.asked.contains_key(&cell) {
+            if self.held.contains(&cell) && !self.renew.contains(&cell) || self.asked.contains_key(&cell) {
                 continue;
             }
             let Some(recipe) = job(cell) else { continue };
@@ -318,24 +322,23 @@ impl<L: Layout> Streamer<L> {
     /// Let `cell` go (held or asked), to be asked again as it then is.
     pub fn forget<B: Builder>(&mut self, builds: &B, cell: L::Cell) {
         self.held.remove(&cell);
+        self.renew.remove(&cell);
         if let Some((key, _)) = self.asked.remove(&cell) {
             builds.forget(&key);
         }
     }
 
-    /// Let go of the held cells `which` says (none asked changes): those let go.
-    pub fn drop_where(&mut self, which: impl Fn(L::Cell) -> bool) -> Vec<L::Cell> {
-        let gone: Vec<L::Cell> = self.held.iter().copied().filter(|&c| which(c)).collect();
-        for cell in &gone {
-            self.held.remove(cell);
-        }
-        gone
+    /// Ask the held cells `which` says again as they then are, each held as it was (and counted so)
+    /// until it comes: it arrives once more, in its place.
+    pub fn renew_where(&mut self, which: impl Fn(L::Cell) -> bool) {
+        self.renew.extend(self.held.iter().copied().filter(|&c| which(c)));
     }
 
     /// Let every cell go, for a new round (what they are asked with changed): those held.
     pub fn clear<B: Builder>(&mut self, builds: &B) -> Vec<L::Cell> {
         builds.forget(&format!("{}{}:", self.prefix, self.round));
         self.asked.clear();
+        self.renew.clear();
         self.round += 1;
         std::mem::take(&mut self.held).into_iter().collect()
     }
@@ -520,6 +523,28 @@ mod tests {
             taken += next.arrived.len();
         }
         assert!(s.ready([5.0, 0.0, 0.5], 25.0));
+    }
+
+    #[test]
+    fn a_cell_renewed_is_held_until_it_comes_again() {
+        let (mut s, b) = (Streamer::new("s", Grid { size: 1 }), Fake::default());
+        let reach = Reach::new(0.4, 1.0);
+        step(&mut s, &b, 0.5, reach, BIG);
+        b.finish_all();
+        assert_eq!(step(&mut s, &b, 0.5, reach, BIG).arrived.len(), 1);
+        s.renew_where(|c| c == [0, 0]);
+        s.renew_where(|c| c == [9, 9]);
+        let asked = step(&mut s, &b, 0.5, reach, BIG);
+        assert!(asked.dropped.is_empty() && asked.arrived.is_empty());
+        assert!(s.held([0, 0]) && s.asked([0, 0]) && s.ready([0.5, 0.0, 0.5], 0.4), "asked, and there meanwhile");
+        b.finish_all();
+        assert_eq!(step(&mut s, &b, 0.5, reach, BIG).arrived.len(), 1, "it comes once more");
+        assert_eq!((step(&mut s, &b, 0.5, reach, BIG).arrived.len(), s.out()), (0, 0), "and only once");
+        // Left behind while it is asked again, it is let go like any other.
+        s.renew_where(|_| true);
+        step(&mut s, &b, 0.5, reach, BIG);
+        assert_eq!(step(&mut s, &b, 50.5, reach, BIG).dropped, [[0, 0]]);
+        assert!(!s.asked([0, 0]));
     }
 
     #[test]

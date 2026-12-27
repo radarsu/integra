@@ -34,6 +34,8 @@
 //! - the link and the netcode now and then, a `net` event ([`network`]), and why a state was not
 //!   what the prediction had ([`network::miss`]); each correction of the player's own position
 //!   ([`correction`]), each cue played and withdrawn ([`cues`]); the heap ([`heap`]);
+//! - what is heavy: whatever goes on in the game weighed by what the frames cost while it does, a
+//!   `weighed` event ([`heavy`]);
 //! - what looks wrong, noticed as it happens ([`anomalies`]), and when the log goes to the server
 //!   by itself, with the journal ([`Reports`]), with pictures of the last moments ([`shots`]);
 //! - the pace of the frames, for a stats panel ([`pace`]).
@@ -46,6 +48,7 @@ use serde_json::{Map, Value, json};
 
 pub mod anomalies;
 pub mod costs;
+pub mod heavy;
 pub mod network;
 pub mod pace;
 mod reports;
@@ -84,11 +87,14 @@ impl Laps {
         self.at = now;
     }
 
-    /// A part of the frame (`phase`) ended at `now`.
+    /// A part of the frame (`phase`) ended at `now`: one that ends more than once in a frame (its
+    /// work done in turns with another's) is all of its turns.
     pub fn lap(&mut self, phase: &'static str, now: Option<f64>) {
         let Some(now) = now else { return };
-        if let Some(last) = self.at.replace(now) {
-            self.laps.push((phase, now - last));
+        let Some(last) = self.at.replace(now) else { return };
+        match self.laps.iter_mut().find(|(p, _)| *p == phase) {
+            Some((_, ms)) => *ms += now - last,
+            None => self.laps.push((phase, now - last)),
         }
     }
 

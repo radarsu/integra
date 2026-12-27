@@ -282,33 +282,52 @@ impl Mesh {
         vertices: &[V],
         indices: &[u32],
     ) -> Mesh {
+        Self::with(device, queue, label, Self::vertices(device, queue, label, vertices), indices)
+    }
+
+    /// A mesh of `indices` whose vertices, `bytes` of them in all, are still to be written.
+    pub(crate) fn reserved(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, bytes: u64, indices: &[u32]) -> Mesh {
+        let vertices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self::with(device, queue, label, vertices, indices)
+    }
+
+    fn with(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, vertices: wgpu::Buffer, indices: &[u32]) -> Mesh {
         // WebGL reserves the all-ones index for primitive restart. Check the
         // page-relative values, since multi-draw can span several chunks.
         if indices.iter().all(|&i| i < u16::MAX as u32) {
             let small: Vec<_> = indices.iter().map(|&i| i as u16).collect();
-            Self::from_slices(device, queue, label, vertices, &small)
+            Self::of(device, queue, label, vertices, &small)
         } else {
-            Self::from_slices(device, queue, label, vertices, indices)
+            Self::of(device, queue, label, vertices, indices)
         }
     }
 
-    fn from_slices<V: Pod, I: Pod>(
+    fn vertices<V: Pod>(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, vertices: &[V]) -> wgpu::Buffer {
+        uploads::buffer_init(
+            device,
+            queue,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(vertices),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            },
+        )
+    }
+
+    fn of<I: Pod>(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         label: &str,
-        vertices: &[V],
+        vertices: wgpu::Buffer,
         indices: &[I],
     ) -> Mesh {
         Mesh {
-            vertices: uploads::buffer_init(
-                device,
-                queue,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: bytemuck::cast_slice(vertices),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                },
-            ),
+            vertices,
             indices: uploads::buffer_init(
                 device,
                 queue,
@@ -331,7 +350,8 @@ impl Mesh {
     }
 
     pub(crate) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, data: &MeshData) -> Mesh {
-        Mesh::from_slices(device, queue, label, &data.vertices, &data.indices)
+        let vertices = Self::vertices(device, queue, label, &data.vertices);
+        Mesh::of(device, queue, label, vertices, &data.indices)
     }
 
     /// Free its buffers now (*What is let go is destroyed*).

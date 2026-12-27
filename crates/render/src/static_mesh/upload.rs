@@ -60,6 +60,7 @@ impl StaticMeshes {
             groups: std::collections::HashMap::new(),
             maps: Vec::new(),
             revision: 0,
+            shades: 0,
             meshes: Vec::new(),
             sways: Vec::new(),
             land_group: None,
@@ -151,24 +152,99 @@ impl StaticMeshes {
         vertices: &[BuiltVertex],
         indices: &[u32],
     ) -> MeshId {
-        assert!(indices.len().is_multiple_of(3));
-        assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
-        let bytes = match self.packed_vertices {
-            true => bytes_of_each(vertices, packed::built),
-            false => bytemuck::cast_slice(vertices).to_vec(),
-        };
-        let mesh = Mesh::new(device, queue, "built mesh", &bytes, indices);
+        let id = self.reserve_built(device, queue, vertices, indices);
+        self.write_built(queue, id, 0, vertices);
+        id
+    }
+
+    /// A building mesh of `vertices` and `indices`, but for its vertices, still to be written
+    /// ([`StaticMeshes::write_built`]).
+    pub(crate) fn reserve_built(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[BuiltVertex],
+        indices: &[u32],
+    ) -> MeshId {
         let has = |bit: u32| vertices.iter().any(|v| v.dressing & bit != 0);
         let handed = [has(BuiltVertex::NEAR), has(BuiltVertex::STAND_IN)];
         if handed != [false; 2] {
             self.handed.insert(self.meshes.len(), handed);
         }
-        self.meshes.push(Some((mesh, Shading::Built)));
-        self.sources.push(Some(MeshSource::Bytes { label: "built mesh", vertices: bytes, indices: indices.to_vec() }));
-        self.sways.push(false);
-        self.bounds.push(bounding_sphere(vertices.iter().map(|v| v.position)));
+        let stride = self.built_stride();
+        self.reserve(device, queue, Shading::Built, stride, vertices.iter().map(|v| v.position), false, indices)
+    }
+
+    /// A plain mesh of `vertices` and `indices`, but for its vertices, still to be written
+    /// ([`StaticMeshes::write_plain`]). Never merged with others, however small.
+    pub(crate) fn reserve_plain(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[MeshVertex],
+        indices: &[u32],
+    ) -> MeshId {
+        let (sways, stride) = (vertices.iter().any(|v| v.sway > 0.0), self.vertex_bytes());
+        self.reserve(device, queue, Shading::Plain, stride, vertices.iter().map(|v| v.position), sways, indices)
+    }
+
+    /// Room for a mesh of vertices at `positions`, `stride` bytes each, and its `indices`.
+    #[allow(clippy::too_many_arguments)]
+    fn reserve(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shading: Shading,
+        stride: usize,
+        positions: impl ExactSizeIterator<Item = [f32; 3]> + Clone,
+        sways: bool,
+        indices: &[u32],
+    ) -> MeshId {
+        assert!(indices.len().is_multiple_of(3));
+        assert!(indices.iter().all(|&i| (i as usize) < positions.len()));
+        let label = "reserved mesh";
+        let bytes = vec![0; positions.len() * stride];
+        let mesh = Mesh::reserved(device, queue, label, bytes.len() as u64, indices);
+        self.meshes.push(Some((mesh, shading)));
+        self.sources.push(Some(MeshSource::Bytes { label, vertices: bytes, indices: indices.to_vec() }));
+        self.sways.push(sways);
+        self.bounds.push(bounding_sphere(positions));
         self.merge_sources.push(None);
         MeshId(self.meshes.len() - 1)
+    }
+
+    /// The bytes a vertex of a building's mesh takes on the GPU.
+    fn built_stride(&self) -> usize {
+        if self.packed_vertices { size_of::<packed::PackedBuilt>() } else { size_of::<BuiltVertex>() }
+    }
+
+    /// Write `vertices` over building mesh `id`'s from `first` on, each where it was: only what it is
+    /// shaded by may differ, so what was made of the mesh's shape (its bounds, the shadows cached of
+    /// it) stands. Nothing for a mesh removed.
+    pub(crate) fn write_built(&mut self, queue: &wgpu::Queue, id: MeshId, first: usize, vertices: &[BuiltVertex]) {
+        let bytes = match self.packed_vertices {
+            true => bytes_of_each(vertices, packed::built),
+            false => bytemuck::cast_slice(vertices).to_vec(),
+        };
+        self.write_vertices(queue, id, Shading::Built, first * self.built_stride(), &bytes);
+    }
+
+    /// Write `vertices` over plain mesh `id`'s from `first` on ([`StaticMeshes::reserve_plain`]), as
+    /// [`StaticMeshes::write_built`] writes a building's.
+    pub(crate) fn write_plain(&mut self, queue: &wgpu::Queue, id: MeshId, first: usize, vertices: &[MeshVertex]) {
+        self.write_vertices(queue, id, Shading::Plain, first * self.vertex_bytes(), &self.gpu_vertices(vertices));
+    }
+
+    /// Write `bytes` over the vertices of mesh `id`, shaded as `shading`, from the byte `at` on.
+    fn write_vertices(&mut self, queue: &wgpu::Queue, id: MeshId, shading: Shading, at: usize, bytes: &[u8]) {
+        let Some(Some((mesh, _))) = self.meshes.get(id.0).filter(|m| m.as_ref().is_some_and(|(_, s)| *s == shading)) else {
+            return;
+        };
+        uploads::write_buffer(queue, &mesh.vertices, at as u64, bytes);
+        if let Some(MeshSource::Bytes { vertices, .. }) = &mut self.sources[id.0] {
+            vertices[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        self.shades = self.shades.wrapping_add(1);
     }
 
     /// Keep surface maps for textured meshes to be made with.
@@ -347,7 +423,6 @@ impl StaticMeshes {
     }
 
     /// The bytes a vertex of a mesh takes on the GPU, as meshes are uploaded.
-    #[cfg(test)]
     pub(crate) fn vertex_bytes(&self) -> usize {
         if self.packed_vertices { size_of::<packed::PackedVertex>() } else { size_of::<MeshVertex>() }
     }

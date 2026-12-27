@@ -30,6 +30,9 @@
 //!   every effect alone at its densest age (`--each`, its marginal milliseconds, held to a
 //!   `--baseline`), each kind of thing the heavy load hands over (`--features`), and milliseconds
 //!   per unit of `integra_vfx::Cost` fitted (`--calibrate`).
+//! - `integra vfx weigh [name…]` says what is heavy ([`weigh`]): everything of the game that plays an
+//!   effect ([`Game::things`]), by what its effects take of a frame, and which heavy one could not come
+//!   on gently in a crowd; it fails if any could not.
 //! - `integra vfx compare <a> <b>` (or `<effect> --rev <git-rev>`) draws two effects on the same
 //!   stage: a sheet with one's row above the other's, a film of them side by side, and both's
 //!   look with what changed between them ([`compare`]).
@@ -57,6 +60,7 @@ mod preview;
 mod sheets;
 mod shoot;
 mod stage;
+mod weigh;
 
 use std::path::PathBuf;
 
@@ -71,6 +75,7 @@ pub use explain::ExplainArgs;
 pub use lint::LintArgs;
 pub use preview::PreviewArgs;
 pub use stage::{Backdrop, StageArgs};
+pub use weigh::WeighArgs;
 
 #[derive(clap::Subcommand)]
 pub enum VfxCommand {
@@ -104,6 +109,10 @@ pub enum VfxCommand {
     /// sheet with one's row above the other's, a film side by side, both's look and what changed.
     /// With `--strict`, fails if a `warn` finding of the second stands or it is over budget.
     Compare(CompareArgs),
+    /// What is heavy: everything of the game that plays an effect (a skill, a monster, a prop, a weather,
+    /// the world itself), weighed by what its effects take of a frame at their dearest; fails if a heavy
+    /// one could not come on gently in a crowd. No renderer.
+    Weigh(WeighArgs),
     /// What effects cost a GPU, pass by pass, from timestamp queries, at each size and preset: the
     /// stage with 0, 1, 4 and 16 volumes and with a heavy load of effects; with `--each`, every
     /// effect alone at its densest age (its marginal milliseconds over the empty stage); with
@@ -127,6 +136,8 @@ pub struct Game {
     /// biggest surge; an effect no skill names is not in it): what `vfx bench --each` plays an
     /// effect at besides its authored size ([`integra_vfx::Effect::scale_for`]).
     pub sizes: Box<dyn Fn() -> std::collections::BTreeMap<String, f32>>,
+    /// Everything of the game that plays an effect, and what it plays: what `vfx weigh` weighs.
+    pub things: Box<dyn Fn() -> Vec<integra_vfx::Thing>>,
 }
 
 /// A character to stage effects on: its recipe, and the moveset its idle is the gait of.
@@ -144,6 +155,7 @@ pub fn run(command: VfxCommand, game: &Game) -> Result<Value, String> {
         VfxCommand::Explain(args) => explain::explain(args, game),
         VfxCommand::Preview(args) => preview::preview(args, game),
         VfxCommand::Compare(args) => compare::compare(args, game),
+        VfxCommand::Weigh(args) => weigh::weigh(args, game),
         VfxCommand::Bench(args) => bench::bench(args, game),
     }
 }

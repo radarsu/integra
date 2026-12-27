@@ -71,6 +71,35 @@ fn what_walks_into_a_scene_kept_finds_its_shadows_whole() {
     }
 }
 
+/// A mesh of it shaded anew where it stands (`Renderer::write_built`) is drawn so in the next frame, and
+/// kept again after.
+#[test]
+fn a_scene_kept_is_drawn_again_when_a_mesh_of_it_is_shaded_anew() {
+    let base = on_its_own(Settings { shadow_resolution: 128, clouds: CloudDetail::Off, ..Settings::default() });
+    let Some(mut renderer) = open(base) else { return };
+    let built = Built {
+        pattern: Pattern::Masonry,
+        unit: 0.6,
+        roughness: 0.7,
+        emissive: 0.0,
+        weathering: WeatheringId::NONE,
+        along_level: true,
+        seed: 7,
+        ground: -1.5,
+    };
+    let (vertices, indices) = built_quad(&built);
+    let mesh = renderer.upload_built(&vertices, &indices);
+    let wall = [MeshBatch::Retained(renderer.upload_mesh_instances(mesh, &[placed(0.0, 0.0, -1.0)]))];
+    let scene = Frame { meshes: &wall, ..frame(&[]) };
+    let stood: Vec<_> = (0..3).map(|_| shown(&mut renderer, &scene)).collect();
+    assert_eq!(stood.iter().map(|(kept, _)| *kept).collect::<Vec<_>>(), [false, true, true], "drawn once, then kept");
+    let dark: Vec<BuiltVertex> = vertices.iter().map(|v| BuiltVertex { color: [0.02; 3], ..*v }).collect();
+    renderer.write_built(mesh, 0, &dark);
+    let after: Vec<_> = (0..2).map(|_| shown(&mut renderer, &scene)).collect();
+    assert_eq!(after.iter().map(|(kept, _)| *kept).collect::<Vec<_>>(), [false, true], "drawn anew, then kept");
+    assert!(mean_difference(&stood[2].1, &after[0].1) > 1.0, "it is darker");
+}
+
 /// Light bouncing out of the picture before is gathered on until it has settled (screen_light.rs);
 /// then the scene is kept, as it stood.
 #[test]

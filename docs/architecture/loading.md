@@ -36,7 +36,8 @@ Later   may be needed in this visit    fetched into the browser's cache only: on
   workers only for its recipe's patience, the first answer wins. Squares and chunks round the
   camera go through a streamer (`stream::Streamer`): asked within a load radius and let go past a
   larger drop radius, the nearest first and moved as the camera moves, a few out per worker and a
-  few installed a frame. Whether an answer is had is tapped where it is taken (the `build` and
+  few installed a frame; one whose answer changed is asked again and held as it was until it comes
+  (`Streamer::renew_where`). Whether an answer is had is tapped where it is taken (the `build` and
   `bake` taps), so a replay takes each where the browser did.
 - **Off the page's thread.** A look's costly part (decoding its asset and its maps, growing its
   strands: `assets::unpack`; an RGBA8 look's mip chains are generated on the GPU at upload, a

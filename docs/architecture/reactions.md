@@ -38,7 +38,10 @@ queries ─► influence (effects and tags on a body) · ground_at / air_at / bl
   reads, every zone they name of a bare kind or none), its pools (`Wet::reaches`) and its ponds;
   blocks and the town are of nothing wherever they stand. There contact reads the field alone,
   and a reactor over plain ground with no chunk of cells under it (`Field::holds`) is passed over
-  whole. Where the ground is not plain (a monster standing by a lake) the game remembers what it
+  whole. A stimulus reaching cells asks as little: a cell of plain ground is passed over when the
+  stimulus has no rule for bare or empty ground, for empty air, or for what the cell holds
+  (`Index::leaves`), so the walls of a burning hall, each passing its fire to every cell round it, cost
+  nothing where there is only floor. Where the ground is not plain (a monster standing by a lake) the game remembers what it
   answered, point by point, while the terrain is the one it was asked of (the world's own outside
   its state: the blocks and the town as made, the map, the overlay's stamps,
   the ponds). And what a look through every cell would find (the soonest timer, the materials

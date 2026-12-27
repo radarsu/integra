@@ -16,6 +16,8 @@
 //! they stand, each resting on what it rests on, of the game's material each of the recipe's is
 //! treated as, leaving the rubble the game's policy says.
 
+use std::collections::BTreeMap;
+
 use integra_kernel::math::{Aabb, Vec3};
 use integra_math::hash::Fnv64;
 use integra_spatial::Segment;
@@ -46,12 +48,49 @@ pub struct Edits {
     /// The buildings a raised form stands in place of, ascending.
     replaced: Vec<u32>,
     fingerprint: u64,
+    /// By squares of [`EDITS_CELL`] metres, ascending: a hash of the edits that reach over each
+    /// ([`Edits::fingerprint_over`]).
+    over: Vec<([i32; 2], u64)>,
+}
+
+/// The side of the squares edits are told apart by place in, metres.
+const EDITS_CELL: f32 = 4.0;
+
+/// The squares [`EDITS_CELL`] metres a side that `[x0, z0, x1, z1]` reaches over, first and last.
+fn cells_over([x0, z0, x1, z1]: [f32; 4]) -> ([i32; 2], [i32; 2]) {
+    let cell = |v: f32| (v / EDITS_CELL).floor() as i32;
+    ([cell(x0), cell(z0)], [cell(x1), cell(z1)])
 }
 
 impl Default for Edits {
     fn default() -> Self {
-        Edits::from_parts(Vec::new(), Vec::new(), Vec::new())
+        let fingerprint = hash_of(&[], &[], &[]);
+        Edits { buildings: Vec::new(), forms: Vec::new(), replaced: Vec::new(), fingerprint, over: Vec::new() }
     }
+}
+
+/// A hash of these edits ([`Edits::fingerprint`]), each list as [`Edits`] keeps it.
+fn hash_of(buildings: &[(u32, Edit)], forms: &[u32], replaced: &[u32]) -> u64 {
+    let mut h = Fnv64::default();
+    for list in [forms, replaced] {
+        h.write(&(list.len() as u32).to_le_bytes());
+        for b in list {
+            h.write(&b.to_le_bytes());
+        }
+    }
+    for (b, edit) in buildings {
+        h.write(&b.to_le_bytes());
+        match edit {
+            Edit::Whole => h.write(&u32::MAX.to_le_bytes()),
+            Edit::Pieces(own) => {
+                h.write(&(own.len() as u32).to_le_bytes());
+                for p in own {
+                    h.write(&p.to_le_bytes());
+                }
+            }
+        }
+    }
+    h.finish()
 }
 
 impl Edits {
@@ -65,10 +104,15 @@ impl Edits {
             .filter(|h| h.form == Form::Raised)
             .map(|h| h.of)
             .collect();
-        Edits::from_parts(buildings, forms, replaced)
+        Edits::from_parts(town, buildings, forms, replaced)
     }
 
-    fn from_parts(mut buildings: Vec<(u32, Edit)>, mut forms: Vec<u32>, mut replaced: Vec<u32>) -> Edits {
+    fn from_parts(
+        town: &Settlement,
+        mut buildings: Vec<(u32, Edit)>,
+        mut forms: Vec<u32>,
+        mut replaced: Vec<u32>,
+    ) -> Edits {
         buildings.sort_by_key(|(b, _)| *b);
         for (_, edit) in &mut buildings {
             if let Edit::Pieces(own) = edit {
@@ -80,26 +124,30 @@ impl Edits {
         forms.dedup();
         replaced.sort_unstable();
         replaced.dedup();
-        let mut h = Fnv64::default();
-        for list in [&forms, &replaced] {
-            h.write(&(list.len() as u32).to_le_bytes());
-            for b in list {
-                h.write(&b.to_le_bytes());
-            }
-        }
-        for (b, edit) in &buildings {
-            h.write(&b.to_le_bytes());
-            match edit {
-                Edit::Whole => h.write(&u32::MAX.to_le_bytes()),
-                Edit::Pieces(own) => {
-                    h.write(&(own.len() as u32).to_le_bytes());
-                    for p in own {
-                        h.write(&p.to_le_bytes());
-                    }
+        let mut over: BTreeMap<[i32; 2], Fnv64> = BTreeMap::new();
+        let mut note = |bounds: &Aabb, what: [u32; 2]| {
+            let (lo, hi) = cells_over([bounds.min.x, bounds.min.z, bounds.max.x, bounds.max.z]);
+            for i in lo[0]..=hi[0] {
+                for j in lo[1]..=hi[1] {
+                    what.iter().for_each(|w| over.entry([i, j]).or_default().write(&w.to_le_bytes()));
                 }
             }
+        };
+        let mut whole = |b: u32| {
+            if let Some(building) = town.buildings.get(b as usize) {
+                note(&building.bounds, [b, u32::MAX]);
+            }
+        };
+        forms.iter().chain(&replaced).copied().for_each(&mut whole);
+        buildings.iter().filter(|(_, e)| *e == Edit::Whole).for_each(|(b, _)| whole(*b));
+        for (b, edit) in &buildings {
+            let (Edit::Pieces(own), Some(building)) = (edit, town.buildings.get(*b as usize)) else { continue };
+            let pieces = building.pieces(town);
+            own.iter().filter_map(|&p| Some((p, pieces.get(p as usize)?))).for_each(|(p, piece)| note(&piece.bounds(), [*b, p]));
         }
-        Edits { buildings, forms, replaced, fingerprint: h.finish() }
+        let over = over.into_iter().map(|(cell, h)| (cell, h.finish())).collect();
+        let fingerprint = hash_of(&buildings, &forms, &replaced);
+        Edits { buildings, forms, replaced, fingerprint, over }
     }
 
     /// Building `building`'s edit, if the game changed it.
@@ -141,6 +189,22 @@ impl Edits {
     /// A hash of every edit: equal for two towns of a plan whose standing pieces are the same.
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
+    }
+
+    /// A hash of the edits that reach over `bounds` (`[x0, z0, x1, z1]`, metres; a little further
+    /// than it): while it holds, what stands there of a plan stands as before, whatever changes
+    /// elsewhere in the town.
+    pub fn fingerprint_over(&self, bounds: [f32; 4]) -> u64 {
+        let (lo, hi) = cells_over(bounds);
+        let mut h = Fnv64::default();
+        for (cell, edits) in &self.over {
+            if (0..2).all(|k| (lo[k]..=hi[k]).contains(&cell[k])) {
+                h.write(&cell[0].to_le_bytes());
+                h.write(&cell[1].to_le_bytes());
+                h.write(&edits.to_le_bytes());
+            }
+        }
+        h.finish()
     }
 }
 
@@ -425,6 +489,36 @@ mod tests {
         let other = Edits::new(&town, vec![(2, Edit::Whole), (5, Edit::Pieces(vec![0]))], vec![raised]);
         assert_ne!(one.fingerprint(), other.fingerprint());
         assert_ne!(Edits::default().fingerprint(), Edits::new(&town, Vec::new(), vec![raised]).fingerprint());
+    }
+
+    #[test]
+    fn what_changes_elsewhere_in_the_town_changes_nothing_over_here() {
+        let town = town();
+        let over = |b: &Aabb| [b.min.x, b.min.z, b.max.x, b.max.z];
+        // A building of many pieces, and one well away from it.
+        let (b, large) = (0u32..).zip(&town.buildings).max_by_key(|(_, b)| b.pieces.len()).expect("a building");
+        let (far, away) = (0u32..)
+            .zip(&town.buildings)
+            .find(|(_, o)| o.held.is_none() && (o.bounds.center() - large.bounds.center()).length() > 40.0)
+            .expect("one well away");
+        let pieces = large.pieces(&town);
+        let here = over(&pieces[0].bounds());
+        let edits = |own: Vec<u32>, others: Vec<(u32, Edit)>| {
+            Edits::new(&town, others.into_iter().chain([(b, Edit::Pieces(own))]).collect(), Vec::new())
+        };
+        let one = edits(vec![0], Vec::new());
+        assert_ne!(one.fingerprint_over(here), Edits::default().fingerprint_over(here), "a piece of it here");
+        assert_eq!(one.fingerprint_over(over(&away.bounds)), Edits::default().fingerprint_over(over(&away.bounds)));
+        let both = edits(vec![0], vec![(far, Edit::Whole)]);
+        assert_ne!(both.fingerprint(), one.fingerprint());
+        assert_eq!(both.fingerprint_over(here), one.fingerprint_over(here), "the other is not over it");
+        assert_ne!(both.fingerprint_over(over(&away.bounds)), one.fingerprint_over(over(&away.bounds)));
+        // Every piece of it is told where it stands, and by itself.
+        for (k, p) in pieces.iter().enumerate().skip(1) {
+            let with = edits(vec![0, k as u32], Vec::new());
+            assert_ne!(with.fingerprint_over(over(&p.bounds())), one.fingerprint_over(over(&p.bounds())), "piece {k}");
+        }
+        assert_eq!(edits(vec![1, 0], Vec::new()).fingerprint_over(here), edits(vec![0, 1], Vec::new()).fingerprint_over(here));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use integra_kernel::content::ContentHash;
 use integra_kernel::{Memo, World};
 
 use crate::chunks::Materials;
+use crate::field::Cell;
 use crate::rules::{Defs, Rule, on, scope};
 
 /// The last few worlds' tables' indices.
@@ -20,6 +21,10 @@ pub(crate) struct Index {
     /// By stimulus: its own entity rules (indices, in order) are `entity[starts[s]..starts[s + 1]]`.
     starts: Vec<u32>,
     entity: Vec<u32>,
+    /// By stimulus: whether plain ground ([`crate::Host::plain`]) with nothing on it and nothing over
+    /// it is nothing to it: no rule of it is for ground holding nothing or a bare material, nor for
+    /// air holding nothing.
+    idle: Vec<bool>,
     /// The materials that spread.
     pub spreading: Materials,
 }
@@ -75,7 +80,29 @@ impl Index {
                 }
             }
         }
-        Index { kinds, field, starts, entity, spreading }
+        let bare = |held: &[u32]| (0..materials).filter(|&m| defs.is_bare(m)).all(|m| held[m + 1] == 0);
+        let row = |layer: u32, stimulus: usize| &field[(layer as usize * stimuli + stimulus) * kinds..][..kinds];
+        let idle = (0..stimuli)
+            .map(|s| {
+                let (ground, air) = (row(scope::GROUND, s), row(scope::AIR, s));
+                ground[0] == 0 && bare(ground) && air[0] == 0
+            })
+            .collect();
+        Index { kinds, field, starts, entity, idle, spreading }
+    }
+
+    /// Whether `stimulus` does nothing to plain ground that holds nothing.
+    #[inline]
+    pub fn idle(&self, stimulus: usize) -> bool {
+        self.idle.get(stimulus).copied().unwrap_or(true)
+    }
+
+    /// Whether `stimulus` does nothing to `cell` on plain ground, whatever height that ground is at:
+    /// nothing to the ground itself, nor to what the cell holds on it and over it.
+    #[inline]
+    pub fn leaves(&self, stimulus: usize, cell: &Cell) -> bool {
+        let still = |layer, held: Option<usize>| held.is_none_or(|m| self.find(layer, stimulus, Some(m)).is_none());
+        self.idle(stimulus) && still(scope::GROUND, cell.ground()) && still(scope::AIR, cell.air())
     }
 
     /// Which rule applies, if any, for `stimulus` (else its fallbacks) on a layer (`scope::GROUND` or

@@ -569,6 +569,9 @@ impl<'a> PassPipelines<'a> {
 /// The uploaded meshes and retained placement resources. Transient inputs share one staging buffer.
 pub(crate) struct StaticMeshes {
     pub(crate) revision: u64,
+    /// Bumped by every change to what a mesh is shaded by and not to its shape
+    /// ([`StaticMeshes::write_built`]): the picture is drawn again, the shadows cached of it are not.
+    pub(crate) shades: u64,
     /// Whether vertices are uploaded packed (*Vertex formats*), as the renderer was built.
     packed_vertices: bool,
     meshes: Vec<Option<(Mesh, Shading)>>,

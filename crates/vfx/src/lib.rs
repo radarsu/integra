@@ -101,6 +101,7 @@ mod lint;
 #[cfg(feature = "schema")]
 mod schema;
 mod textures;
+mod weight;
 #[cfg(test)]
 mod tests;
 
@@ -127,3 +128,4 @@ pub use crate::sim::{Collide, Event, FLOWS, Flow, HITS, Hit, Kept, MOST_IN_FRAME
 #[cfg(feature = "schema")]
 pub use crate::schema::{fits_schema, schema};
 pub use crate::textures::{Decoded, Layers, bc7_file, layers_of};
+pub use crate::weight::{CROWD, HEAVY_ALWAYS_MS, HEAVY_MS, Plays, Scales, Thing, Weight};

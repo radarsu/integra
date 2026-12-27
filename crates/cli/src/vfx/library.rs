@@ -219,5 +219,6 @@ pub fn fixture_game() -> super::Game {
         }),
         figure: None,
         sizes: Box::new(std::collections::BTreeMap::new),
+        things: Box::new(Vec::new),
     }
 }

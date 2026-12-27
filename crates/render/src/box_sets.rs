@@ -47,6 +47,12 @@ fn part_of(i: &Instance) -> usize {
     if i.glass() { GLASS } else { OPAQUE }
 }
 
+/// Whether `a` stands where `b` does, the same shape and drawn in the same passes: they differ at most
+/// in how they are shaded.
+fn stands_as(a: &Instance, b: &Instance) -> bool {
+    (a.center, a.half, a.pattern) == (b.center, b.half, b.pattern)
+}
+
 /// One part of a set: its boxes in stored order, clustered, on the GPU, and the runs of it each
 /// view the set was last planned for draws.
 struct Part {
@@ -135,7 +141,8 @@ struct BoxSet {
     slot: Vec<(u8, u32)>,
     /// The views it was last planned for (none: plan again).
     keys: Vec<MeshView>,
-    /// Bumped by every change to what it holds: what a view's static shadows depend on.
+    /// Bumped by every change to where its boxes stand ([`stands_as`]): what a view's static shadows
+    /// depend on. One only shaded anew leaves them be.
     revision: u64,
 }
 
@@ -192,33 +199,36 @@ impl BoxSet {
     }
 
     /// Write `boxes` over the caller's from `first` on, those that differ, and send the GPU the
-    /// stored runs they land in; one written into the other part stores the set again.
-    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, first: usize, boxes: &[Instance]) {
+    /// stored runs they land in; one written into the other part stores the set again. Whether any
+    /// differed.
+    fn write(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, first: usize, boxes: &[Instance]) -> bool {
         if boxes.iter().enumerate().any(|(i, b)| part_of(b) != self.slot[first + i].0 as usize) {
             let mut all: Vec<Instance> = (0..self.len()).map(|k| *self.at(k)).collect();
             all[first..first + boxes.len()].copy_from_slice(boxes);
             self.replace(device, queue, &all);
-            return;
+            return true;
         }
+        let mut moved = false;
         let mut changed: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
         for (i, b) in boxes.iter().enumerate() {
             let (p, at) = self.slot[first + i];
             let part = &mut self.parts[p as usize];
             if bytemuck::bytes_of(b) != bytemuck::bytes_of(&part.data[at as usize]) {
+                moved |= !stands_as(b, &part.data[at as usize]);
                 part.data[at as usize] = *b;
                 part.bounds[at as usize] = packed(sphere(b));
                 changed[p as usize].push(at);
             }
         }
-        if changed.iter().all(Vec::is_empty) {
-            return;
-        }
         for (part, changed) in self.parts.iter_mut().zip(&mut changed) {
             changed.sort_unstable();
             part.send(queue, changed);
         }
-        self.keys.clear();
-        self.revision += 1;
+        if moved {
+            self.keys.clear();
+            self.revision += 1;
+        }
+        changed.iter().any(|changed| !changed.is_empty())
     }
 
     /// Plan what each of `views` draws of it (of its glass, only the first: the camera's),
@@ -435,14 +445,15 @@ impl crate::Renderer {
         self.box_sets.revision += 1;
     }
 
-    /// Write `boxes` over set `id`'s from the caller's index `first` on.
+    /// Write `boxes` over set `id`'s from the caller's index `first` on: those that differ from what
+    /// it holds. Boxes only shaded anew (their colour, their wear, their light) cost the frame no
+    /// more than that write: which of them each view draws, and the static shadows they cast, stay as
+    /// they were.
     pub fn write_boxes(&mut self, id: BoxSetId, first: usize, boxes: &[Instance]) {
         let Some(Some(set)) = self.box_sets.sets.get_mut(id.0) else { return };
         let end = first.checked_add(boxes.len()).expect("box range overflow");
         assert!(end <= set.len(), "a box write past the set's end");
-        let before = set.revision;
-        set.write(&self.device, &self.queue, first, boxes);
-        if set.revision != before {
+        if set.write(&self.device, &self.queue, first, boxes) {
             self.box_sets.revision += 1;
         }
     }
@@ -553,14 +564,24 @@ mod tests {
         for (k, b) in boxes[100..140].iter_mut().enumerate() {
             b.center = [500.0 + k as f32, 1.0, 500.0];
         }
-        set.write(device, queue, 100, &boxes[100..140]);
+        let before = set.revision;
+        assert!(set.write(device, queue, 100, &boxes[100..140]));
         assert!(set.holds(&boxes));
+        assert_ne!(set.revision, before, "its shadows moved with them");
         set.prepare(&[square([520.0, 500.0], 30.0)]);
         let drawn = drawn(&set, 0);
         assert!((100..140).all(|k| drawn.binary_search(&k).is_ok()));
         let before = set.revision;
-        set.write(device, queue, 100, &boxes[100..140]);
-        assert_eq!(set.revision, before, "writing what it holds changes nothing");
+        assert!(!set.write(device, queue, 100, &boxes[100..140]), "writing what it holds changes nothing");
+        assert_eq!(set.revision, before);
+        // Shaded anew where they stand: written, their shadows and what each view draws as they were.
+        for b in &mut boxes[90..110] {
+            *b = Instance { color: [0.1, 0.2, 0.3], wear: 0.5, ..*b };
+        }
+        assert!(set.write(device, queue, 90, &boxes[90..110]));
+        assert!(set.holds(&boxes));
+        assert_eq!(set.revision, before);
+        assert!(!set.keys.is_empty(), "still planned");
     }
 
     /// Glass is stored apart from the opaque boxes, drawn by the camera's view only, and a box

@@ -39,6 +39,7 @@ pub trait Host {
     /// whatever height it is asked at, is nothing a body touches: of no material or of a bare one
     /// ([`Defs::is_bare`]), and in no region (so no flood lies over it). Where it is,
     /// [`Host::ground`] is not asked what a body stands on: only what cells hold there can touch
+    /// it, and only a stimulus with a rule for it or for what cells hold there can do anything to
     /// it. It must never say so of ground that is anything else; a host that cannot tell cheaply
     /// says no (as this does), and is asked cell by cell.
     fn plain(&self, _defs: &Defs, _bounds: [f32; 4]) -> bool {
@@ -453,17 +454,35 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
     }
 
     /// A hit reaching the cells about it.
+    ///
+    /// The host is asked for a cell's ground only where the stimulus could do something there: not
+    /// on plain ground ([`Host::plain`], asked once for all the cells, then cell by cell) holding
+    /// nothing it has a rule for ([`Index::leaves`]). A wall in flames passes its fire to hundreds
+    /// of cells of bare floor, twice a second, and asking for a town's ground is the dearest thing
+    /// a step does.
     fn strike(&mut self, hit: &Hit) {
         let (r, at, tolerance) = (hit.radius, hit.at, self.tolerance());
         let reach = r.max(tolerance);
         let home = self.field.coord(at.x, at.z);
         let (i0, j0) = self.field.coord(at.x - r, at.z - r);
         let (i1, j1) = self.field.coord(at.x + r, at.z + r);
+        let idle = self.index.idle(hit.stimulus);
+        let ((x0, z0), (x1, z1)) = (self.field.centre((i0, j0)), self.field.centre((i1, j1)));
+        let plain = idle && self.host.plain(self.defs, [x0, z0, x1, z1]);
+        if plain && !self.field.holds((i0, j0), (i1, j1)) {
+            return;
+        }
         for j in j0..=j1 {
             for i in i0..=i1 {
                 let (x, z) = self.field.centre((i, j));
                 let (dx, dz) = (x - at.x, z - at.z);
                 if (i, j) != home && dx * dx + dz * dz > r * r {
+                    continue;
+                }
+                if idle
+                    && self.index.leaves(hit.stimulus, &self.field.get((i, j)))
+                    && (plain || self.host.plain(self.defs, [x, z, x, z]))
+                {
                     continue;
                 }
                 let Some(ground) = self.host.ground(x, z, at.y + reach) else { continue };

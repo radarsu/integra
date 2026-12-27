@@ -109,7 +109,7 @@ pub(crate) struct Plan {
 /// animated frames always redraw. Mutable caller-owned geometry/effects are excluded.
 #[derive(Debug, PartialEq)]
 pub(crate) struct SceneKey {
-    pub(crate) revisions: [u64; 7],
+    pub(crate) revisions: [u64; 8],
     pub(crate) meshes: Vec<MeshInstancesId>,
     pub(crate) box_sets: Vec<crate::BoxSetId>,
 }
@@ -161,6 +161,7 @@ impl Renderer {
                 self.scene_buffer.revision,
                 self.post_buffer.revision,
                 self.meshes.revision,
+                self.meshes.shades,
                 self.weathering_buffer.revision,
                 self.decal_buffer.as_ref().map_or(0, |b| b.revision),
                 self.box_sets.revision,

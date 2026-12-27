@@ -24,6 +24,7 @@ mod temporal;
 mod trails;
 mod vertices;
 mod wind;
+mod written;
 
 fn renderer(size: u32) -> Option<Renderer> {
     let settings = Settings { shadow_resolution: 64, image_samples: 1, ..Settings::default() };

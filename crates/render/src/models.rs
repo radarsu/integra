@@ -627,6 +627,33 @@ impl Renderer {
         self.meshes.upload_built(&self.device, &self.queue, vertices, indices)
     }
 
+    /// A building's mesh of `vertices` and `indices` ([`Renderer::upload_built`]) whose vertices are
+    /// still to be written, for one too large to go up in a frame: [`Renderer::write_built`] every
+    /// one of them, as few a frame as the frame can spare, before the mesh is drawn.
+    pub fn reserve_built(&mut self, vertices: &[BuiltVertex], indices: &[u32]) -> MeshId {
+        self.meshes.reserve_built(&self.device, &self.queue, vertices, indices)
+    }
+
+    /// Write `vertices` over a building mesh's from `first` on: one reserved, or one drawn whose light
+    /// or colour changed there. Each stands where it did when the mesh was made, and is shaded anew:
+    /// a few faces darkened cost those faces, not the mesh. Nothing for a mesh removed.
+    pub fn write_built(&mut self, mesh: MeshId, first: usize, vertices: &[BuiltVertex]) {
+        self.meshes.write_built(&self.queue, mesh, first, vertices)
+    }
+
+    /// A plain mesh of `vertices` and `indices` ([`Renderer::upload_mesh`], [`Shading::Plain`]) whose
+    /// vertices are still to be written, for one too large to go up in a frame: every one of them by
+    /// [`Renderer::write_mesh`] before the mesh is drawn.
+    pub fn reserve_mesh(&mut self, vertices: &[MeshVertex], indices: &[u32]) -> MeshId {
+        self.meshes.reserve_plain(&self.device, &self.queue, vertices, indices)
+    }
+
+    /// Write `vertices` over a mesh's reserved by [`Renderer::reserve_mesh`] from `first` on, as
+    /// [`Renderer::write_built`] writes a building's.
+    pub fn write_mesh(&mut self, mesh: MeshId, first: usize, vertices: &[MeshVertex]) {
+        self.meshes.write_plain(&self.queue, mesh, first, vertices)
+    }
+
     /// The id boxes and building meshes weathered as `weathering` says are drawn with
     /// ([`Instance::with_weathering`], [`Built::weathering`]): interned, so the same weathering
     /// is always the same id. Panics past [`MAX_WEATHERINGS`] different ones.
@@ -819,6 +846,12 @@ impl Renderer {
     /// [`Frame::blades`]; the id stays valid until [`Renderer::remove_blades`].
     pub fn upload_blades(&mut self, blades: &[Blade]) -> BladesId {
         self.blades.upload(&self.device, &self.queue, blades)
+    }
+
+    /// Take the blades rooted where `cut` says (`(x, z)`, world metres) out of a field: dug away, built
+    /// on. The others stand exactly as they did, and nothing is uploaded that did not move.
+    pub fn cut_blades(&mut self, blades: BladesId, cut: impl Fn(f32, f32) -> bool) {
+        self.blades.cut(&self.queue, blades, cut);
     }
 
     /// Free a blade field's GPU buffer; its id draws nothing afterwards (ids are never reused).

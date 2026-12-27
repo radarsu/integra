@@ -113,7 +113,7 @@ const KEPT_FRAMES: usize = 240;
 
 /// The recorder's own events, part of every frame's life, never a loop: what any client's
 /// [`Vocabulary::routine`] adds to.
-const ROUTINE: [&str; 5] = [super::CORRECTION, "sent", "anomaly", "cue", "withdrawn"];
+const ROUTINE: [&str; 6] = [super::CORRECTION, "sent", "anomaly", "cue", "withdrawn", super::heavy::WEIGHED];
 
 /// What a client calls the happenings the anomalies read among a frame's events (their `kind`).
 #[derive(Clone, Copy, Debug)]
