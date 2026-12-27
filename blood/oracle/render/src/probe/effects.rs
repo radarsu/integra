@@ -75,8 +75,8 @@ pub fn library() -> (Vec<Vec<u8>>, Vec<VfxBook>, Vec<[[f32; 4]; VFX_RAMP_WIDTH]>
         })
         .collect();
     let books = vec![
-        VfxBook { layer: 0, cols: 4, rows: 4, frames: 16, motion_scale: 0.05, pivot: [0.5, 0.6], looped: true, liquid: false },
-        VfxBook { layer: 2, cols: 2, rows: 2, frames: 4, motion_scale: 0.02, pivot: [0.5, 0.5], looped: false, liquid: true },
+        VfxBook { layer: 0, cols: 4, rows: 4, frames: 16, motion_scale: 0.05, pivot: [0.5, 0.6], looped: true, liquid: false, one_way: false },
+        VfxBook { layer: 2, cols: 2, rows: 2, frames: 4, motion_scale: 0.02, pivot: [0.5, 0.5], looped: false, liquid: true, one_way: false },
     ];
     let ramps = (0..3)
         .map(|j| {
@@ -351,12 +351,15 @@ pub fn simulated() -> (Vec<VfxSimLayer>, Vec<VfxSimLook>, Vec<crate::VfxRow>, Ve
     (vec![sparks, puffs], vec![look([0.0, 1.0, 0.5], 0), flames], rows, births)
 }
 
-/// The guides both engines build alike, in front of the block and behind it. (What lies on the ground is a stroke here,
-/// `guides/strokes.rs`, and still a draped shape in the Blood.)
+/// The guides of every kind, in front of the block and behind it.
 pub fn guides() -> GuideMesh {
     let mut m = GuideMesh::new(camera().eye);
     let tint = Tint::new([0.3, 0.6, 1.0], 1.2, 0.7);
-    m.globe([0.6, 1.0, 1.0], 0.5, 6, 0.4, true, &Tint::new([1.0, 0.5, 0.2], 1.0, 0.8).stark());
+    let ground = |x: f32, z: f32| Some(0.02 + 0.05 * x + 0.03 * z);
+    m.disc([-1.0, 0.0, 1.0], 0.9, &ground, Ring::new(0.06, 0.3).dashed(12.0), &tint);
+    let warm = Tint::new([1.0, 0.5, 0.2], 1.0, 0.8).stark();
+    m.sector([0.9, 0.0, 0.8], [0.2, 0.0, 1.0], 1.2, 60.0, &|_, _| Some(0.03), Edge::new(0.16).progress(0.5), &warm);
+    m.globe([0.6, 1.0, 1.0], 0.5, 6, 0.4, true, &warm);
     let path = [[-2.0, 0.1, -1.0], [0.0, 0.8, -1.2], [2.4, 0.4, -1.0]];
     m.lane(&path, 0.3, Flow { speed: 0.6, spacing: 0.5, fade_in: 0.3 }, &tint.seen_through());
     m.panel_box([-2.4, 0.0, -0.8], [-1.6, 1.0, 0.0], 0.05, 0.4, &Tint::new([0.2, 1.0, 0.4], 1.0, 0.6));
@@ -426,7 +429,7 @@ impl Shots<'_> {
         let (simulated, flames) = r.vfx.simulated_depths();
         for list in [
             r.particles.depths(), r.effects.depths(), r.vfx.sprite_depths(), r.vfx.ribbon_depths(), r.vfx.mesh_depths(),
-            r.vfx.emitted_depths(), r.volumes.depths(), simulated, flames,
+            r.vfx.emitted_depths(), r.volumes.depths(), simulated, flames, r.trails.depths(),
         ] {
             word_list(&mut depths, list);
         }

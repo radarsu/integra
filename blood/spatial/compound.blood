@@ -1,0 +1,461 @@
+/// Compound bodies: a creature too long or too tall for one box, as a few capsules ([[Part]]: its head, its
+/// chest, its belly, its haunches, its tail; never each toe) placed in its own frame and carried with it
+/// ([[Compound]]).
+///
+/// A game keeps the parts as data, one set a pose (standing, crouched, reared, leaping, down), in the axes its
+/// model is drawn in ([[Frame]]: +X its left, +Y up, +Z ahead), and says each tick how much of each pose the
+/// creature is in ([[Compound.blend]]), from the state its rules keep and never from the skeleton a client draws.
+/// Placed in the world ([[Compound.placed]]) it answers what games ask of a body:
+///
+/// - **who stands in it, and the way out** ([[Compound.contact]], [[Compound.way_out]]: over the ground, the
+///   shortest out of the line drawn tight round its parts; `ig.physics.press` moves them);
+/// - **what a strike reaches** ([[Reach.holds_parts]], [[Targets.add_body]]): each shape asked of the parts, so a
+///   blade meets a haunch where there is one and nothing where there is none;
+/// - **what is thrown** ([[Compound.sweep]]: a ball's flight to where it first touches), and what a camera or a
+///   line of sight meets (the same sweep, [[Compound.crosses]], [[Compound.nearest]]).
+///
+/// **Cheap.** A creature's [[Extent]] is a cylinder round its middle that holds every pose whichever way it faces,
+/// so a caller drops most askers before anything is posed; a placed compound keeps its box, tested before any
+/// part. Nothing allocates: a compound is a few hundred bytes held in place.
+///
+/// **Deterministic.** Basic IEEE operations and `sqrt` alone, in one order: the same to the bit on every target.
+namespace ig.spatial
+
+/// The most parts a compound body has.
+pub const PARTS: u64 = 8
+
+/// One part: every point within `radius` of the segment from `from` to `to` (a ball, where the two are one
+/// point). A part of no radius is no part.
+@repr(C)
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct Part {
+    pub from: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub to: ig.math.Vec3 = ig.math.Vec3.ZERO
+    pub radius: f32 = 0.0
+}
+
+/// Its box.
+pub fn Part.bounds(part: Part) -> ig.math.Aabb {
+    grown(ig.math.Aabb { min: part.from.min(part.to), max: part.from.max(part.to) }, ig.math.Vec3.splat(part.radius))
+}
+
+/// Its middle.
+@inline pub fn Part.middle(part: Part) -> ig.math.Vec3 { part.from.add(part.to).scale(0.5) }
+
+/// How far `p` is from it: 0 at its surface, less inside it.
+pub fn Part.distance(part: Part, p: ig.math.Vec3) -> f32 {
+    p.sub(ig.math.closest_on_segment(part.from, part.to, p).0).length() - part.radius
+}
+
+/// Whether there is such a part in the body's pose at all.
+@inline(always) priv fn exists(part: Part) -> bool { part.radius > 0.0 }
+
+/// Where a creature stands and which way it faces: what carries its parts from its own frame (+X its left, +Y up,
+/// +Z ahead: the axes a model is drawn in) into the world. It turns about the upright only.
+@derive(Copy, Eq, Show)
+pub struct Frame {
+    pub origin: ig.math.Vec3
+    /// Over the ground, unit.
+    pub facing: ig.math.Vec3
+}
+
+/// The point `p` of its own frame, in the world.
+@inline(always)
+pub fn Frame.place(frame: Frame, p: ig.math.Vec3) -> ig.math.Vec3 {
+    let f = frame.facing
+    frame.origin.add(ig.math.vec3(f.z * p.x + f.x * p.z, p.y, f.z * p.z - f.x * p.x))
+}
+
+/// The point `p` of the world, in its own frame.
+@inline(always)
+pub fn Frame.local(frame: Frame, p: ig.math.Vec3) -> ig.math.Vec3 {
+    let f = frame.facing
+    let d = p.sub(frame.origin)
+    ig.math.vec3(f.z * d.x - f.x * d.z, d.y, f.x * d.x + f.z * d.z)
+}
+
+/// Whoever stands or falls against a compound body, as an upright capsule: every point within `radius` of the
+/// upright segment `reach` either side of `centre`.
+@derive(Copy, Eq, Show)
+pub struct Upright {
+    pub centre: ig.math.Vec3
+    pub reach: f32
+    pub radius: f32
+}
+
+/// The upright capsule within a box at `centre`, `half` either way.
+pub fn Upright.within(centre: ig.math.Vec3, half: ig.math.Vec3) -> Upright {
+    let radius = half.x.min(half.z).min(half.y)
+    Upright { centre, reach: half.y - radius, radius }
+}
+
+/// The same, `by` taller: its foot where it was.
+pub fn Upright.taller(who: Upright, by: f32) -> Upright {
+    Upright { centre: who.centre.add_scaled(ig.math.Vec3.UP, by * 0.5), reach: who.reach + by * 0.5, radius: who.radius }
+}
+
+@inline
+priv fn upright_box(who: Upright) -> ig.math.Aabb {
+    ig.math.Aabb.from_center(who.centre, ig.math.vec3(who.radius, who.reach + who.radius, who.radius))
+}
+
+/// Where someone overlaps a compound body the deepest ([[Compound.contact]]).
+@derive(Copy, Eq, Show)
+pub struct Overlap {
+    /// Which part.
+    pub part: u64
+    /// How deep, metres.
+    pub depth: f32
+    /// Straight out of the part towards them, unit (up or down too, over its back or under it).
+    pub normal: ig.math.Vec3
+}
+
+/// The nearest point of a compound body's surface ([[Compound.nearest]]).
+@derive(Copy, Eq, Show)
+pub struct Nearest {
+    pub part: u64
+    pub point: ig.math.Vec3
+    /// Out of the part there, unit.
+    pub normal: ig.math.Vec3
+    /// How far: less than 0 inside the part.
+    pub distance: f32
+}
+
+/// Where a ball in flight first touches a compound body ([[Compound.sweep]]).
+@derive(Copy, Eq, Show)
+pub struct Met {
+    /// The share of the way it goes before it does.
+    pub share: f32
+    pub part: u64
+    /// The point of the body's surface it touches, and out of it there (unit).
+    pub point: ig.math.Vec3
+    pub normal: ig.math.Vec3
+}
+
+/// How far a creature reaches from the origin of its frame in any of its poses, whichever way it faces: a
+/// cylinder. What a caller tests before it poses anything.
+@repr(C)
+@derive(Copy, Eq, Default, Show, std.Json, ig.kernel.Pod)
+pub struct Extent {
+    /// Over the ground, from the origin.
+    pub across: f32 = 0.0
+    /// Its lowest and its highest, from the origin.
+    pub low: f32 = 0.0
+    pub high: f32 = 0.0
+}
+
+/// What holds every one of `parts`.
+pub fn Extent.of(parts: [Part]) -> Extent { Extent.with(Extent {}, parts) }
+
+/// What holds every one of `parts` too: one call a pose.
+pub fn Extent.with(extent: Extent, parts: [Part]) -> Extent {
+    let grows = extent
+    for p in parts {
+        if !exists(p) { continue }
+        // A hair more, past any rounding of the turn.
+        let out = p.from.horizontal().length().max(p.to.horizontal().length()) + p.radius + 1e-3
+        let low = p.from.y.min(p.to.y) - p.radius
+        let high = p.from.y.max(p.to.y) + p.radius
+        let first = grows.across == 0.0
+        grows = Extent {
+            across: grows.across.max(out),
+            low: if first { low } else { grows.low.min(low) },
+            high: if first { high } else { grows.high.max(high) },
+        }
+    }
+    grows
+}
+
+/// Its box round a creature whose frame's origin is `at`.
+pub fn Extent.around(extent: Extent, at: ig.math.Vec3) -> ig.math.Aabb {
+    ig.math.Aabb {
+        min: ig.math.vec3(at.x - extent.across, at.y + extent.low, at.z - extent.across),
+        max: ig.math.vec3(at.x + extent.across, at.y + extent.high, at.z + extent.across),
+    }
+}
+
+/// A compound body: up to [[PARTS]] parts, in its own frame ([[Compound.new]], [[Compound.blend]]) or placed in
+/// the world ([[Compound.placed]]).
+@derive(Copy, Eq, Show)
+pub struct Compound {
+    /// The first `len` of them, in the order they were given (one it has not in this pose: of no radius).
+    parts: [Part; 8]
+    pub len: u64
+    /// The box round every part (reversed for a body of none, which overlaps nothing).
+    pub bounds: ig.math.Aabb
+}
+
+/// The body of `parts` (at most [[PARTS]] of them), each keeping its place in the order given.
+pub fn Compound.new(parts: [Part]) -> Compound {
+    let body = Compound.none()
+    body.len = std.num.min(parts.len(), PARTS)
+    for i in 0..body.len { body.parts[i] = parts[i] }
+    body.bound()
+    body
+}
+
+priv fn Compound.none() -> Compound { Compound { parts: [Part {}; 8], len: 0, bounds: NOTHING } }
+
+/// Draws its box anew.
+priv fn Compound.bound(mut body: Compound) {
+    body.bounds = NOTHING
+    for i in 0..body.len {
+        if exists(body.parts[i]) { body.bounds = body.bounds.union(body.parts[i].bounds()) }
+    }
+}
+
+/// A creature between its poses: each part where the share it has of each of `poses` puts it (the `shares`, one a
+/// pose, add up to 1; every pose names the same parts in the same order).
+pub fn Compound.blend(poses: [Vec<Part>], shares: [f32]) -> Compound {
+    let body = Compound.none()
+    for k in 0..std.num.min(poses.len(), shares.len()) {
+        let share = shares[k]
+        if share <= 0.0 { continue }
+        let count = std.num.min(poses[k].len(), PARTS)
+        body.len = std.num.max(body.len, count)
+        for i in 0..count {
+            let was = body.parts[i]
+            let p = poses[k][i]
+            body.parts[i] = Part {
+                from: was.from.add_scaled(p.from, share),
+                to: was.to.add_scaled(p.to, share),
+                radius: was.radius + p.radius * share,
+            }
+        }
+    }
+    body.bound()
+    body
+}
+
+/// It, carried from its own frame into the world by `frame`.
+pub fn Compound.placed(body: Compound, frame: Frame) -> Compound {
+    let there = body
+    for i in 0..body.len {
+        let p = body.parts[i]
+        there.parts[i] = Part { from: frame.place(p.from), to: frame.place(p.to), radius: p.radius }
+    }
+    there.bound()
+    there
+}
+
+/// It, moved by `by`.
+pub fn Compound.translated(body: Compound, by: ig.math.Vec3) -> Compound {
+    let moved = body
+    for i in 0..body.len {
+        let p = body.parts[i]
+        moved.parts[i] = Part { from: p.from.add(by), to: p.to.add(by), radius: p.radius }
+    }
+    if !body.is_empty() && !ig.math.fault("spatial.moved_compound_keeps_box") { moved.bounds = body.bounds.translated(by) }
+    moved
+}
+
+/// Its part `i`, of its `len`.
+@inline(always) pub fn Compound.part(body: Compound, i: u64) -> Part { body.parts[i] }
+
+/// Whether it has no part at all.
+@inline pub fn Compound.is_empty(body: Compound) -> bool { body.bounds.min.x > body.bounds.max.x }
+
+/// The nearest point of its surface to `p` (the first part's, of two as near), if it has any part.
+pub fn Compound.nearest(body: Compound, p: ig.math.Vec3) -> Option<Nearest> {
+    let best: Option<Nearest> = .None
+    for i in 0..body.len {
+        let part = body.parts[i]
+        if !exists(part) { continue }
+        let on = ig.math.closest_on_segment(part.from, part.to, p).0
+        let distance = p.sub(on).length() - part.radius
+        if best is .Some(b) && !(distance < b.distance) { continue }
+        let normal = p.sub(on).normalize_or(ig.math.Vec3.UP)
+        best = .Some(Nearest { part: i, point: on.add_scaled(normal, part.radius), normal, distance })
+    }
+    best
+}
+
+/// How far `p` is from it (0 inside it; infinite from a body of no part).
+pub fn Compound.distance_to(body: Compound, p: ig.math.Vec3) -> f32 {
+    let least = std.f32.INFINITY
+    for i in 0..body.len {
+        if exists(body.parts[i]) { least = least.min(body.parts[i].distance(p)) }
+    }
+    least.max(0.0)
+}
+
+/// Where `who` overlaps it the deepest, if they do.
+pub fn Compound.contact(body: Compound, who: Upright) -> Option<Overlap> {
+    if !body.bounds.overlaps(upright_box(who)) { return .None }
+    let deepest: Option<Overlap> = .None
+    for i in 0..body.len {
+        let part = body.parts[i]
+        if !exists(part) { continue }
+        let sum = part.radius + who.radius
+        let .Some(apart) = apart_within(who, part, sum) else { continue }
+        let depth = sum - apart.length()
+        if deepest is .Some(d) && !(depth > d.depth) { continue }
+        deepest = .Some(Overlap { part: i, depth, normal: apart.normalize_or(ig.math.Vec3.UP) })
+    }
+    deepest
+}
+
+/// The way out over the ground for whoever is in its outline: the shortest move that leaves `who` clear of every
+/// part (nothing where they are out of it), never up nor down. Of two about as short it is the one towards `lean`
+/// (which way they were going, or away from its middle).
+///
+/// The **outline** is the line drawn tight round every part at the heights `who` covers. It has no crook to be
+/// caught in between a head and a raised arm, so whoever runs at it from anywhere slides round it; and it moves and
+/// turns no faster than the parts do, so the way out of it never jumps while they are in the same half of it.
+pub fn Compound.way_out(body: Compound, who: Upright, lean: ig.math.Vec3) -> ig.math.Vec3 {
+    if !body.bounds.overlaps(upright_box(who)) { return ig.math.Vec3.ZERO }
+    let line = Outline {}
+    for i in 0..body.len {
+        if exists(body.parts[i]) { take_in(mut line, who, body.parts[i]) }
+    }
+    shortest_out(line, lean)
+}
+
+/// Where a ball of `radius` moving straight from `from` to `to` first touches it: at once (`share` 0) for one that
+/// begins in it.
+pub fn Compound.sweep(body: Compound, from: ig.math.Vec3, to: ig.math.Vec3, radius: f32) -> Option<Met> {
+    let path = grown(ig.math.Aabb { min: from.min(to), max: from.max(to) }, ig.math.Vec3.splat(radius + CLEAR))
+    if !body.bounds.overlaps(path) { return .None }
+    let dir = to.sub(from)
+    let first: Option<(f32, u64)> = .None
+    for i in 0..body.len {
+        let part = body.parts[i]
+        if !exists(part) { continue }
+        let .Some(t) = enters(from, dir, part.from, part.to, part.radius + radius) else { continue }
+        if first is .Some((s, _)) && !(t < s) { continue }
+        first = .Some((t, i))
+    }
+    let (share, i) = first?
+    let part = body.parts[i]
+    let at = from.add_scaled(dir, share)
+    let on = ig.math.closest_on_segment(part.from, part.to, at).0
+    let normal = at.sub(on).normalize_or(dir.neg().normalize_or(ig.math.Vec3.UP))
+    .Some(Met { share, part: i, point: on.add_scaled(normal, part.radius), normal })
+}
+
+/// Whether `line` passes through any part of it (its ends' margin and its graze as [[Segment]]'s: a part it passes
+/// through for less than `graze`, or only within its ends' margin, does not count).
+pub fn Compound.crosses(body: Compound, line: Segment) -> bool {
+    if line.empty || !body.bounds.overlaps(line.reach) { return false }
+    for i in 0..body.len {
+        let part = body.parts[i]
+        if !exists(part) { continue }
+        let .Some((enter, exit)) = passes(line.from, line.dir, part.from, part.to, part.radius) else { continue }
+        if enter < line.end && exit > line.start && exit - enter >= line.graze { return true }
+    }
+    false
+}
+
+/// From the nearest point of `part`'s middle line to the nearest of `who`'s, if nearer than `sum`.
+priv fn apart_within(who: Upright, part: Part, sum: f32) -> Option<ig.math.Vec3> {
+    let at = who.centre.sub(part.from)
+    let along = part.to.sub(part.from)
+    // The nearest over the ground: no two points are nearer than that, and at a height `who` covers it is the
+    // nearest of all.
+    let lies = along.x * along.x + along.z * along.z
+    let share: f32 = if lies > 1e-9 { ((at.x * along.x + at.z * along.z) / lies).clamp(0.0, 1.0) } else { 0.0 }
+    let apart = at.sub(along.scale(share))
+    if apart.x * apart.x + apart.z * apart.z >= sum * sum { return .None }
+    if apart.y.abs() <= who.reach { return .Some(apart.horizontal()) }
+    let up = ig.math.Vec3.UP.scale(who.reach)
+    let (p, q) = closest_between(who.centre.sub(up), who.centre.add(up), part.from, part.to)
+    let nearest = p.sub(q)
+    if nearest.length_squared() < sum * sum { .Some(nearest) } else { .None }
+}
+
+/// The points of the segments `a0`–`a1` and `b0`–`b1` nearest each other (Ericson, *Real-Time Collision Detection*,
+/// 5.1.9): of two that run alike, the pair nearest `b0`'s end.
+pub fn closest_between(a0: ig.math.Vec3, a1: ig.math.Vec3, b0: ig.math.Vec3, b1: ig.math.Vec3) -> (ig.math.Vec3, ig.math.Vec3) {
+    let d1 = a1.sub(a0)
+    let d2 = b1.sub(b0)
+    let (s, t) = shares_between(d1, d2, a0.sub(b0))
+    (a0.add_scaled(d1, s), b0.add_scaled(d2, t))
+}
+
+/// How far along `d1` and `d2` the points nearest each other are, of two segments that begin `r` apart.
+priv fn shares_between(d1: ig.math.Vec3, d2: ig.math.Vec3, r: ig.math.Vec3) -> (f32, f32) {
+    // Shorter than this (squared) a segment is a point.
+    let point: f32 = 1e-10
+    let a = d1.length_squared()
+    let e = d2.length_squared()
+    let f = d2.dot(r)
+    if a <= point { return (0.0, if e <= point { 0.0 } else { (f / e).clamp(0.0, 1.0) }) }
+    let c = d1.dot(r)
+    let to_start = (-c / a).clamp(0.0, 1.0)
+    if e <= point { return (to_start, 0.0) }
+    let b = d1.dot(d2)
+    let denom = a * e - b * b
+    // Alike to rounding: any point does, the first then the second set from it.
+    let s: f32 = if denom > 1e-6 * a * e { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 }
+    let t = (b * s + f) / e
+    if t < 0.0 { (to_start, 0.0) } else if t > 1.0 { (((b - c) / a).clamp(0.0, 1.0), 1.0) } else { (s, t) }
+}
+
+/// Of two stretches of a line that are one, if both are there, the whole.
+@inline
+priv fn both_stretches(a: Option<(f32, f32)>, b: Option<(f32, f32)>) -> Option<(f32, f32)> {
+    let .Some((a0, a1)) = a else { return b }
+    let .Some((b0, b1)) = b else { return a }
+    .Some((a0.min(b0), a1.max(b1)))
+}
+
+/// The interval of `from + dir·t` within `radius` of the segment `a`–`b`, if it ever is. A capsule is convex: what
+/// the line has of its ends and its side is one stretch.
+priv fn passes(from: ig.math.Vec3, dir: ig.math.Vec3, a: ig.math.Vec3, b: ig.math.Vec3, radius: f32) -> Option<(f32, f32)> {
+    let ends = both_stretches(passes_ball(from, dir, a, radius), passes_ball(from, dir, b, radius))
+    both_stretches(ends, passes_side(from, dir, a, b, radius))
+}
+
+priv fn passes_ball(from: ig.math.Vec3, dir: ig.math.Vec3, centre: ig.math.Vec3, radius: f32) -> Option<(f32, f32)> {
+    let o = from.sub(centre)
+    let dd = dir.length_squared()
+    let half = o.dot(dir)
+    let disc = half * half - dd * (o.length_squared() - radius * radius)
+    if !(dd > 0.0 && disc >= 0.0) { return .None }
+    let root = disc.sqrt()
+    .Some(((-half - root) / dd, (-half + root) / dd))
+}
+
+/// The round side between its ends.
+priv fn passes_side(from: ig.math.Vec3, dir: ig.math.Vec3, a: ig.math.Vec3, b: ig.math.Vec3, radius: f32) -> Option<(f32, f32)> {
+    let axis = b.sub(a)
+    let o = from.sub(a)
+    let aa = axis.length_squared()
+    let ad = axis.dot(dir)
+    let ao = axis.dot(o)
+    if !(aa > 1e-10) { return .None }
+    // The line and its start square to the axis, times the axis' length.
+    let qa = aa * dir.length_squared() - ad * ad
+    let qb = aa * o.dot(dir) - ao * ad
+    let qc = aa * o.length_squared() - ao * ao - radius * radius * aa
+    // Between its ends: where the axis' own coordinate is from 0 to 1.
+    let enter = std.f32.NEG_INFINITY
+    let exit = std.f32.INFINITY
+    if ad.abs() > 1e-12 {
+        let t0 = -ao / ad
+        let t1 = (aa - ao) / ad
+        enter = t0.min(t1)
+        exit = t0.max(t1)
+    } else if !(ao >= 0.0 && ao <= aa) {
+        return .None
+    }
+    if qa > 1e-12 * aa {
+        let disc = qb * qb - qa * qc
+        if !(disc >= 0.0) { return .None }
+        let root = disc.sqrt()
+        enter = enter.max((-qb - root) / qa)
+        exit = exit.min((-qb + root) / qa)
+    } else if !(qc <= 0.0) {
+        // Along the axis: within it all the way, or never.
+        return .None
+    }
+    if enter <= exit { .Some((enter, exit)) } else { .None }
+}
+
+/// The share of the step `dir` from `from` at which it comes within `radius` of the segment `a`–`b`: 0 if it begins
+/// there.
+priv fn enters(from: ig.math.Vec3, dir: ig.math.Vec3, a: ig.math.Vec3, b: ig.math.Vec3, radius: f32) -> Option<f32> {
+    if from.sub(ig.math.closest_on_segment(a, b, from).0).length_squared() <= radius * radius { return .Some(0.0) }
+    let (enter, _) = passes(from, dir, a, b, radius)?
+    if enter >= 0.0 && enter <= 1.0 { .Some(enter) } else { .None }
+}

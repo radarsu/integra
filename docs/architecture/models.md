@@ -230,7 +230,10 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   the volume) with a deep-opacity stand-in: baking counts the locks lying over every lock point
   (`Lock::outer`), and the light reaching a strand is cut by how much hair it crosses, more at a
   grazing angle; the shadow map is looked up from outside the volume, so it brings only what
-  shades the hair from elsewhere. Shadow and AO passes draw the strands too. Level of detail is
+  shades the hair from elsewhere. The lamps and effects near light it as one, from the way most of
+  their light comes (`point_gathered_on`, past the shadows of the lamps that cast them): one pass
+  through the fibre model a fragment however many lamps there are, so black fur beside a lantern shows by its
+  gloss on the lantern's side. Shadow and AO passes draw the strands too. Level of detail is
   the share of strands drawn, from the head's size on screen (all of them for a portrait, under a
   tenth across a field, less into shadows), each drawn as many times wider as the strands it
   stands for (1 / share), so a kept strand stays about half a pixel wide and solid at any

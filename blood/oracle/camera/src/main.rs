@@ -100,4 +100,62 @@ fn main() {
         }
     }
     h.done("rigs"); aside.done("asides");
+    duels(&mut r);
+}
+
+/// Fights filmed: a follower that runs, jumps and is hauled about, a foe that walks, leaps and swings its head, among the
+/// walls of a random world, the camera fitted by the rig and told so.
+fn duels(r: &mut Rng) {
+    use integra_camera::duel::*;
+    let mut h = H::new();
+    let spec = Spec::default();
+    for _ in 0..300 {
+        let w = world(r);
+        let walls = r.below(3) > 0;
+        let picture = Picture {
+            aspect: r.range(0.6, 2.4),
+            covered: Covered { left: r.range(0.0, 0.1), right: r.range(0.0, 0.1), top: r.range(0.0, 0.1), bottom: r.range(0.0, 0.1) },
+        };
+        let height = r.range(1.0, 2.2);
+        let mut me = Follower::standing(place(r, 6.0, 0.1), height);
+        let tall = height * r.range(0.5, 6.0);
+        let mut foe = Foe::upright(place(r, 9.0, 0.1), tall, tall * 0.3);
+        if r.below(2) == 0 { foe.along = Vec3::new(r.range(-1.0, 1.0) * tall, 0.0, r.range(-1.0, 1.0) * tall) }
+        let (mut duel, mut rig) = (Duel::default(), Rig::default());
+        duel.begin(Look { yaw: r.range(-3.0, 3.0), pitch: r.range(-0.5, 0.5) });
+        let (mut mine, mut its, mut fights, mut held) = (Vec3::ZERO, Vec3::ZERO, true, 0u32);
+        let mut keeps: Vec<Keep> = vec![];
+        for frame in 0..200u32 {
+            if r.below(25) == 0 { let to = place(r, 5.0, 0.1); mine = Vec3::new(to.x, mine.y, to.z) }
+            if r.below(40) == 0 && me.footed { mine.y = r.range(4.0, 12.0); me.footed = false }
+            if r.below(150) == 0 { me.feet = place(r, 6.0, 2.0) }
+            if r.below(25) == 0 { its = place(r, 6.0, 0.1) }
+            if r.below(40) == 0 && foe.feet.y <= 0.0 { its.y = r.range(3.0, 11.0) }
+            if r.below(70) == 0 { fights = !fights }
+            if r.below(50) == 0 { held = r.below(4) }
+            if r.below(60) == 0 { keeps = (0..r.below(3)).map(|_| Keep { at: place(r, 6.0, 2.0), radius: 0.5 }).collect() }
+            let dt = match r.below(8) { 0 => 1.0 / 20.0, 1 => 1.0 / 144.0, 2 => 0.0, _ => 1.0 / 60.0 };
+            mine.y -= 20.0 * dt; its.y -= 20.0 * dt;
+            me.feet = me.feet + mine * dt;
+            if me.feet.y <= 0.0 { me.feet.y = 0.0; mine.y = 0.0; me.footed = true }
+            foe.feet = foe.feet + its * dt;
+            if foe.feet.y <= 0.0 { foe.feet.y = 0.0; its.y = 0.0 }
+            let swing = k::sin(frame as f32 * 0.25) * 0.05 * tall;
+            foe.head = foe.feet + foe.along + Vec3::UP * (0.85 * tall + swing);
+            let against = if fights { Some(&foe) } else { None };
+            let look = Look { yaw: r.range(-3.0, 3.0), pitch: r.range(-0.6, 0.6) };
+            let view = match held { 1 => View::Held(look), 2 => View::Aimed(look), _ => View::Steered };
+            if walls { duel.look_round(dt, &spec, &me, against, &w) }
+            duel.update(dt, &spec, &picture, &me, against, &keeps, view);
+            let focus = me.feet + Vec3::UP * (0.5 * height);
+            let shot = duel.camera(focus, duel.look().aim());
+            h.v(shot.eye); h.v(shot.target); h.f(shot.fov_y); h.f(duel.engaged()); h.f(duel.look().yaw); h.f(duel.look().pitch);
+            if walls {
+                let placed = rig.update(dt, &w, focus, Vec3::UP, (shot.eye, shot.target), &Lens { near: 0.05, fov_y: shot.fov_y, aspect: picture.aspect });
+                duel.fitted((shot.eye - shot.target).length(), (placed.eye - placed.target).length());
+                h.p(placed);
+            }
+        }
+    }
+    h.done("duels");
 }

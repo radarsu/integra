@@ -22,11 +22,11 @@ const HIT_BACK: f32 = 0.7;
 const HIT_HEART: f32 = 0.3;
 const HIT_HEART_LIGHT: f32 = 1.6;
 // The least a surface sends back of this light: black fur still catches it; and at the rim, where
-// everything shines at a glancing look: skin, cloth and steel, and hair less (its strands turn
-// every way at once, so a whole mane would turn silver).
+// everything shines at a glancing look: skin, cloth and steel, and hair somewhat less (its strands
+// turn every way at once: as bright as skin, a whole mane would turn silver).
 const OWN_FLOOR: f32 = 0.07;
 const SURFACE_SHEEN: f32 = 0.2;
-const HAIR_SHEEN: f32 = 0.06;
+const HAIR_SHEEN: f32 = 0.14;
 
 fn own_lane(i: u32) -> f32 {
     return draw.recolor[i].w;

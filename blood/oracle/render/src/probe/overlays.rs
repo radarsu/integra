@@ -26,6 +26,54 @@ fn mesh(name: &str, m: &GuideMesh) {
     h.done(name);
 }
 
+const PATH: [[f32; 3]; 5] = [[-3.0, 0.2, 1.0], [-1.0, 0.6, 0.0], [-0.98, 0.6, 0.0], [1.5, 1.4, 0.4], [4.0, 0.9, 2.5]];
+
+/// What lies on the ground, and a frame's marks weighed against each other, as numbers (`golden/guides.bin`,
+/// `effects/strokes_tests.blood`): of each shape how many vertices and indices, its indices, its vertices.
+pub fn on_the_ground(directory: &str) {
+    let eye = [2.0, 6.0, 11.0];
+    let tint = Tint::new([0.3, 0.6, 1.0], 1.2, 0.7);
+    let warm = Tint::new([1.0, 0.5, 0.2], 1.4, 0.6);
+    let flow = Flow { speed: 1.2, spacing: 0.8, fade_in: 1.0 };
+    let (at, ahead) = ([0.4, 0.2, 0.3], [0.6, 0.0, -0.8]);
+    let mut out = Vec::<f32>::new();
+    let mut shape = |draw: &dyn Fn(&mut GuideMesh)| {
+        let mut m = GuideMesh::new(eye).rims_at_most(0.35);
+        draw(&mut m);
+        out.extend([m.vertices.len() as f32, m.indices.len() as f32]);
+        out.extend(m.indices.iter().map(|&i| i as f32));
+        out.extend(bytemuck::cast_slice::<_, f32>(&m.vertices));
+    };
+    shape(&|m| m.disc([2.5, 0.1, 1.4], 4.7, &hills, Ring::new(0.02, 0.0).progress(0.6), &warm.stark()));
+    shape(&|m| m.disc([0.5, 0.1, 0.4], 0.9, &hills, Ring::new(0.06, 0.3).dashed(12.0), &tint));
+    shape(&|m| m.disc([1e6, 0.1, 1.4], 1.7, &hills, Ring::new(0.0, 0.25), &warm.faded(0.5)));
+    shape(&|m| m.sector(at, ahead, 3.1, 70.0, &hills, Edge::new(0.1).progress(0.3), &tint));
+    shape(&|m| m.sector(at, ahead, 2.0, 180.0, &hills, Edge::new(0.9), &tint));
+    shape(&|m| m.arc(at, ahead, 2.4, 50.0, &hills, Edge::new(0.2).dashed(0.7), &warm));
+    shape(&|m| m.strip(&PATH, 1.4, &hills, Edge::new(0.12).progress(0.4), &tint));
+    shape(&|m| m.line(&PATH, &hills, Edge::new(0.2).progress(0.5), &warm));
+    shape(&|m| {
+        m.track(&PATH, 1.7, &hills, flow, &tint);
+        m.track(&PATH, 0.3, &hills, Flow { spacing: 0.0, ..flow }, &tint);
+    });
+    let spec = MarkSpec { share: 0.03, glow: 0.8, ..MarkSpec::default() };
+    let view = MarkView { eye, forward: [-0.1, -0.5, -1.0], fov_y: 0.9, aspect: 1.6 };
+    shape(&|m| {
+        m.mark(Mark::new(Meaning::Place).yielding(), |m| m.disc(at, 1.5, &hills, Ring::new(0.1, 0.4), &tint));
+        m.mark(Mark::harm(7, 1.2), |m| m.disc(at, 3.0, &hills, Ring::new(0.05, 0.0).progress(0.5), &warm.stark()));
+        m.mark(Mark::harm(7, 0.6), |m| m.disc(at, 2.0, &hills, Ring::new(0.05, 0.0).progress(0.7), &warm.stark()));
+        m.mark(Mark::new(Meaning::Own).shown(0.4), |m| {
+            m.line(&PATH, &hills, Edge::new(0.2).dashed(0.5), &tint);
+            m.glyph([1.0, 0.8, 1.0], ahead, [0.0, 1.0, 0.0], 0.5, Glyph::Bead, &tint);
+            m.disc_on([-1.0, 1.0, 0.0], [0.0, 0.0, 1.0], 0.8, Ring::new(0.1, 0.0), &tint);
+        });
+        m.mark(Mark::new(Meaning::Threat), |m| m.arc(at, ahead, 2.4, 50.0, &hills, Edge::new(0.2), &warm));
+        m.sector(at, ahead, 2.8, 40.0, &hills, Edge::new(0.1), &tint);
+        m.settle(&spec, &view);
+    });
+    std::fs::write(format!("{directory}/guides.bin"), bytemuck::cast_slice::<f32, u8>(&out)).unwrap();
+}
+
 /// Hills, with a hole in them.
 pub fn hills(x: f32, z: f32) -> Option<f32> {
     if x > 3.0 && x < 3.6 && z > -0.5 && z < 0.5 { return None }
@@ -35,8 +83,7 @@ pub fn hills(x: f32, z: f32) -> Option<f32> {
 fn guides() {
     let eye = [2.0, 6.0, 11.0];
     let tint = Tint::new([0.3, 0.6, 1.0], 1.2, 0.7);
-    let warm = Tint::new([1.0, 0.5, 0.2], 1.4, 0.6);
-    let path = [[-3.0, 0.2, 1.0], [-1.0, 0.6, 0.0], [-0.98, 0.6, 0.0], [1.5, 1.4, 0.4], [4.0, 0.9, 2.5]];
+    let path = PATH;
     let flow = Flow { speed: 1.2, spacing: 0.8, fade_in: 1.0 };
     let one = |name: &str, draw: &dyn Fn(&mut GuideMesh)| {
         let mut m = GuideMesh::new(eye);
@@ -44,12 +91,6 @@ fn guides() {
         mesh(name, &m);
     };
     one("lane", &|m| m.lane(&path, 0.4, flow, &tint.seen_through()));
-    one("track", &|m| m.track(&path, 0.7, &hills, flow, &tint));
-    one("disc", &|m| {
-        m.disc([0.5, 0.1, 0.4], 0.9, &hills, Ring::new(0.06, 0.2).dashed(12.0), &tint);
-        m.disc([2.5, 0.1, 1.4], 4.7, &hills, Ring::new(0.02, 0.0).progress(0.6), &warm.stark());
-        m.disc([1e6, 0.1, 1.4], 4.7, &hills, Ring::new(0.02, 0.1), &warm.faded(0.5));
-    });
     one("disc_on", &|m| m.disc_on([0.0, 1.0, 0.5], [0.3, 0.8, -0.2], 1.3, Ring::new(0.1, 0.3), &tint));
     one("shell", &|m| m.shell([0.0, 1.0, 0.5], 1.3, 0.05, &tint));
     one("ward", &|m| m.ward(&Drape::dome([0.5, 0.0, 0.3], 2.2, 5.0, &hills), 6, 0.7, &tint));
@@ -60,24 +101,8 @@ fn guides() {
     one("orb", &|m| m.orb([0.5, 1.0, 0.3], 1.1, 0.7, 0.4, &tint));
     one("curtain", &|m| m.curtain(&path, 2.0, 0.5, &tint));
     one("panel_box", &|m| m.panel_box([-1.0, 0.0, -0.6], [1.2, 2.0, 0.8], 0.07, 0.4, &tint));
-    let edges = |count: usize, step: f32| -> Vec<([f32; 3], [f32; 3], f32)> {
-        (0..count)
-            .map(|k| {
-                let a = -(k as f32) * step;
-                // A circle without a platform's sine.
-                let (s, c) = (2.0 * a / (1.0 + a * a), (1.0 - a * a) / (1.0 + a * a));
-                ([c * 0.4, 0.1 * a, s * 0.4], [c, 0.1 * a, s], k as f32 / count as f32)
-            })
-            .collect()
-    };
-    one("slash", &|m| {
-        m.slash(&edges(5, 0.5), 0.8, 0.3, &tint);
-        m.slash(&edges(24, 0.05), 0.2, 0.6, &warm);
-        m.slash(&edges(1, 0.05), 0.2, 0.6, &warm);
-    });
-    one("sector", &|m| m.sector([0.4, 0.2, 0.3], [0.6, 0.0, -0.8], 3.1, 70.0, &hills, Edge::new(0.1).progress(0.3), &tint));
     one("glyph", &|m| for i in 0..4 {
-        let kinds = [Glyph::Arrow, Glyph::Cross, Glyph::Blade, Glyph::Rise];
+        let kinds = [Glyph::Arrow, Glyph::Bead, Glyph::Blade, Glyph::Rise];
         m.glyph([i as f32 * 0.6, 1.0, 0.0], [0.0, 0.6, 0.8], [1.0, 0.0, 0.0], 0.3, kinds[i], &tint);
     });
     mesh("battlefield", &battlefield(1.0));

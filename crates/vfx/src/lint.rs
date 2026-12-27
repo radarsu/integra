@@ -12,9 +12,9 @@
 use integra_render::{EffectSprite, Sprite, VfxMaterial, VfxShape};
 
 use crate::cost::Budget;
-use crate::eval::Quality;
+use crate::eval::{Quality, flaring};
 use crate::format::{Role, Without};
-use crate::library::{Effect, EffectId, Emitter, Frames, Layer, Library, Look, MESH_SHAPES, RibbonSource, ShapeKind, What};
+use crate::library::{Effect, EffectId, Emitter, Frames, Layer, Library, Look, MESH_SHAPES, Ribbon, RibbonSource, ShapeKind, What};
 
 /// How little broken a blast's front may be before it is a circle drawn with a compass.
 const WHOLE: f32 = 0.15;
@@ -645,15 +645,20 @@ pub fn lint(library: &Library, effect: EffectId) -> Vec<Finding> {
             );
         }
         let window = layer.end.min(effect.duration) - layer.start;
+        // How long one stroke of an arc stands, and all of them together (one that plays as long as it
+        // is kept strikes as often as it likes).
+        let strokes = |r: &Ribbon| {
+            let stroke = if r.speed > 0.0 { 1.0 / r.speed } else { f32::INFINITY };
+            let all = if r.strikes > 0 { r.strikes as f32 * stroke } else { f32::INFINITY };
+            (stroke, all.min(window * mean(&r.fade).clamp(0.0, 1.0)))
+        };
         // A bolt that stands there.
         if let What::Ribbon(r) = &layer.what
             && r.source == RibbonSource::Arc
             && r.width.most() * layer.scale >= BOLT
             && r.to.map_or(r.length, |to| integra_math::vec::distance(to, layer.offset)) >= BOLT_LONG
         {
-            let stroke = if r.speed > 0.0 { 1.0 / r.speed } else { f32::INFINITY };
-            let struck = if r.strikes > 0 { r.strikes as f32 * stroke } else { f32::INFINITY }.min(window * mean(&r.fade).clamp(0.0, 1.0));
-            // One that plays as long as it is kept strikes as often as it likes.
+            let (stroke, struck) = strokes(r);
             let fault = if stroke.min(window) > STROKE {
                 Some(format!("one stroke of it stands for {:.2} s", stroke.min(window)))
             } else if struck.is_finite() && struck > STRUCK {
@@ -703,7 +708,7 @@ pub fn lint(library: &Library, effect: EffectId) -> Vec<Finding> {
         // Light that turns everything round it one colour.
         let light = match &layer.what {
             What::Light(l) => Some((l.color.rgb, l.intensity.most() * layer.intensity, l.radius.most(), window * mean(&l.intensity) / l.intensity.most().max(1e-6))),
-            What::Ribbon(r) => r.light.map(|[intensity, radius]| (r.color.rgb, intensity * layer.intensity, radius, 0.0)),
+            What::Ribbon(r) => r.light.map(|[intensity, radius]| (r.color.rgb, intensity * layer.intensity, radius, strokes(r).1 * flaring(r.speed))),
             _ => None,
         };
         if let Some((rgb, intensity, radius, held)) = light {

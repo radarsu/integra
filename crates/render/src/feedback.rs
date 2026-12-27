@@ -121,6 +121,10 @@ fn the_axes_are_the_drawn_view_s_and_survive_an_unusable_up() {
 
 /// A ball half a metre round, of `color`, its middle a metre up.
 fn ball(renderer: &mut Renderer, color: &str) -> crate::ModelId {
+    renderer.upload_model(&baked_ball(color))
+}
+
+fn baked_ball(color: &str) -> integra_model::Baked {
     let recipe = format!(
         r##"{{ "name": "ball", "resolution": 0.02,
         "bones": [ {{ "name": "hips", "at": [0, 1, 0] }} ],
@@ -129,12 +133,12 @@ fn ball(renderer: &mut Renderer, color: &str) -> crate::ModelId {
                      "shape": {{ "sphere": {{ "c": [0, 0, 0], "r": 0.5 }} }} }} ] }}"##
     );
     let read = |p: &str| (p == "ball.json").then(|| recipe.to_string());
-    let baked = integra_model::bake(&integra_model::load("ball.json", &read).expect("recipe")).expect("bakes");
-    renderer.upload_model(&baked)
+    integra_model::bake(&integra_model::load("ball.json", &read).expect("recipe")).expect("bakes")
 }
 
-fn drawn(renderer: &mut Renderer, model: crate::ModelId, flash: crate::Accent) -> Vec<u8> {
-    let instance = ModelInstance {
+/// `model` where it was made, unposed.
+fn still(model: crate::ModelId, flash: crate::Accent) -> ModelInstance {
+    ModelInstance {
         model,
         transform: IDENTITY,
         bones: Shared::EMPTY,
@@ -142,8 +146,11 @@ fn drawn(renderer: &mut Renderer, model: crate::ModelId, flash: crate::Accent) -
         cloth: Shared::EMPTY,
         flash,
         dissolve: ModelInstance::SOLID,
-    };
-    renderer.render_image(&frame(&[], &[instance])).expect("draws")
+    }
+}
+
+fn drawn(renderer: &mut Renderer, model: crate::ModelId, flash: crate::Accent) -> Vec<u8> {
+    renderer.render_image(&frame(&[], &[still(model, flash)])).expect("draws")
 }
 
 /// A blow lights the body where it lands, that far and no further, on the side it came from; the
@@ -241,6 +248,86 @@ fn effects_lights_never_bleach_what_they_fall_on() {
     assert!(blinding - strong < 25.0 && crowd - blinding < 4.0, "it levels off: {strong} {blinding} {crowd}");
     assert!(blinding_far > off_far + 3.0 && blinding_far <= blinding, "into a wide pool: {off_far} → {blinding_far}");
     assert!(lamp > strong + 10.0, "a lamp is the scene's own: {lamp} against {strong}");
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// A lamp beside black fur shows its strands, most on the side it stands on; an effect's light
+/// shows them too and never bleaches them.
+#[test]
+fn a_lamp_lights_fur_from_the_side_it_stands_on() {
+    use integra_model::hair::{Groom, Lock, Pass};
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
+    // Short locks combed down all over the ball: a coat (no scalp).
+    let lock = |i: usize| {
+        let y = 1.0 - 2.0 * (i as f32 + 0.5) / 900.0;
+        let (r, a) = ((1.0 - y * y).sqrt(), i as f32 * 2.399_963);
+        let out = [r * a.cos(), y, r * a.sin()];
+        let across = [-a.sin(), 0.0, a.cos()];
+        let down = [y * a.cos(), -r, y * a.sin()];
+        let at = |along: f32, lift: f32| -> [f32; 3] {
+            std::array::from_fn(|k| [0.0, 1.0, 0.0][k] + out[k] * (0.5 + lift) + down[k] * along)
+        };
+        Lock {
+            points: vec![at(0.0, 0.0).into(), at(0.03, 0.012).into(), at(0.06, 0.016).into()],
+            across: vec![across.into(); 3],
+            out: vec![out.into(); 3],
+            width: 0.045,
+            taper: 0.3,
+            clump: 0.2,
+            round: 0.3,
+            wave: 0.0,
+            stagger: 0.2,
+            count: 40,
+            depth: 1.0,
+            random: 0.5,
+            root: [0.012; 3],
+            tip: [0.02; 3],
+            root_bone: 0,
+            tip_bone: 0,
+            blend: [0.0; 2],
+            pass: Pass::Free,
+            outer: vec![1.0; 3],
+        }
+    };
+    let coat = Groom {
+        material: 0,
+        scalp: None,
+        width: 0.001,
+        detail: 1.0,
+        segment: 0.03,
+        locks: (0..900).map(lock).collect(),
+        cover: None,
+    };
+    let mut baked = baked_ball("#050505");
+    baked.groom = Some(coat);
+    let model = renderer.upload_model(&baked);
+    let draw = |renderer: &mut Renderer, lights: &[crate::PointLight], lamps: &[crate::Lamp]| {
+        let effects = Effects { lights, lamps, ..Effects::NONE };
+        let studio = Lighting::studio();
+        let night =
+            Lighting { sun: crate::DirectionalLight { intensity: 0.05, ..studio.sun }, lights: [None; 3], ..studio };
+        let instance = still(model, ModelInstance::NO_FLASH);
+        renderer.render_image(&Frame { effects, lighting: night, ..frame(&[], &[instance]) }).expect("draws")
+    };
+    let light = |intensity: f32| crate::PointLight {
+        position: [1.4, 1.2, 0.9],
+        radius: 6.0,
+        color: [1.0, 0.7, 0.4],
+        intensity,
+    };
+    let c = SIZE as i32 / 2;
+    let off = draw(renderer, &[], &[]);
+    let gain = |image: &[u8], x: i32| luma(mean(image, x, c, 2)) - luma(mean(&off, x, c, 2));
+    let lamp = draw(renderer, &[], &[crate::Lamp::bare(light(30.0))]);
+    let (near, far) = (gain(&lamp, c + 14), gain(&lamp, c - 14));
+    assert!(near > 12.0 && near > far * 1.5, "lit from its side: {near} against {far}");
+    let behind = crate::PointLight { position: [0.0, 1.2, -1.4], ..light(30.0) };
+    let behind = gain(&draw(renderer, &[], &[crate::Lamp::bare(behind)]), c);
+    assert!(behind.abs() < 3.0, "what it grows on is in the way of one behind it: {behind}");
+    let blinding = draw(renderer, &[light(4000.0)], &[]);
+    let lit = mean(&blinding, c + 14, c, 2);
+    assert!(gain(&blinding, c + 14) > 3.0 && luma(lit) < 200.0, "an effect's: {lit:?}");
     assert!(renderer.take_errors().is_empty());
 }
 

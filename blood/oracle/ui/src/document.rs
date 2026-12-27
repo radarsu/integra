@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 use integra_math::hash::fnv64;
 use integra_math::random::Rng;
-use integra_ui::{Ui, Value, Values};
+use integra_ui::{Ui, Value, Values, attention::Moment};
 use serde_json::Value as Json;
 use crate::H;
 
@@ -76,6 +76,7 @@ pub fn load(path: &str, stay: usize) -> Run {
     let tree = integra_ui::doc::tree(path, &files).unwrap();
     let mut b = Binds::default();
     binds(&tree, "", &mut b);
+    b.names.retain(|name| !name.starts_with("attention."));
     let doc: Json = serde_json::from_slice(&files(path).unwrap()).unwrap();
     let icons = doc["icons"].as_array().map_or(vec![], |a| a.iter().map(|i| i.as_str().unwrap().to_owned()).collect());
     let mut ui = Ui::load(path, &files).unwrap();
@@ -92,8 +93,23 @@ impl Run {
 
 pub fn case(run: &mut Run, n: usize) -> u64 {
     let (width, height) = SCREENS[n / run.stay % 4];
-    let values = run.values(n);
-    seen(&mut run.ui, width, height, &values, if n % 5 == 4 { 0.11 } else { 0.016 })
+    let mut values = run.values(n);
+    let dt = if n % 5 == 4 { 0.11 } else { 0.016 };
+    attend(&mut run.ui, n, dt, &mut values);
+    seen(&mut run.ui, width, height, &values, dt)
+}
+
+/// How the moment stands in frame `n`: as tense, as bright, about as much and with as much to keep clear as it falls out.
+pub fn attend(ui: &mut Ui, n: usize, dt: f32, values: &mut Values) {
+    let mut r = Rng::seeded(fnv64(b"moment") ^ (n as u64 / 3 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let (tension, light) = (r.below(4) as f32 / 3.0, r.unit());
+    let about = ["", "parry", "Ume parry"][r.below(3) as usize];
+    let clear: Vec<[f32; 4]> = (0..r.below(4)).map(|_| {
+        let (left, top) = (r.range(-0.1, 0.9), r.range(-0.1, 0.9));
+        let right = left + r.range(0.0, 0.5);
+        [left, top, right, top + r.range(0.0, 0.5)]
+    }).collect();
+    ui.attend(&Moment { tension, light, about, clear: &clear }, dt, values);
 }
 
 /// A frame to the bit: every node and quad, what is said and heard, and what the atlas did.

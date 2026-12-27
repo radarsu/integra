@@ -1,0 +1,457 @@
+/// **Strokes**: what a mark on the ground is drawn with. Every shape lying on the ground (a ring, a sector, a strip, an
+/// arc, a line) is one brush stroke along its outline: a ribbon of the ground it follows, its look ([[Look]] `Stroke`,
+/// `Dashes`) painted by guides.wgsl. Nothing is built, or drawn, inside it.
+///
+/// **It lies on the ground, never on what stands on it.** The ground is asked every `STROKE_SPACING` metres along the
+/// stroke's middle. Where it leaps up and comes back down within `BUMP` metres (a lantern's foot, a crate, a low wall
+/// crossed) something is standing there: the stroke goes on under it at the ground's own height, and what stands there
+/// hides it. Where the ground leaps up and stays up it is a step: the stroke climbs one a foot could (`DRAPE_STEP`) and
+/// breaks at a higher one, as it does over a hole.
+///
+/// **Its clock is a fuse.** A stroke with a clock ([[Edge]]`.progress`) is drawn whole from the start, smouldering; it
+/// burns from where it is lit round both ways, and the moment its two ends meet is the moment it is a clock for. A ring is
+/// lit where it is nearest the eye and closes on its far side, a sector and a strip from their open end to the middle of
+/// the far one, a line from its start to its end.
+namespace ig.render
+
+/// How far apart the ground is asked along a stroke, metres.
+priv const STROKE_SPACING: f32 = 0.3
+/// The fewest and the most sections a ring is drawn in, whatever its size.
+priv const RING_SECTIONS: ig.math.Vec2 = ig.math.Vec2 { x: 64.0, y: 240.0 }
+/// A rise at least this high within a hand's width is something's edge, not a slope, metres.
+priv const EDGE_RISE: f32 = 0.06
+/// The widest thing standing on the ground a stroke passes under rather than over, metres.
+priv const BUMP: f32 = 3.5
+/// How far a drawn-out end tapers, metres, and how much of the stroke's weight is left at its tip.
+priv const TAPER_OVER: f32 = 0.5
+priv const TAPER_LEAST: f32 = 0.35
+/// Of a stroke with no clock, or whose clock has run out: burnt all along.
+priv const BURNT: f32 = 1000.0
+/// The widest a track is drawn as a single stroke, and how wide a wider one's sides are, metres.
+priv const TRACK_NARROW: f32 = 0.45
+priv const TRACK_SIDE: f32 = 0.1
+
+/// A path over the ground: where it goes (x, z), and how high the ground a stroke lies on is there (NaN: none).
+struct Course {
+    priv points: Vec<ig.math.Vec2> = []
+    priv heights: Vec<f32> = []
+    priv closed: bool = false
+}
+
+/// How a course is drawn along.
+@derive(Copy)
+priv struct Drawn {
+    /// Half its width, metres, and how far inside the course its middle runs.
+    half: f32
+    inset: f32 = 0.0
+    /// How far its clock has run, 0..1 (1: burnt all along).
+    progress: f32 = 1.0
+    /// Where along it the fuse is lit, metres (a closed course's).
+    lit: f32 = 0.0
+    /// The fuse burns from both ends of an open course to its middle, not from its start to its end.
+    both: bool = false
+    /// The length of a dash and its gap, metres (0: solid), and how many of them run past a second.
+    dash: f32 = 0.0
+    drift: f32 = 0.0
+    /// Its ends taper.
+    tapers: bool = true
+    /// Metres it fades in over from its start.
+    fade_in: f32 = 0.0
+}
+
+/// An open course drawn as `edge` says, its ends tapering, its clock from `both` ends or one.
+priv fn drawn_open(half: f32, edge: Edge, both: bool) -> Drawn {
+    Drawn { half, inset: if both { half } else { 0.0 }, progress: edge.progress, both, dash: edge.dash }
+}
+
+priv fn ground_apart(a: ig.math.Vec2, b: ig.math.Vec2) -> f32 { ig.math.hypot(b.x - a.x, b.y - a.y) }
+
+/// The point `r` metres from `centre` at `yaw` (radians from +z towards +x).
+priv fn ground_polar(centre: ig.math.Vec2, r: f32, yaw: f32) -> ig.math.Vec2 {
+    let (sin, cos) = ig.math.sin_cos(yaw)
+    .{ x: centre.x + r * sin, y: centre.y + r * cos }
+}
+
+/// Which way `v` points over the ground, radians from +z towards +x (none: straight up, or nowhere).
+priv fn ground_heading(v: ig.math.Vec3) -> Option<f32> {
+    if ig.math.hypot(v.x, v.z) > 1e-4 { .Some(ig.math.atan2(v.x, v.z)) } else { .None }
+}
+
+/// Which way the ground runs from `a` to `b`.
+@inline(always)
+priv fn ground_way(a: ig.math.Vec2, b: ig.math.Vec2) -> ig.math.Vec3 {
+    ig.math.vec3(b.x - a.x, 0.0, b.y - a.y).normalize_or_zero()
+}
+
+/// Which way `path` runs at its `i`th point, from the one before to the one after.
+priv fn path_runs(path: [ig.math.Vec3], i: u64) -> ig.math.Vec3 {
+    path[std.num.min(i + 1, path.len() - 1)].sub(path[i.saturating_sub(1)])
+}
+
+// A course -------------------------------------------------------------------------------------------
+
+fn Course.restart(mut c: Course, closed: bool) {
+    c.points.clear()
+    c.heights.clear()
+    c.closed = closed
+}
+
+/// The circle `radius` round `centre`, once round from +z towards +x.
+fn Course.ring(mut c: Course, centre: ig.math.Vec2, radius: f32) {
+    c.restart(true)
+    let sections = (std.f32.TAU * radius / STROKE_SPACING).ceil().clamp(RING_SECTIONS.x, RING_SECTIONS.y)
+    for i in 0..sections.to_u64() { c.points.push(ground_polar(centre, radius, i.to_f32() / sections * std.f32.TAU)) }
+}
+
+/// On to `to`, straight, from where the course is (or from there, if it has not begun).
+fn Course.on_to(mut c: Course, to: ig.math.Vec2) {
+    if c.points.is_empty() {
+        c.points.push(to)
+        return
+    }
+    let from = c.points[c.points.len() - 1]
+    let span = ground_apart(from, to)
+    if span < 1e-3 { return }
+    let n = (span / STROKE_SPACING).ceil().max(1.0)
+    for i in 1..=n.to_u64() {
+        let t = i.to_f32() / n
+        c.points.push(.{ x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t })
+    }
+}
+
+/// On along the circle `radius` round `centre`, from the heading `from` to `to` (radians from +z towards +x).
+fn Course.round(mut c: Course, centre: ig.math.Vec2, radius: f32, from: f32, to: f32) {
+    let turn = to - from
+    let n = (turn.abs() * radius / STROKE_SPACING).ceil().max((turn.abs() / 0.2).ceil()).max(1.0)
+    for i in 0..=n.to_u64() {
+        let p = ground_polar(centre, radius, from + turn * i.to_f32() / n)
+        if c.points.is_empty() || ground_apart(c.points[c.points.len() - 1], p) > 1e-3 { c.points.push(p) }
+    }
+}
+
+/// Along `path`, `out` metres to its right.
+fn Course.along(mut c: Course, path: [ig.math.Vec3], out: f32) {
+    c.restart(false)
+    for i in 0..path.len() {
+        let t = path_runs(path, i).horizontal().normalize_or_zero()
+        c.on_to(.{ x: path[i].x - t.z * out, y: path[i].z + t.x * out })
+    }
+}
+
+/// Lays it on `ground`.
+fn Course.lay(mut c: Course, ground: |f32, f32| -> Option<f32>) {
+    c.heights.clear()
+    let n = c.points.len()
+    // Round a closed course from its lowest point: never from the middle of a thing it passes.
+    let start: u64 = 0
+    let lowest: f32 = std.f32.INFINITY
+    for i in 0..n {
+        let height = ground(c.points[i].x, c.points[i].y) ?? std.f32.NAN
+        c.heights.push(height)
+        if c.closed && height < lowest {
+            lowest = height
+            start = i
+        }
+    }
+    if n < 2 { return }
+    let last = if c.closed { n } else { n - 1 }
+    let k: u64 = 0
+    while k < last {
+        if c.leapt(start, k, ground) && c.lands(start, k, last) is .Some(m) {
+            let from = c.heights[(start + k) % n]
+            let to = c.heights[(start + m) % n]
+            for q in k + 1..m {
+                c.heights[(start + q) % n] = from + (to - from) * (q - k).to_f32() / (m - k).to_f32()
+            }
+            k = m
+        } else {
+            k += 1
+        }
+    }
+}
+
+/// Whether the ground leaps up at the `k`th step from `start`, onto something's edge rather than up a slope.
+priv fn Course.leapt(c: Course, start: u64, k: u64, ground: |f32, f32| -> Option<f32>) -> bool {
+    let n = c.points.len()
+    let i = (start + k) % n
+    let j = (start + k + 1) % n
+    if !(c.heights[j] - c.heights[i] > EDGE_RISE) { return false }
+    // Most of the rise is within a quarter of the way.
+    let a = c.points[i]
+    let b = c.points[j]
+    let low = c.heights[i]
+    let high = c.heights[j]
+    let rise = high - low
+    for _ in 0..2 {
+        let mid = ig.math.vec2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+        if ground(mid.x, mid.y) is .Some(h) {
+            if h - low > high - h {
+                b = mid
+                high = h
+            } else {
+                a = mid
+                low = h
+            }
+        } else {
+            return true
+        }
+    }
+    high - low > 0.6 * rise
+}
+
+/// Where a course that leapt up at the `k`th step from `start` is back on the ground, if what it leapt onto only stands
+/// there: which step.
+priv fn Course.lands(c: Course, start: u64, k: u64, last: u64) -> Option<u64> {
+    let n = c.points.len()
+    let i = (start + k) % n
+    let rise = c.heights[(start + k + 1) % n] - c.heights[i]
+    // The way the ground was going before the leap.
+    let trend: f32 = 0.0
+    if k >= 2 {
+        let b = (start + k - 2) % n
+        let before = (c.heights[i] - c.heights[b]) / ground_apart(c.points[b], c.points[i])
+        if before.abs() < 0.6 { trend = before }
+    }
+    let gone: f32 = 0.0
+    for m in k + 1..last {
+        let at = (start + m) % n
+        gone += ground_apart(c.points[(start + m - 1) % n], c.points[at])
+        if gone > BUMP { break }
+        let over = c.heights[at] - (c.heights[i] + trend * gone)
+        if m > k + 1 && over < 0.5 * rise && over > -0.5 * rise - EDGE_RISE { return .Some(m) }
+    }
+    // A closed course ends where it began, on the ground.
+    if !c.closed || last - k <= 1 { return .None }
+    let rest: f32 = 0.0
+    for m in k..last { rest += ground_apart(c.points[(start + m) % n], c.points[(start + m + 1) % n]) }
+    if rest <= BUMP { .Some(last) } else { .None }
+}
+
+fn Course.length(c: Course) -> f32 {
+    let n = c.points.len()
+    let sum: f32 = 0.0
+    for i in 1..n { sum += ground_apart(c.points[i - 1], c.points[i]) }
+    if c.closed && n > 0 { sum += ground_apart(c.points[n - 1], c.points[0]) }
+    sum
+}
+
+/// Which way is out beside its `i`th point, as far as its corner there needs (a sharper one's stroke is cut off rather
+/// than run out to a spike).
+priv fn Course.beside(c: Course, i: u64) -> ig.math.Vec3 {
+    let n = c.points.len()
+    let into = if i > 0 { ground_way(c.points[i - 1], c.points[i]) } else if c.closed {
+        ground_way(c.points[n - 1], c.points[0])
+    } else { ground_way(c.points[0], c.points[1]) }
+    let on = if i + 1 < n { ground_way(c.points[i], c.points[i + 1]) } else if c.closed {
+        ground_way(c.points[n - 1], c.points[0])
+    } else { ground_way(c.points[n - 2], c.points[n - 1]) }
+    let tangent = into.add(on).normalize_or_zero()
+    let reach = 1.0 / tangent.dot(on).max(0.6)
+    ig.math.vec3(-tangent.z * reach, 0.0, tangent.x * reach)
+}
+
+// Strokes --------------------------------------------------------------------------------------------
+
+/// Half a stroke's width: no wider than `rim_most` allows.
+priv fn GuideMesh.half(m: GuideMesh, width: f32) -> f32 { 0.5 * width.min(m.rim_most) }
+
+/// `course` laid on `ground` and drawn as a place's mark, or part of the mark being drawn; the mesh keeps its room.
+priv fn GuideMesh.lay(
+    mut m: GuideMesh, move course: Course, ground: |f32, f32| -> Option<f32>, drawn: Drawn, tint: Tint,
+) {
+    course.lay(ground)
+    let from = m.open_mark()
+    m.stroke(course, drawn, tint)
+    m.close_mark(.{ meaning: .Place }, from)
+    m.course = move course
+}
+
+/// A ring of `radius` round `centre`: `edge`'s stroke, its outer side on the circle.
+fn GuideMesh.ring(
+    mut m: GuideMesh, centre: ig.math.Vec3, radius: f32, ground: |f32, f32| -> Option<f32>, edge: Edge, tint: Tint,
+) {
+    let course = std.mem.replace(mut m.course, Course {})
+    let middle = ig.math.vec2(centre.x, centre.z)
+    course.ring(middle, radius)
+    course.lay(ground)
+    let from = m.open_mark()
+    m.ring_along(course, middle, edge, tint)
+    m.close_mark(.{ meaning: .Place }, from)
+    m.course = move course
+}
+
+/// A ring laid before round `centre`.
+fn GuideMesh.ring_along(mut m: GuideMesh, course: Course, centre: ig.math.Vec2, edge: Edge, tint: Tint) {
+    // Lit where it is nearest the eye: its far side, which the eye sees whatever stands in it, is where it closes.
+    let near = ig.math.atan2(m.eye.x - centre.x, m.eye.z - centre.y).rem_euclid(std.f32.TAU)
+    let length = course.length()
+    let half = m.half(edge.width).min(0.25 * length / std.f32.TAU)
+    let dashed = edge.dash > 0.0
+    m.stroke(course, .{
+        half, inset: half, progress: edge.progress, lit: near / std.f32.TAU * length, both: true
+        dash: if dashed { length / (length / edge.dash).round().max(3.0) } else { 0.0 }
+        drift: if dashed { 0.06 } else { 0.0 }, tapers: false
+    }, tint)
+}
+
+/// A sector of `radius` round `centre` (its `x` and `z`) facing `forward` (flat), `degrees` either side of it, lying on
+/// `ground`: one stroke out along one side, round its arc and back along the other, open where its striker stands. All the
+/// way round, a ring.
+pub fn GuideMesh.sector(
+    mut m: GuideMesh, centre: ig.math.Vec3, forward: ig.math.Vec3, radius: f32, degrees: f32
+    ground: |f32, f32| -> Option<f32>, edge: Edge, tint: Tint,
+) {
+    if degrees >= 175.0 {
+        m.ring(centre, radius, ground, edge, tint)
+        return
+    }
+    if radius <= 0.0 { return }
+    if ground_heading(forward) is .Some(yaw) {
+        let spread = degrees.max(1.0) * (std.f32.PI / 180.0)
+        let middle = ig.math.vec2(centre.x, centre.z)
+        // The sides stand off the striker's feet: they begin a stride out.
+        let from = (0.22 * radius).min(0.9)
+        let drawn = drawn_open(m.half(edge.width), edge, true)
+        let course = std.mem.replace(mut m.course, Course {})
+        course.restart(false)
+        course.on_to(ground_polar(middle, from, yaw - spread))
+        course.on_to(ground_polar(middle, radius, yaw - spread))
+        course.round(middle, radius, yaw - spread, yaw + spread)
+        course.on_to(ground_polar(middle, from, yaw + spread))
+        m.lay(move course, ground, drawn, tint)
+    }
+}
+
+/// Part of a circle of `radius` round `centre`, `degrees` either side of `forward`, lying on `ground`: one stroke,
+/// tapering at both ends.
+pub fn GuideMesh.arc(
+    mut m: GuideMesh, centre: ig.math.Vec3, forward: ig.math.Vec3, radius: f32, degrees: f32
+    ground: |f32, f32| -> Option<f32>, edge: Edge, tint: Tint,
+) {
+    if radius <= 0.0 { return }
+    if ground_heading(forward) is .Some(yaw) {
+        let spread = degrees * (std.f32.PI / 180.0)
+        let drawn = drawn_open(m.half(edge.width), edge, true)
+        let course = std.mem.replace(mut m.course, Course {})
+        course.restart(false)
+        course.round(.{ x: centre.x, y: centre.z }, radius, yaw - spread, yaw + spread)
+        m.lay(move course, ground, drawn, tint)
+    }
+}
+
+/// A strip along `path` (its `x` and `z`; at least two points), `width` metres wide, lying on `ground`: one stroke out
+/// along one side, round its far end and back along the other, open at its start (where what will run along it stands).
+pub fn GuideMesh.strip(
+    mut m: GuideMesh, path: [ig.math.Vec3], width: f32, ground: |f32, f32| -> Option<f32>, edge: Edge, tint: Tint,
+) {
+    let out = 0.5 * width
+    if path.is_empty() || !(out > 0.0) { return }
+    let end = path[path.len() - 1]
+    let arriving: Option<f32> = .None
+    for i in 0..path.len() {
+        arriving = ground_heading(end.sub(path[path.len() - 1 - i]))
+        if arriving.is_some() { break }
+    }
+    if arriving is .Some(arriving) {
+        let quarter: f32 = std.f32.PI * 0.5
+        let drawn = drawn_open(m.half(edge.width), edge, true)
+        let course = std.mem.replace(mut m.course, Course {})
+        course.restart(false)
+        for i in 0..path.len() {
+            let yaw = ground_heading(path_runs(path, i)) ?? arriving
+            course.on_to(ground_polar(.{ x: path[i].x, y: path[i].z }, out, yaw - quarter))
+        }
+        course.round(.{ x: end.x, y: end.z }, out, arriving - quarter, arriving + quarter)
+        for back in 0..path.len() {
+            let i = path.len() - 1 - back
+            let yaw = ground_heading(path_runs(path, i)) ?? arriving
+            course.on_to(ground_polar(.{ x: path[i].x, y: path[i].z }, out, yaw + quarter))
+        }
+        m.lay(move course, ground, drawn, tint)
+    }
+}
+
+/// A line along `path` (its `x` and `z`), lying on `ground`: one stroke, its clock run from its start to its end.
+pub fn GuideMesh.line(
+    mut m: GuideMesh, path: [ig.math.Vec3], ground: |f32, f32| -> Option<f32>, edge: Edge, tint: Tint,
+) {
+    let drawn = drawn_open(m.half(edge.width), edge, false)
+    let course = std.mem.replace(mut m.course, Course {})
+    course.along(path, 0.0)
+    m.lay(move course, ground, drawn, tint)
+}
+
+/// A way over the ground under `path` (only `x` and `z` of each point count), `width` metres wide, lying on `ground`: a
+/// narrow one a single stroke, a wide one a stroke down each side, broken into the dashes `flow` moves along it.
+pub fn GuideMesh.track(
+    mut m: GuideMesh, path: [ig.math.Vec3], width: f32, ground: |f32, f32| -> Option<f32>, flow: Flow, tint: Tint,
+) {
+    let narrow = width <= TRACK_NARROW
+    let half = m.half(if narrow { width } else { TRACK_SIDE })
+    let dash = flow.spacing.max(0.0)
+    let drawn = Drawn { half, dash, drift: if dash > 0.0 { flow.speed / dash } else { 0.0 }, fade_in: flow.fade_in }
+    let course = std.mem.replace(mut m.course, Course {})
+    let from = m.open_mark()
+    let sides: u64 = if narrow { 1 } else { 2 }
+    for k in 0..sides {
+        let side: f32 = if narrow { 0.0 } else if k == 0 { -1.0 } else { 1.0 }
+        course.along(path, side * (0.5 * width - half))
+        course.lay(ground)
+        m.stroke(course, drawn, tint)
+    }
+    m.close_mark(.{ meaning: .Place }, from)
+    m.course = move course
+}
+
+/// Lays `drawn`'s stroke along `course`: two vertices a section, its inner side and its outer (`coord.y` -1 and 1; the
+/// inside of what it goes round clockwise, seen from above).
+priv fn GuideMesh.stroke(mut m: GuideMesh, course: Course, drawn: Drawn, tint: Tint) {
+    let n = course.points.len()
+    if n < 2 || drawn.half <= 0.0 { return }
+    let length = course.length()
+    let dashed = drawn.dash > 0.0
+    let look: Look = if dashed { .Dashes } else { .Stroke }
+    let v = GuideVertex { through: 0.0, draped: 1.0, ..tint.vertex(look, ig.math.Vec4 {}) }
+    let light = tint.light()
+    let along: f32 = 0.0
+    // The section before, where it stood on ground: its first vertex and its height.
+    let before: Option<(u32, f32)> = .None
+    let sections = if course.closed { n + 1 } else { n }
+    for k in 0..sections {
+        let i = k % n
+        let step = if k > 0 { ground_apart(course.points[(k - 1) % n], course.points[i]) } else { 0.0 }
+        along += step
+        let height = course.heights[i]
+        if !height.is_finite() {
+            before = .None
+            continue
+        }
+        let ends = along.min(length - along)
+        let taper = if drawn.tapers {
+            TAPER_LEAST + (1.0 - TAPER_LEAST) * ig.math.smoothstep(0.0, TAPER_OVER.min(0.3 * length), ends)
+        } else { 1.0 }
+        let shown = if drawn.fade_in > 0.0 { ig.math.smoothstep(0.0, drawn.fade_in, along) } else { 1.0 }
+        let out = course.beside(i)
+        let side = out.scale(drawn.half)
+        let at = ig.math.vec3(course.points[i].x, height + DRAPE_LIFT, course.points[i].y).sub(out.scale(drawn.inset))
+        // Round a closed one, both ways from where it begins: its bristles meet there.
+        let coord = if dashed { along / drawn.dash } else if course.closed { ends } else { along }
+        let params = vec4(drawn.half, drawn.burnt(course.closed, along, length), taper, drawn.drift)
+        let color = vec4(light.x, light.y, light.z, light.w * shown)
+        let first = m.vertices.len().to_u32()
+        m.vertices.push(.{ position: at.sub(side), coord: .{ x: coord, y: -1.0 }, params, color, ..v })
+        m.vertices.push(.{ position: at.add(side), coord: .{ x: coord, y: 1.0 }, params, color, ..v })
+        if before is .Some((p, h)) && !stepped(h, height, h, height, step) { m.quad(p, p + 1, first + 1, first) }
+        before = .Some((first, height))
+    }
+}
+
+/// How far its fire has passed the point `along` metres on, metres (less than 0: still to come).
+priv fn Drawn.burnt(d: Drawn, closed: bool, along: f32, length: f32) -> f32 {
+    if d.progress >= 1.0 { return BURNT }
+    let from = if closed {
+        let round = (along - d.lit).rem_euclid(length)
+        round.min(length - round)
+    } else if d.both { along.min(length - along) } else { along }
+    d.progress.max(0.0) * (if closed || d.both { 0.5 * length } else { length }) - from
+}

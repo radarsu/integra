@@ -145,7 +145,9 @@ pub fn frames(n: usize, files: &HashMap<&str, Vec<u8>>) -> Result<Vec<u64>, Stri
             ui.set_image("map", w, h, &rgba);
         }
         let (w, h) = document::SCREENS[(n + frame / 4) % 4];
-        document::seen(&mut ui, w, h, &values(n, frame), STEPS[frame % 5])
+        let mut values = values(n, frame);
+        document::attend(&mut ui, n * 100 + frame, STEPS[frame % 5], &mut values);
+        document::seen(&mut ui, w, h, &values, STEPS[frame % 5])
     }).collect())
 }
 

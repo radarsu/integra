@@ -305,26 +305,32 @@ fn histories() {
     let camera = Mat4::IDENTITY;
     let mut temporal = crate::temporal::Seen {
         view_proj: camera, eye: [0.0; 3], forward: turned(0.0, 0.0), settings: Settings::default(),
+        flash: 0.0, sky: 0.0,
     };
+    let mut gains = H::new();
     let mut clouds = crate::clouds::Seen {
         view_proj: camera, eye: [0.0; 3], forward: turned(0.0, 0.0), clouds: [0.4, 1000.0, 0.001, 0.4],
-        sun: [0.0, 1.0, 0.0], flash: 0.0,
+        sun: [0.0, 1.0, 0.0], light: [1.0; 3],
     };
     for _ in 0..3000 {
         let eye = [r.signed() * 3.0, r.signed() * 3.0, r.signed() * 3.0];
         let forward = turned(r.signed(), r.signed());
         let kind = r.next() >> 28;
         let settings = Settings { bloom: kind != 3, render_scale: 0.5 + r.unit() * 0.5, ..Settings::default() };
-        let next = crate::temporal::Seen { view_proj: camera, eye, forward, settings };
+        let flash = if kind == 2 { r.unit() } else { 0.0 };
+        let sky = r.unit() * 0.4;
+        let next = crate::temporal::Seen { view_proj: camera, eye, forward, settings, flash, sky };
         cuts.bytes(&[temporal.cut(&next) as u8]);
+        gains.floats(&[temporal.oracle_relit(&next)]);
         temporal = next;
-        let cover = [0.4 + r.unit() * 0.03, if kind == 1 { 1200.0 } else { 1000.0 }, 0.001, r.unit()];
+        let cover = [0.4 + r.unit() * 0.3, if kind == 1 { 1200.0 } else { 1000.0 }, 0.001, r.unit()];
         let sun = integra_math::vec::normalize_or_zero([r.signed() * 0.02, 1.0, 0.0]);
         let next = crate::clouds::Seen {
             view_proj: camera, eye, forward: turned(r.signed() * 0.3, 0.0), clouds: cover, sun,
-            flash: if kind == 2 { 1.0 } else { 0.0 },
+            light: [r.unit(), r.unit(), r.unit()],
         };
         cuts.bytes(&[clouds.cut(&next) as u8]);
+        gains.floats(&clouds.oracle_gain_to(&next));
         clouds = next;
         let output = (640 + (r.next() >> 21), 360 + (r.next() >> 21));
         let render = (output.0 / 2 + (r.next() >> 23), output.1 / 2 + (r.next() >> 23));
@@ -333,6 +339,7 @@ fn histories() {
         jitters.floats(&crate::temporal::jitter(r.next() >> 20, phases));
     }
     cuts.done("cuts");
+    gains.done("gains");
     jitters.done("jitters");
 }
 

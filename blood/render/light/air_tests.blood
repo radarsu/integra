@@ -7,8 +7,10 @@ namespace ig.render
 priv const GPU_SAMPLING: AirSampling = AirSampling {
     transmittance_steps: 40, multiple_rays: 64, multiple_steps: 20, sky_steps: 32
 }
-/// How far the CPU's coarser sampling may leave each channel from the shaders', as a share of it.
+/// How far the CPU's coarser sampling may leave each channel from the shaders', as a share of it; and what a haze shares
+/// with the clear air from a sky worked out whole.
 priv const SAMPLINGS_AGREE: f32 = 0.03
+priv const HAZY_AGREES: f32 = 0.02
 
 priv fn clear_day(elevation: f32) -> Lighting {
     let models = AirModels {}
@@ -32,24 +34,107 @@ test "the CPU samples the shaders' air more coarsely and within reach of it" {
     }
     for haze in [0.0005f32, 0.003] {
         let medium = AirMedium.of(Atmosphere {}, haze)
-        let coarse = AirTables.new(medium, ours)
-        let fine = AirTables.new(medium, theirs)
+        let coarse = ClearAir.new(medium, ours).with(medium.haze)
+        let fine = ClearAir.new(medium, theirs).with(medium.haze)
         for elevation in [-8.0f32, -2.0, 2.0, 10.0, 30.0, 60.0] {
-            let time = Daytime.sun_at(.{ elevation, azimuth: 130.0 })
-            let a = coarse.model(time)
-            let b = fine.model(time)
-            for (what, x, y) in [
-                ("zenith", a.zenith, b.zenith), ("horizon", a.horizon, b.horizon), ("ground", a.ground, b.ground)
-                ("sky irradiance", a.sky_irradiance, b.sky_irradiance), ("sun", a.sunlight.rgb(), b.sunlight.rgb())
-            ] {
-                for (p, q) in [(x.x, y.x), (x.y, y.y), (x.z, y.z)] {
-                    if (p - q).abs() / q.abs().max(1e-6) > SAMPLINGS_AGREE {
-                        std.r#test.fail_msg("${what} at ${elevation}° in haze ${haze}: ${p} against ${q}")
-                    }
-                }
+            assert_same_light(coarse, fine, elevation, SAMPLINGS_AGREE)
+        }
+    }
+}
+
+/// The light `a` gives under a sun `elevation` degrees up is `b`'s, each channel to within `within` of its size.
+priv fn assert_same_light(a: AirTables, b: AirTables, elevation: f32, within: f32) needs { std.r#test.Asserts } {
+    let time = Daytime.sun_at(.{ elevation, azimuth: 130.0 })
+    let haze = b.medium.haze
+    let a = a.model(time)
+    let b = b.model(time)
+    for (what, x, y) in [
+        ("zenith", a.zenith, b.zenith), ("horizon", a.horizon, b.horizon), ("ground", a.ground, b.ground)
+        ("sky irradiance", a.sky_irradiance, b.sky_irradiance), ("sun", a.sunlight.rgb(), b.sunlight.rgb())
+    ] {
+        for (p, q) in [(x.x, y.x), (x.y, y.y), (x.z, y.z)] {
+            if (p - q).abs() / q.abs().max(1e-6) > within {
+                std.r#test.fail_msg("${what} at ${elevation}° in haze ${haze}: ${p} against ${q}")
             }
         }
     }
+}
+
+test "a haze shares the clear air's tables, from a fair day's to the thickest fog's" {
+    for haze in [0.0004f32, 0.0036, 0.0285] {
+        let medium = AirMedium.of(Atmosphere {}, haze)
+        let clear = ClearAir.new(medium, CPU_SAMPLING)
+        let shared = clear.with(medium.haze)
+        let whole = clear.with(0.0)
+        clear.remake(mut whole, medium.haze, AGAIN_HEIGHTS)
+        for elevation in [-4.0f32, 8.0, 60.0] { assert_same_light(shared, whole, elevation, HAZY_AGREES) }
+    }
+}
+
+/// How far `a` is from `b` at most, as a share of the largest of `b`.
+priv fn furthest(a: [ig.math.Vec3], b: [ig.math.Vec3]) -> f32 {
+    let most: f32 = 1e-4
+    let off: f32 = 0.0
+    for i in 0..a.len() {
+        most = most.max(b[i].abs().max_element())
+        off = off.max(a[i].sub(b[i]).abs().max_element())
+    }
+    off / most
+}
+
+test "the sky's terms come to its light summed directly, under a clear, an overcast and a storm's sky" {
+    let samples = share_samples(probe_directions())
+    for (elevation, coverage, dark) in [(45.0f32, 0.0f32, 0.0f32), (45.0, 0.9, 0.7), (5.0, 0.5, 0.3), (-5.0, 0.8, 0.8)] {
+        let models = AirModels {}
+        let l = clear_day(elevation)
+        l.sky.clouds.coverage = coverage
+        l.sky.zenith = l.sky.zenith.scale(1.0 - 0.72 * dark)
+        l.sky.horizon = l.sky.horizon.scale(1.0 - 0.72 * dark)
+        let harmonics = models.harmonics(l.sky, l.fog.haze) ?? fail std.NotFound {}
+        let shares = models.shares(l.sky, l.fog.haze, samples) ?? fail std.NotFound {}
+        let (tables, m) = models.sky(l.sky, l.fog.haze) ?? fail std.NotFound {}
+        let direct = project_sky(|d, _, _| models.tables_at(tables).ambient(m, l.sky, d))
+        let sums: [ig.math.Vec3; 32] = [ig.math.Vec3.ZERO; 32]
+        for s in samples { sums[s.ray] = sums[s.ray].add(models.tables_at(tables).ambient(m, l.sky, s.direction).scale(s.share)) }
+        assert furthest([xyz(h) for h in harmonics], [xyz(h) for h in direct]) < 0.015
+        assert furthest(shares, sums) < 0.03
+    }
+}
+
+test "a weather's hazes leave the clear day's air where it is" {
+    let models = AirModels {}
+    let air = Air { atmosphere: Atmosphere {}, time: Daytime.sun_at(.{ elevation: 42.0, azimuth: 135.0 }) }
+    let day = models.find(air, 0.0011)
+    let hazes: Vec<u64> = []
+    for step in 1..=25 {
+        // The day's light is asked for first, then the weather's.
+        assert models.find(air, 0.0011) == day
+        hazes.push(models.find(air, 0.0011 + step.to_f32() / 25.0 * 0.025))
+    }
+    assert hazes.any(|at| at != day)
+}
+
+test "a haze that changes every frame has the tables made now and then, a still's at once" {
+    let made = AirMade {}
+    let models = AirModels {}
+    let time = Daytime.sun_at(.{ elevation: 42.0, azimuth: 135.0 })
+    let clear = Air { atmosphere: Atmosphere {}, time }
+    let rebuilt: Vec<u64> = []
+    // Each frame's haze is another of the steps the tables are kept by.
+    for frame in 0..20 {
+        let m = models.of(clear, 0.001 * ig.math.exp(0.2 * frame.to_f32()))
+        if made.plan(m, 2.0, false).tables { rebuilt.push(frame) }
+    }
+    assert rebuilt == [0, 8, 16]
+    // The last one stays until the wait is over, then is caught up with.
+    let last = models.of(clear, 0.001 * ig.math.exp(0.2 * 19.0))
+    let caught: u64 = 0
+    for _ in 0..12 { if made.plan(last, 2.0, false).tables { caught += 1 } }
+    assert caught == 1
+    assert made.plan(models.of(clear, 0.002), 2.0, true).tables
+    // Another air is made at once.
+    let thin = Air { atmosphere: Atmosphere { rayleigh: 0.5, ..clear.atmosphere }, time }
+    assert made.plan(models.of(thin, 0.002), 2.0, false).tables
 }
 
 test "bearings round trip" {

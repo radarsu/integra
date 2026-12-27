@@ -68,7 +68,7 @@ macro_rules! pods {
     })* };
 }
 pods!(MeshVertex BuiltVertex MeshInstance Instance Particle GuideVertex EffectParticle Patch VfxSprite
-      VfxMaterial LandSample VfxEmitter VfxVolume FogBlob ModelVertex);
+      VfxMaterial LandSample VfxEmitter VfxVolume FogBlob ModelVertex TrailPoint);
 
 macro_rules! structs {
     ($($t:ident { $($f:ident)* })*) => { $(impl Plain for $t {
@@ -119,8 +119,10 @@ structs! {
     Lods { levels size reach gives_way casts }
     Land { origin cell across deep samples }
     RibbonPoint { position width color u }
-    VfxBook { layer cols rows frames motion_scale pivot looped liquid }
+    VfxBook { layer cols rows frames motion_scale pivot looped liquid one_way }
     VfxMesh { transform color params reveal shape material }
+    Hit { at push reach amount }
+    Accent { color hits stands_out }
 }
 
 /// An id's number is its own: it is read and made in place.
@@ -202,6 +204,7 @@ struct SavedVfx {
     rows: Vec<[[f32; 4]; 32]>,
     volumes: Vec<VfxVolume>,
     decals: Vec<Decal>,
+    trails: (Vec<TrailPoint>, Vec<crate::trails::TrailStrip>),
 }
 
 fn put_frame(f: &Frame, to: &mut Vec<u8>) {
@@ -263,6 +266,10 @@ fn put_frame(f: &Frame, to: &mut Vec<u8>) {
     to.extend_from_slice(bytemuck::cast_slice(v.rows));
     list(v.volumes, to);
     list(v.decals, to);
+    let (points, strips) = crate::trails::oracle::taken_apart(&v.trails);
+    list(points, to);
+    strips.len().put(to);
+    for (span, look, bounds) in strips { span.put(to); look.put(to); bounds.put(to) }
     if !v.sim.layers.is_empty() || !v.shattered.is_empty() {
         eprintln!("scene file: left out {} simulated layers and {} shattered objects", v.sim.layers.len(), v.shattered.len());
     }
@@ -289,6 +296,11 @@ impl Plain for ModelInstance {
     }
 }
 
+fn get_strips(from: &mut &[u8]) -> Vec<crate::trails::TrailStrip> {
+    let strips: Vec<_> = (0..u32::get(from)).map(|_| (Plain::get(from), Plain::get(from), Plain::get(from))).collect();
+    crate::trails::oracle::strips(&strips)
+}
+
 impl Plain for SavedFrame {
     fn put(&self, _: &mut Vec<u8>) { unreachable!() }
     fn get(i: &mut &[u8]) -> SavedFrame {
@@ -304,6 +316,7 @@ impl Plain for SavedFrame {
                 ribbons: (0..u32::get(i)).map(|_| (Plain::get(i), Plain::get(i), Plain::get(i))).collect(),
                 meshes: Plain::get(i), materials: Plain::get(i), fog: Plain::get(i), emitters: Plain::get(i),
                 rows: Plain::get(i), volumes: Plain::get(i), decals: Plain::get(i),
+                trails: (Plain::get(i), get_strips(i)),
             },
             tags: Plain::get(i),
         }
@@ -337,6 +350,7 @@ impl SavedFrame {
             vfx: Vfx {
                 sprites: &v.sprites, ribbons: &ribbons, meshes: &v.meshes, materials: &v.materials, fog: &v.fog,
                 emitters: &v.emitters, rows: bytemuck::cast_slice(&v.rows), volumes: &v.volumes, decals: &v.decals,
+                trails: crate::trails::oracle::frame(&v.trails.0, &v.trails.1),
                 ..Vfx::NONE
             },
             lighting: self.lighting, outlines: r.outlines,

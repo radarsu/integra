@@ -91,7 +91,8 @@ particles stepped (4).
 | `models` `skinning` `strands` `hair` | `meshes/{models,model_maps,model_source,skinning}` |
 | `box_sets` `blades` | `meshes/{box_sets,shape_lists,blade_fields}` |
 | `lights` `shadow` `shadow_cache` | `light/{lights,clusters,local,steady,heroes,cascades,shadows,shadow_cache,receivers}` |
-| `air` `atmosphere` `clouds` `storm` `weather` `water` `ground_cache` `panorama` | `light/*` of those names; `ground` |
+| `air` `atmosphere` `clouds` `storm` `weather` `water` `ground_cache` `panorama` | `light/*` of those names; `ground`; the wind they all drift on `light/wind` |
+| `balance`, what of `feedback` a game gives (`Hit`, `Accent`) | `data/balance`; what a frame makes of it `light/balance` |
 | `post` `temporal` | `light/{lens,temporal}` |
 | `environment` `screen_light` `motion_blur` | `light/*` of those names |
 | `indirect` (probes) | `light/probes` |
@@ -99,6 +100,8 @@ particles stepped (4).
 | `vfx_mesh` | `effects/pieces`, uploaded by `whole/debris` |
 | `vfx_body` | `effects/body` |
 | `decals` `shatter*` `guides` `tags` `ui` `layers` `bake` | `effects/{decals,drape,surfaces,shatter,shatter_gpu,guide_mesh,guides,tags,interface,bake}` |
+| `guides/strokes` `guides/marks` | `effects/{strokes,marks}`; what a game says of a guide `data/guides` |
+| `trails*` | `data/trails`; `effects/trails` (a frame's cross sections, on the CPU), `effects/trails_drawn` |
 | `regression*` `feedback` `vfx_render` `crowd` (tests) | `whole/*_tests`, `golden/scenes`; the parts' own `*_tests` |
 | `steady` | `whole/steadiness` (what flicker is measured by: `sweep`, `Steadiness`) |
 | `examples/wgsl`, `benches` | `main.blood`, `bench.blood`, `base/upload_bench`, `meshes/{mesh_bench,gpu_bench}`, `light/bench` |

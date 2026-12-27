@@ -131,6 +131,18 @@ fn shade_hair(s: HairSurface, world: vec3<f32>, ao: f32, sun_shadow_amount: f32)
         }
     }
     let occlusion = s.occlusion * ao;
+    // The lamps and effects near, as one light from the way most of it comes (`Gathered`): the fibre's own
+    // shine and what goes through it, so that black fur beside a lamp is seen by its gloss; what comes
+    // from every side at once only tints it. Most lamps cast no shadow, so what the hair grows on stands
+    // in the way here: past it, a lamp behind lights only the strands at its edge.
+    let lamps = point_gathered_on(world, s.geometric);
+    let one_way = clamp(length(lamps.way), 0.0, 1.0);
+    if (one_way > 0.01) {
+        let l = lamps.way / one_way;
+        let past = smoothstep(-0.35, 0.45, dot(s.geometric, l));
+        color = color + hair_light(s, v, l, lamps.light * (PI * one_way * past), ao);
+    }
+    color = color + s.base * lamps.light * ((1.0 - one_way) * 0.5 * occlusion);
     let irradiance = ambient_light(probe_at(world, s.n), s.n);
     color = color + s.base * irradiance * occlusion;
     // Sky along the strands: a dim, stretched reflection.

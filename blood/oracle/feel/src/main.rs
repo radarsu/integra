@@ -3,13 +3,14 @@ use integra_kernel::math as k;
 use integra_math::{hash, random::Rng};
 mod feel { include!(concat!(env!("OUT_DIR"), "/feel.rs")); }
 use feel::*;
-trait Same: Sized { fn same_exp(self) -> f32; fn same_exp2(self) -> f32; fn same_ln(self) -> f32; fn same_powf(self, y: f32) -> f32; fn same_atan2(self, x: f32) -> f32; fn same_sin_cos(self) -> (f32, f32); }
+trait Same: Sized { fn same_exp(self) -> f32; fn same_exp2(self) -> f32; fn same_ln(self) -> f32; fn same_powf(self, y: f32) -> f32; fn same_atan2(self, x: f32) -> f32; fn same_hypot(self, y: f32) -> f32; fn same_sin_cos(self) -> (f32, f32); }
 impl Same for f32 {
     fn same_exp(self) -> f32 { k::exp(self) }
     fn same_exp2(self) -> f32 { k::powf(2.0, self) }
     fn same_ln(self) -> f32 { k::ln(self) }
     fn same_powf(self, y: f32) -> f32 { k::powf(self, y) }
     fn same_atan2(self, x: f32) -> f32 { k::atan2(self, x) }
+    fn same_hypot(self, y: f32) -> f32 { k::hypot(self, y) }
     fn same_sin_cos(self) -> (f32, f32) { (k::sin(self), k::cos(self)) }
 }
 struct H(hash::Fnv64);
@@ -69,4 +70,28 @@ fn main() {
             h.v(p.eye); h.v(p.target); h.v(p.up); h.f(p.fov_y); h.n(feel.kick.at_rest() as u64);
         }
     } h.done("cameras"); }
+    { let mut h = H::new(); for _ in 0..500 {
+        let mut f = Flashes::<u32, u32>::new(r.below(7) as usize);
+        for i in 0..100 {
+            let flash = Flash { color: [0.0; 3], amount: some(&mut r, 1.0), reach: some(&mut r, 1.0), run: some(&mut r, 0.2), hold: some(&mut r, 0.2), fade: some(&mut r, 0.4) };
+            let key = r.below(3);
+            match r.below(8) { 0..4 => f.flash(key, i, flash.scaled(some(&mut r, 4.0))), 4 => f.forget(key), _ => f.update(some(&mut r, 0.1)) }
+            h.n(f.len() as u64);
+            for (k, a) in f.iter() { h.n(k as u64); h.n(a.at as u64); h.f(a.amount()); h.f(a.front()) }
+            h.n(f.on(key).count() as u64);
+        }
+    } h.done("flashes"); }
+    { let mut h = H::new(); for _ in 0..20_000 {
+        let mut kind = || Share { most: some(&mut r, 1.0), weight: some(&mut r, 3.0) };
+        let (pulse, edge, lines, wash, rush) = (kind(), kind(), kind(), kind(), kind());
+        let spec = ScreenSpec { pulse, edge, lines, wash, rush, yielding: some(&mut r, 5.0), clear: some(&mut r, 0.5), cover: some(&mut r, 0.02) };
+        let mut spot = || { let x = r.unit(); let y = r.unit(); let radius = some(&mut r, 0.5); Spot { at: [x, y], radius, amount: some(&mut r, 1.0) } };
+        let pulses = [spot(), spot()];
+        let asked = Claims { pulses, edge: some(&mut r, 1.0), lines: some(&mut r, 1.0), wash: some(&mut r, 1.0), rush: some(&mut r, 1.0) };
+        let foe = if r.below(2) == 0 { None } else { let x = r.unit(); Some([x, r.unit()]) };
+        for spec in [spec, ScreenSpec::default()] {
+            let c = spec.grant(&asked, foe, 1.8);
+            for x in [c.pulses[0].amount, c.pulses[1].amount, c.edge, c.lines, c.wash, c.rush] { h.f(x) }
+        }
+    } h.done("screens"); }
 }

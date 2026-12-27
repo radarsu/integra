@@ -1,0 +1,447 @@
+/// **Trails**: what a blade leaves in the air it cuts. A thin bright edge along the path of its tip, and behind it a body
+/// of streaks that thins and wears away within a few frames, lit by the scene and mostly clear. A game hands over the two
+/// ends of each blade every frame and a small [[TrailSpec]] for how its cut looks (data); everything else is here:
+///
+///     let trails = Trails {}                             // kept between frames
+///     // every frame:
+///     trails.begin(time)
+///     trails.blade(id, spec, .{ hilt, tip, carrier: body, cut: 1.0 })
+///     let vfx = Vfx { trails: trails.build(camera, aspect), ..vfx }
+///
+/// - **Smooth at any frame rate.** A blade is known once a frame, and at 30 frames a second it turns 40° and more between
+///   two of them. Its ends' paths are drawn through those poses as circle splines (`TrailPath`): each stretch is the arc
+///   of the circle through its neighbours, blended from the one before it to the one after, so a blade swung about a hand
+///   or a body (which is what a swing is) is drawn on the very circle it ran along, however far apart its poses are; and
+///   cut into cross sections by the angle swept, not by time.
+/// - **No wedge.** Where the path between two poses cannot be known (a frame too long, a blade turned too far, a carrier
+///   that jumped) the trail ends and another starts.
+/// - **Shaped by time.** Every cross section has its age, in shares of [[TrailSpec]]`.life`: what is shown is the same
+///   length of time behind the blade at any frame rate, cut off at the very moment it dies rather than at a pose.
+/// - **Shaped by speed.** How fast the tip runs against its carrier (whoever swings it: a blade carried at a run cuts
+///   nothing) says how much of it shows, pose by pose: a cut comes up as the blade does and thins where it slows.
+/// - **Never the picture.** The share of the picture each trail covers is worked out from its own cross sections; past
+///   [[TrailSpec]]`.screen` its body draws in towards the edge, and past that thins, so a cut close to the eye is a streak
+///   and not a sheet.
+///
+/// They are drawn (`trails_drawn.blood`) among the other soft sprites, in the scene's light before the temporal resolve.
+namespace ig.render
+
+/// The angle a trail's blade turns between two of its cross sections, radians (about 5°): an arc two metres out is then
+/// never more than 2 mm off its circle.
+const TRAIL_STEP: f32 = 0.087
+/// The most cross sections between two poses, and in one trail.
+priv const MOST_STEPS: u64 = 36
+priv const MOST_POINTS: u64 = 128
+/// The longest a frame may take, seconds, and the farthest a blade may turn in it, radians (150°), for the path between
+/// its two poses to be drawn.
+priv const LONGEST_GAP: f32 = 0.1
+priv const WIDEST_TURN: f32 = 2.62
+/// The farthest a carrier may go in a frame, metres a second: past it, it was put there.
+priv const CARRIED_FASTEST: f32 = 60.0
+/// The poses kept of a blade, and how far it must have turned (radians) or its tip gone (metres) from the last one kept
+/// for another to be: at a high frame rate, not every frame's.
+priv const POSES: u64 = 48
+priv const APART: f32 = 0.05
+priv const APART_REACH: f32 = 0.03
+/// The least of its body's width a trail too large for the picture is drawn in to, before it is thinned instead.
+priv const NARROWEST: f32 = 0.3
+/// How tightly a tip's path may turn, a share of its blade's length: a blade that cuts turns about its hilt or farther
+/// off, and one whose tip turns tighter is thrown back, or flicked round. It shows less and less under the second, nothing
+/// at the first, and comes up again over [[HAIRPIN_REACH]] blade's lengths each side: two cuts and never a noose.
+priv const HAIRPIN: ig.math.Vec2 = ig.math.Vec2 { x: 0.2, y: 0.5 }
+priv const HAIRPIN_REACH: f32 = 0.4
+
+/// A blade's pose at one moment.
+@derive(Copy)
+priv struct TrailPose {
+    at: f64
+    hilt: ig.math.Vec3
+    tip: ig.math.Vec3
+    /// How much of the cut shows there: its speed's and its caller's.
+    show: f32 = 0.0
+    /// How far its tip had run, metres.
+    along: f32 = 0.0
+    /// Whether the path from the pose before it is unknown: the trail starts here.
+    start: bool = true
+}
+
+/// One blade's trail: its poses, oldest first.
+priv struct BladeTrail {
+    key: u64
+    spec: TrailSpec
+    poses: Vec<TrailPose>
+    carrier: ig.math.Vec3
+    /// Whether the last pose is only where the blade was last seen, too near the one before it to be kept once it moves on.
+    passing: bool = false
+}
+
+/// Every blade's trail, kept from frame to frame by whoever draws them. Nothing is allocated once it has held the most
+/// blades it will.
+pub struct Trails {
+    priv time: f64 = 0.0
+    priv trails: Vec<BladeTrail> = []
+    /// Emptied trails, their poses' memory kept.
+    priv spare: Vec<BladeTrail> = []
+    priv points: Vec<TrailPoint> = []
+    priv strips: Vec<TrailStrip> = []
+}
+
+/// A frame begins at `time` (seconds, any epoch, never backwards but for a restart): what has died since is let go.
+pub fn Trails.begin(mut t: Trails, time: f64) {
+    if time < t.time { t.clear() }
+    t.time = time
+    t.points.clear()
+    t.strips.clear()
+    let i: u64 = 0
+    while i < t.trails.len() {
+        let poses = t.trails[i].poses.len()
+        let last = if poses > 0 { t.trails[i].poses[poses - 1].at } else { -std.f64.INFINITY }
+        if time - last > t.trails[i].spec.life.max(LONGEST_GAP).to_f64() { t.let_go(i) } else { i += 1 }
+    }
+}
+
+/// Every trail let go at once: a cut to another place, a restart.
+pub fn Trails.clear(mut t: Trails) {
+    while t.trails.len() > 0 { t.let_go(t.trails.len() - 1) }
+    t.points.clear()
+    t.strips.clear()
+}
+
+priv fn Trails.let_go(mut t: Trails, i: u64) {
+    let gone = t.trails.swap_remove(i) ?? return
+    gone.poses.clear()
+    t.spare.push(move gone)
+}
+
+/// Where blade `key` is this frame, and how its cut looks: called every frame it is held, cut or not, so that the first
+/// frame of a swing knows where it came from.
+pub fn Trails.blade(mut t: Trails, key: u64, spec: TrailSpec, blade: TrailBlade) {
+    if !blade.hilt.is_finite() || !blade.tip.is_finite() || !blade.carrier.is_finite() { return }
+    let at: u64 = 0
+    while at < t.trails.len() && t.trails[at].key != key { at += 1 }
+    if at == t.trails.len() {
+        let poses: Vec<TrailPose> = if t.spare.try_pop() is .Some(old) { move old.poses } else { Vec.with_capacity(POSES) }
+        t.trails.push(BladeTrail { key, spec, poses: move poses, carrier: blade.carrier })
+    }
+    t.trails[at].spec = spec
+    t.trails[at].pose(t.time, blade)
+}
+
+/// An arc of air cut all at once, this frame alone.
+pub fn Trails.arc(mut t: Trails, spec: TrailSpec, arc: TrailArc) {
+    let finite = arc.centre.is_finite() && arc.across[0].is_finite() && arc.across[1].is_finite() && arc.head.is_finite()
+        && arc.sweep.is_finite()
+    if !finite || arc.show <= 0.0 || arc.sweep == 0.0 || arc.radii.y <= 0.0 || arc.ages.x >= 1.0 { return }
+    let steps = std.num.clamp((arc.sweep.abs() / TRAIL_STEP).ceil().to_u64(), 2, MOST_POINTS - 1)
+    let first = t.points.len()
+    let forward: f32 = if arc.sweep > 0.0 { 1.0 } else { -1.0 }
+    for i in 0..=steps {
+        // Oldest first, as a blade's.
+        let k = 1.0 - i.to_f32() / steps.to_f32()
+        let angle = arc.head - arc.sweep * k
+        let (sin, cos) = ig.math.sin_cos(angle)
+        let out = arc.across[0].scale(cos).add(arc.across[1].scale(sin))
+        let ends = if arc.ends > 0.0 { ig.math.smoothstep(0.0, arc.ends, k.min(1.0 - k)) } else { 1.0 }
+        t.points.push(TrailPoint {
+            tip: arc.centre.add(out.scale(arc.radii.y)), age: arc.ages.x + (arc.ages.y - arc.ages.x) * k
+            inner: arc.centre.add(out.scale(arc.radii.x.max(0.0))), show: arc.show.clamp(0.0, 1.0) * ends
+            along: angle * forward * arc.radii.y
+        })
+    }
+    finish_strip(mut t.points, mut t.strips, first, spec, 0)
+}
+
+/// The frame's trails as `camera` sees them, on a picture `aspect` wide per high.
+pub fn Trails.build(mut t: Trails, camera: Camera, aspect: f32) -> TrailFrame from { t } {
+    for trail in t.trails { trail.sweep(t.time, mut t.points, mut t.strips) }
+    let view = camera.view(aspect)
+    for strip in mut t.strips {
+        let first = strip.first.to_u64()
+        let end = first + strip.count.to_u64()
+        let share = share_covered(t.points[first..end], view)
+        // (`more.y` holds the most of the picture it may cover until here.)
+        let most = strip.look.more.y
+        if share <= most {
+            strip.look.more.y = 1.0
+            continue
+        }
+        let narrow = (most / share).max(NARROWEST)
+        for i in first..end { t.points[i].inner = t.points[i].tip.lerp(t.points[i].inner, narrow) }
+        strip.look.more.y = most / (share * narrow)
+    }
+    TrailFrame { points: t.points[..], strips: t.strips[..] }
+}
+
+/// How much of the picture in `view` the body of `points` covers, each stretch as far as it shows.
+priv fn share_covered(points: [TrailPoint], view: ig.math.View) -> f32 {
+    let share: f32 = 0.0
+    let before: Option<(ig.math.Vec2, ig.math.Vec2, f32)> = .None
+    for p in points {
+        let now: Option<(ig.math.Vec2, ig.math.Vec2, f32)> = .None
+        if view.project(p.inner) is .Some((inner, _)) && view.project(p.tip) is .Some((tip, _)) {
+            now = .Some((on_picture(inner), on_picture(tip), p.show * (1.0 - p.age).clamp(0.0, 1.0)))
+        }
+        if before is .Some((a, b, s0)) && now is .Some((c, d, s1)) {
+            // The quad a, b, d, c, by its diagonals.
+            let twice = (d.x - a.x) * (c.y - b.y) - (d.y - a.y) * (c.x - b.x)
+            share += 0.5 * twice.abs() * 0.5 * (s0 + s1)
+        }
+        before = now
+    }
+    share
+}
+
+/// `at` held to the picture and a little round it.
+priv fn on_picture(at: ig.math.Vec2) -> ig.math.Vec2 {
+    ig.math.vec2(at.x.clamp(-0.1, 1.1), at.y.clamp(-0.1, 1.1))
+}
+
+/// Adds the trail as it is at `now`, resampled along its blade's path: a strip for each stretch of it with no gap in it.
+priv fn BladeTrail.sweep(trail: BladeTrail, now: f64, mut points: Vec<TrailPoint>, mut strips: Vec<TrailStrip>) {
+    let poses = trail.poses[..]
+    let spec = trail.spec
+    if poses.len() == 0 { return }
+    let life = spec.life.max(1e-3)
+    let reach = poses[poses.len() - 1].hilt.distance(poses[poses.len() - 1].tip)
+    let first = points.len()
+    for i in 1..poses.len() {
+        let (a, b) = (poses[i - 1], poses[i])
+        if b.start {
+            open_hairpins(mut points, first, reach)
+            finish_strip(mut points, mut strips, first, spec, trail.key)
+            first = points.len()
+            continue
+        }
+        // How long ago each was.
+        let was = (now - a.at).to_f32()
+        let is_ago = (now - b.at).to_f32()
+        if is_ago >= life { continue }
+        // The poses each side of the two, where the path goes on through them.
+        let before: Option<TrailPose> = if !a.start && i >= 2 { .Some(poses[i - 2]) } else { .None }
+        let after: Option<TrailPose> = if i + 1 < poses.len() && !poses[i + 1].start { .Some(poses[i + 1]) } else { .None }
+        let (axis, turned) = blade_turn(a, b)
+        let tip_before: Option<ig.math.Vec3> = if before is .Some(p) { .Some(p.tip) } else { .None }
+        let tip_after: Option<ig.math.Vec3> = if after is .Some(p) { .Some(p.tip) } else { .None }
+        let hilt_before: Option<ig.math.Vec3> = if before is .Some(p) { .Some(p.hilt) } else { .None }
+        let hilt_after: Option<ig.math.Vec3> = if after is .Some(p) { .Some(p.hilt) } else { .None }
+        // Without neighbours to say so, a tip runs along the arc its blade turned through.
+        let tip = TrailPath.through(tip_before, a.tip, b.tip, tip_after, axis.scale(0.5 * turned))
+        let hilt = TrailPath.through(hilt_before, a.hilt, b.hilt, hilt_after, ig.math.Vec3.ZERO)
+        let steps = std.num.clamp((turned.max(tip.bent()) / TRAIL_STEP).ceil().to_u64(), 1, MOST_STEPS)
+        // From where it is still alive.
+        let from = ((was - life) / (was - is_ago).max(1e-6)).clamp(0.0, 1.0)
+        let begin: u64 = if points.len() == first { 0 } else { 1 }
+        for s in begin..=steps {
+            if points.len() - first >= MOST_POINTS { break }
+            let t = from + (1.0 - from) * s.to_f32() / steps.to_f32()
+            let h = hilt.at(t)
+            let e = tip.at(t)
+            points.push(TrailPoint {
+                tip: h.lerp(e, spec.blade.y), age: ((was + (is_ago - was) * t) / life).clamp(0.0, 1.0)
+                inner: h.lerp(e, spec.blade.x), show: a.show + (b.show - a.show) * t
+                along: a.along + (b.along - a.along) * t
+            })
+        }
+    }
+    open_hairpins(mut points, first, reach)
+    finish_strip(mut points, mut strips, first, spec, trail.key)
+}
+
+/// The points from `first` on made a trail of `spec`, or let go where there is nothing to see.
+priv fn finish_strip(mut points: Vec<TrailPoint>, mut strips: Vec<TrailStrip>, first: u64, spec: TrailSpec, key: u64) {
+    let count = points.len() - first
+    let seen = points[first..].any(|p| p.show > 0.004 && p.age < 1.0)
+    if count < 2 || !seen || strips.len() >= MAX_TRAILS {
+        points.truncate(first)
+        return
+    }
+    let low = ig.math.Vec3.ONE.scale(std.f32.INFINITY)
+    let high = low.neg()
+    for i in first..points.len() {
+        // The way its edge runs there, from its neighbours.
+        let next = points[std.num.min(i + 1, points.len() - 1)].tip
+        let last = points[if i > first { i - 1 } else { first }].tip
+        points[i].way = next.sub(last).normalize_or_zero()
+        points[i].look = strips.len().to_u32()
+        low = low.min(points[i].tip).min(points[i].inner)
+        high = high.max(points[i].tip).max(points[i].inner)
+    }
+    let seed = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56).to_f32()
+    strips.push(TrailStrip {
+        first: first.to_u32(), count: count.to_u32(), look: TrailLook.of(spec, spec.screen.max(1e-3), seed)
+        middle: low.lerp(high, 0.5), reach: 0.5 * low.distance(high) + spec.edge.width
+    })
+}
+
+/// The blade seen at `time`.
+priv fn BladeTrail.pose(mut t: BladeTrail, time: f64, blade: TrailBlade) {
+    if t.poses.len() == 0 {
+        t.carrier = blade.carrier
+        t.passing = false
+        t.keep(.{ at: time, hilt: blade.hilt, tip: blade.tip })
+        return
+    }
+    let last = t.poses[t.poses.len() - 1]
+    let dt = (time - last.at).to_f32()
+    if dt <= 0.0 { return }
+    let was = t.carrier
+    t.carrier = blade.carrier
+    let pose = TrailPose { at: time, hilt: blade.hilt, tip: blade.tip }
+    let (_, turned) = blade_turn(last, pose)
+    let known = dt <= LONGEST_GAP && turned <= WIDEST_TURN && was.distance(blade.carrier) <= CARRIED_FASTEST * dt
+    // How far its tip ran: along the arc its blade turned through, not the chord under it.
+    pose.along = last.along + bowed(last.tip.distance(blade.tip), turned)
+    pose.start = !known
+    if known {
+        let against = bowed(blade.tip.sub(last.tip).sub(blade.carrier.sub(was)).length(), turned)
+        let speed = t.spec.speed
+        pose.show = blade.cut.clamp(0.0, 1.0) * ig.math.smoothstep(speed.x, speed.y.max(speed.x + 1e-3), against / dt)
+    }
+    // The last pose, if the blade had hardly moved since the one before it, gives way to this one; but where the blade
+    // stood and now goes, it stays: this stretch started there.
+    if t.passing && known {
+        let kept = t.poses[t.poses.len() - 2]
+        let stood = 2.0 * kept.tip.distance(last.tip) * dt < last.tip.distance(pose.tip) * (last.at - kept.at).to_f32()
+        if !(stood && poses_apart(kept, pose)) {
+            t.passing = !poses_apart(kept, pose)
+            t.poses[t.poses.len() - 1] = pose
+            return
+        }
+    }
+    t.passing = known && !poses_apart(last, pose)
+    t.keep(pose)
+    // How far it ran is counted from the start again while nothing of it shows, so that it stays a small number (its
+    // streaks are laid by it).
+    if pose.along > 256.0 && t.poses[..].all(|p| p.show == 0.0) { for p in mut t.poses { p.along -= pose.along } }
+}
+
+/// The length of the arc over `chord` that turns `turned` radians.
+priv fn bowed(chord: f32, turned: f32) -> f32 {
+    if turned > 1e-3 { chord * 0.5 * turned / ig.math.sin(0.5 * turned) } else { chord }
+}
+
+priv fn BladeTrail.keep(mut t: BladeTrail, pose: TrailPose) {
+    if t.poses.len() == POSES { let _ = t.poses.remove_copy(0) ?? pose }
+    t.poses.push(pose)
+}
+
+/// The axis a blade turned about from `a` to `b` (unit), and how far, radians.
+priv fn blade_turn(a: TrailPose, b: TrailPose) -> (ig.math.Vec3, f32) {
+    turned_between(a.tip.sub(a.hilt), b.tip.sub(b.hilt))
+}
+
+/// The axis `a` is turned about to lie along `b` (unit), and how far, radians.
+fn turned_between(a: ig.math.Vec3, b: ig.math.Vec3) -> (ig.math.Vec3, f32) {
+    let (a, b) = (a.normalize_or_zero(), b.normalize_or_zero())
+    let (sin, axis) = a.cross(b).length_and_direction_or(ig.math.Vec3.ZERO)
+    (axis, ig.math.atan2(sin, a.dot(b)))
+}
+
+/// Whether `b` is far enough from `a` for both to be kept.
+priv fn poses_apart(a: TrailPose, b: TrailPose) -> bool {
+    a.tip.distance(b.tip) > APART_REACH || blade_turn(a, b).1 > APART
+}
+
+/// The points from `first` on thinned out where the edge turns too tightly for a blade `reach` long to be cutting
+/// ([[HAIRPIN]]), and on each side of there.
+priv fn open_hairpins(mut points: Vec<TrailPoint>, first: u64, reach: f32) {
+    let forth = HairpinRun { reach }
+    for i in first..points.len() { points[i].show *= forth.after(points[i].tip) }
+    let back = HairpinRun { reach }
+    for i in first..points.len() {
+        let at = points.len() - 1 - (i - first)
+        points[at].show *= back.after(points[at].tip)
+    }
+}
+
+/// How far a trail has come up again since it last turned too tightly, along its points one way.
+priv struct HairpinRun {
+    reach: f32
+    open: f32 = 1.0
+    /// The last point that lay some way from the one before it; which way that was, and how far.
+    from: Option<ig.math.Vec3> = .None
+    way: ig.math.Vec3 = ig.math.Vec3.ZERO
+    run: f32 = 0.0
+}
+
+/// How much is left of the next point, whose edge is at `tip`.
+priv fn HairpinRun.after(mut h: HairpinRun, tip: ig.math.Vec3) -> f32 {
+    let from = h.from ?? {
+        h.from = .Some(tip)
+        return 1.0
+    }
+    let (on, next) = tip.sub(from).length_and_direction_or(ig.math.Vec3.ZERO)
+    // A blade standing still turns nowhere.
+    if on > 0.02 * h.reach {
+        if h.run > 0.0 {
+            let turned = ig.math.atan2(h.way.cross(next).length(), h.way.dot(next))
+            let radius = 0.5 * (h.run + on) / turned.max(1e-4)
+            h.open = (h.open + on / (HAIRPIN_REACH * h.reach)).min(1.0).min(
+                ig.math.smoothstep(HAIRPIN.x, HAIRPIN.y, radius / h.reach),
+            )
+        }
+        h.from = .Some(tip)
+        h.way = next
+        h.run = on
+    }
+    h.open * h.open * (3.0 - 2.0 * h.open)
+}
+
+/// The path between two points of a circle spline: an arc whose bend goes from the one the circle through the point before
+/// it has to the one the circle through the point after it has.
+@derive(Copy)
+priv struct TrailPath {
+    from: ig.math.Vec3
+    /// The straight way to the other end.
+    chord: ig.math.Vec3
+    /// Its bend at each end: half the angle the arc turns through, about the axis it turns about.
+    bends: [ig.math.Vec3; 2]
+}
+
+/// The path from `a` to `b`, `before` and `after` them; bent as `alone` says where there are none or they say nothing (a
+/// point standing still, a path that doubles back).
+priv fn TrailPath.through(
+    before: Option<ig.math.Vec3>, a: ig.math.Vec3, b: ig.math.Vec3, after: Option<ig.math.Vec3>, alone: ig.math.Vec3,
+) -> TrailPath {
+    let (bend0, trust0) = bend_by(before, a, b, true, alone)
+    let (bend1, trust1) = bend_by(after, a, b, false, alone)
+    // An end whose neighbour says nothing bends as the other one does.
+    let known0 = alone.lerp(bend0, trust0)
+    let known1 = alone.lerp(bend1, trust1)
+    TrailPath { from: a, chord: b.sub(a), bends: [known1.lerp(bend0, trust0), known0.lerp(bend1, trust1)] }
+}
+
+/// The bend from `a` to `b` of the circle through them and `third`, a point before (`leads`) or after them; and how far it
+/// is to be trusted, 0 to 1. The angle a third point sees the chord at is half the arc's.
+priv fn bend_by(
+    third: Option<ig.math.Vec3>, a: ig.math.Vec3, b: ig.math.Vec3, leads: bool, alone: ig.math.Vec3,
+) -> (ig.math.Vec3, f32) {
+    let third = third ?? return (alone, 0.0)
+    let chord = b.sub(a)
+    let run = chord.length()
+    let u = a.sub(third)
+    let v = b.sub(third)
+    let (reach, away) = (if leads { u } else { v }).length_and_direction_or(ig.math.Vec3.ZERO)
+    // A neighbour so near that its direction is noise, or one the path turns back on, is not one to bend by.
+    let ahead = away.dot(chord.scale((if leads { 1.0f32 } else { -1.0 }) / run.max(1e-6)))
+    let trust = (reach / (0.25 * run).max(1e-6)).min(1.0) * ig.math.smoothstep(-0.8, -0.45, ahead)
+    let axis = u.cross(v)
+    let angle = ig.math.atan2(axis.length(), u.dot(v)).min(1.45)
+    (axis.normalize_or_zero().scale(angle), trust)
+}
+
+/// The angle it turns through at the most.
+priv fn TrailPath.bent(p: TrailPath) -> f32 { 2.0 * p.bends[0].length().max(p.bends[1].length()) }
+
+/// Where it is `t` (0 to 1) of the way.
+priv fn TrailPath.at(p: TrailPath, t: f32) -> ig.math.Vec3 {
+    let bend = p.bends[0].lerp(p.bends[1], ig.math.smoothstep(0.0, 1.0, t))
+    let half = bend.length()
+    if half < 1e-3 { return p.from.add(p.chord.scale(t)) }
+    // On the arc: the chord to it turned back by what is left of the bend, and as long as the arc run so far.
+    let axis = bend.scale(1.0 / half)
+    let (sin, cos) = ig.math.sin_cos(-half * (1.0 - t))
+    let c = p.chord
+    let turned = c.scale(cos).add(axis.cross(c).scale(sin)).add(axis.scale(axis.dot(c) * (1.0 - cos)))
+    p.from.add(turned.scale(ig.math.sin(half * t) / ig.math.sin(half)))
+}

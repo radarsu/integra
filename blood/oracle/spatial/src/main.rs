@@ -76,6 +76,7 @@ fn bodies(r: &mut Random, n: u32) -> Vec<Candidate<u32>> {
     }).collect()
 }
 mod bench;
+mod parts;
 /// The port writes a point as `[x,y,z]` where the engine writes its fields' names.
 fn points_as_arrays(json: &str) -> String {
     let mut parts = json.split("{\"x\":");
@@ -144,6 +145,7 @@ fn main() {
         h.n(past.len as u64); let when = past.newest as f64 - r.range(0.0, 40.0) as f64;
         match past.at(when, 4.0) { None => h.n(1), Some(b) => h.b(b) }
     } h.done("history"); H(kept).done("history as kept"); }
+    parts::run();
 }
 trait Scaled { fn into_scaled(self, by: Vec3) -> Vec3; }
 impl Scaled for Vec3 { fn into_scaled(self, by: Vec3) -> Vec3 { v(self.x * by.x, self.y * by.y, self.z * by.z) } }

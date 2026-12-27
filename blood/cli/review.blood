@@ -1,0 +1,281 @@
+/// `review`: what is wrong with a scene that was played and drawn (`ig.review`), as a ranked list, a sheet of its worst
+/// moments and a JSON report; and one capture held against another.
+namespace ig.cli
+
+/// What is wrong with a scene that was played and drawn, worst first, with a sheet of its worst moments.
+///
+/// Printed as text, or with `--json` as the report `review.json` is; with `--against` also what of it changed since
+/// another review of the same scene.
+@derive(cli.Command)
+priv struct ReviewArgs {
+    /// The take: the folders a replay drew into with its layers, or their `frames.jsonl`; several are one take's parts.
+    @cli.Command(positional: true, value_name: "TAKE")
+    take: Vec<str>
+    /// The client's flight log (default: the `client.flight.jsonl` beside the listings).
+    @cli.Command(value_name: "FILE")
+    flight: Option<str>
+    /// The game's own thresholds: a JSON file with what differs from the defaults (`docs/architecture/review.md`).
+    @cli.Command(value_name: "FILE")
+    rules: Option<str>
+    /// Where `review.json` and `review.png` (the worst moments) go (default: the first take's folder).
+    @cli.Command(value_name: "DIR")
+    out: Option<str>
+    /// Another review of the same scene to hold it against: its `review.json`, or the folder it is in.
+    ///
+    /// Code by code and number by number; `against.png` puts the worst of each side by side.
+    @cli.Command(value_name: "REVIEW")
+    against: Option<str>
+    /// How many of the findings to print, and of the worst moments to put on the sheet.
+    top: u64 = 20
+    /// Print the report as JSON instead of text.
+    json: bool
+}
+
+pub fn review(mut p: Program) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    p.offer<ReviewArgs>("review") { a => try a.run() }
+}
+
+/// How big a picture of a sheet is, and how many stand side by side.
+priv const REVIEW_CELL: [u32; 2] = [640, 360]
+priv const REVIEW_COLUMNS: u32 = 4
+/// The box round what a finding is about.
+priv const REVIEW_MARK: [u8; 4] = [255, 64, 64, 255]
+/// Where there is no picture to show.
+priv const NO_PICTURE: [u8; 4] = [40, 44, 40, 255]
+/// The folder beside `review.json` with each finding's worst picture.
+priv const KEPT: str = "review-worst"
+
+/// A review made before, and the folder it is in.
+priv struct Kept { folder: str, report: ig.review.Report }
+
+priv fn ReviewArgs.run(a: ReviewArgs) -> std.json.Value
+    needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    if a.take.is_empty() { fail misused("a take to review is needed") }
+    let rules = match a.rules { .Some(path) => read_json<ig.review.Rules>(path)?, .None => ig.review.Rules {} }
+    let before = match a.against { .Some(path) => Option<Kept>.Some(kept_at(path)?), .None => Option<Kept>.None }
+    let report = reviewed(a.take, a.flight, rules) catch { why => fail Failed { why: why.why } }
+    if before is .Some(kept) { report.against = .Some(report.against(kept.report)) }
+    let out = match a.out {
+        .Some(folder) => folder.clone()
+        .None => if ig.assets.is_folder(a.take[0]) { a.take[0].clone() } else { std.path.parent(a.take[0]) ?? "." }
+    }
+    std.sys.Fs.make_dir_all(out) catch { why => fail Failed { why: "$out: ${why.kind}" } }
+    let sheets: Vec<(str, Option<Image>)> = [("review.png", worst_sheet(report, a.top)?)]
+    if before is .Some(kept) { sheets.push(("against.png", side_by_side(kept, report)?)) }
+    keep_worst(mut report, out)?
+    let written: Vec<str> = [std.path.join(out, "review.json")]
+    let text = std.json.encode(report)
+    write_text(written[0], "${std.json.format_pretty(text) ?? text}\n")?
+    for (name, sheet) in sheets {
+        if sheet is .Some(image) {
+            written.push(std.path.join(out, name))
+            image.save(written[written.len() - 1])?
+        }
+    }
+    if a.json { return json_of(report) }
+    print_out("${review_text(report, a.top)}\n${std.text.join(written, "\n")}\n")
+    .Null
+}
+
+priv fn reviewed(takes: [str], flight: Option<str>, rules: ig.review.Rules) -> ig.review.Report
+    needs { std.sys.Fs, std.tasks.Tasks } fails { ig.review.BadTake } {
+    ig.review.review(ig.review.Take.read(takes, flight, rules)?, rules)?
+}
+
+/// The file `path` as a `T`.
+priv fn read_json<T: std.Json>(path: str) -> T needs { std.sys.Fs } fails { Failed } {
+    let text = read_text(path)?
+    std.json.decode<T>(text) catch { why => fail Failed { why: "$path: ${why.format_in(std.bytes.of_str(text))}" } }
+}
+
+/// The review at `path`, or in the folder `path` is.
+priv fn kept_at(path: str) -> Kept needs { std.sys.Fs } fails { Failed } {
+    let file = if ig.assets.is_folder(path) { std.path.join(path, "review.json") } else { path.clone() }
+    Kept { folder: std.path.parent(file) ?? ".", report: read_json<ig.review.Report>(file)? }
+}
+
+/// Each finding's worst picture copied beside the report in `out`, which names it there: a capture is played again into
+/// the same folder, and what this review is held against then has to be seen still.
+priv fn keep_worst(mut report: ig.review.Report, out: str) needs { std.sys.Fs } fails { Failed } {
+    let folder = std.path.join(out, KEPT)
+    empty_folder(folder) catch { why => fail Failed { why: "$folder: ${why.kind}" } }
+    for i in 0..report.findings.len() {
+        let name = "${report.findings[i].code}.png"
+        let from = report.findings[i].moments[0].picture.clone()
+        let _ = std.sys.Fs.copy_file(from, std.path.join(folder, name)) catch {
+            why => fail Failed { why: "$from: ${why.kind}" }
+        }
+        report.findings[i].moments[0].picture = std.path.join(KEPT, name)
+    }
+}
+
+/// The folder `path`, with nothing in it.
+priv fn empty_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ig.assets.is_folder(path) { std.sys.Fs.remove_tree(path)? }
+    std.sys.Fs.make_dir_all(path)?
+}
+
+/// Pictures with what each is called, for a sheet.
+priv struct Cells { images: Vec<Image> = [], labels: Vec<str> = [] }
+
+priv fn Cells.add(mut c: Cells, image: Image, label: str) {
+    c.images.push(image.clone())
+    c.labels.push(label.clone())
+}
+
+/// They as a sheet; none of none.
+priv fn Cells.sheet(c: Cells) -> Option<Image> {
+    if c.images.is_empty() { .None } else { .Some(grid(c.images, c.labels, REVIEW_COLUMNS)) }
+}
+
+/// The sheet of the `top` worst moments, each marked and named.
+priv fn worst_sheet(report: ig.review.Report, top: u64) -> Option<Image> needs { std.sys.Fs } fails { Failed } {
+    let cells = Cells {}
+    let worst = report.worst(top)
+    for k in 0..worst.len() {
+        let finding = report.findings[worst[k].finding]
+        let moment = finding.moments[worst[k].moment]
+        cells.add(marked(moment, "")?, "${k + 1} ${finding.code} ${fixed(moment.at_s, 1)}s f${moment.frame}")
+    }
+    cells.sheet()
+}
+
+/// Each code found in either review: its worst before, and beside it its worst now.
+priv fn side_by_side(before: Kept, now: ig.review.Report) -> Option<Image> needs { std.sys.Fs } fails { Failed } {
+    let cells = Cells {}
+    let .Some(against) = now.against else { return .None }
+    for change in against.changes {
+        if !either_has(change) { continue }
+        cells.add_worst("before", change.code, before.report, before.folder)?
+        cells.add_worst("now", change.code, now, "")?
+    }
+    cells.sheet()
+}
+
+/// Whether either of the two reviews has it.
+priv fn either_has(c: ig.review.Change) -> bool { c.score.from != 0.0 || c.score.to != 0.0 }
+
+/// The worst of `code` in `report`, whose pictures are named from `folder`.
+priv fn Cells.add_worst(mut c: Cells, when: str, code: str, report: ig.review.Report, folder: str)
+    needs { std.sys.Fs } fails { Failed } {
+    let nothing = Image.filled(REVIEW_CELL[0], REVIEW_CELL[1], NO_PICTURE)
+    let .Some(k) = report.found(code) else {
+        let why = if report.is_unjudged(code) { "not judged" } else { "clean" }
+        return c.add(nothing, "$when $code: $why")
+    }
+    let finding = report.findings[k]
+    let said = "$when $code ${fixed(finding.score, 2)}"
+    let moment = finding.moments[0]
+    if !(std.sys.Fs.exists(std.path.join(folder, moment.picture)) ?? false) {
+        return c.add(nothing, "$said: its picture is gone")
+    }
+    c.add(marked(moment, folder)?, "$said ${fixed(moment.at_s, 1)}s f${moment.frame}")
+}
+
+/// A moment's picture (its report in `folder`), a box round what it is about.
+priv fn marked(moment: ig.review.Moment, folder: str) -> Image needs { std.sys.Fs } fails { Failed } {
+    let image = Image.load(std.path.join(folder, moment.picture))?.fitted(REVIEW_CELL[0], REVIEW_CELL[1])
+    let .Some(b) = moment.bounds else { return image }
+    let (left, top) = (pixel_of(b.left, image.width, 4), pixel_of(b.top, image.height, 4))
+    let right = std.num.max(pixel_of(b.right, image.width, 0), left + 4)
+    let bottom = std.num.max(pixel_of(b.bottom, image.height, 0), top + 4)
+    let (wide, high) = (right - left, bottom - top)
+    image.fill([left, top, wide, 2], REVIEW_MARK)
+    image.fill([left, bottom - 2, wide, 2], REVIEW_MARK)
+    image.fill([left, top, 2, high], REVIEW_MARK)
+    image.fill([right - 2, top, 2, high], REVIEW_MARK)
+    image
+}
+
+/// The pixel at `share` of a side of `most`, `short` of its end at least.
+priv fn pixel_of(share: f32, most: u32, short: u32) -> u32 {
+    std.num.min((share.clamp(0.0, 1.0) * most.to_f32()).to_u32(), most - short)
+}
+
+/// `report` in lines, its `top` worst findings.
+priv fn review_text(report: ig.review.Report, top: u64) -> str {
+    let (t, blank) = (report.take, std.text.Char(32))
+    let out = "${t.pictures} pictures, ${fixed(t.seconds, 1)} s (frames ${t.from} to ${t.to}), ${t.impacts} blows"
+    out.push(": ${report.findings.len()} findings\n")
+    let less: Vec<str> = []
+    for k in 0..report.findings.len() {
+        let f = report.findings[k]
+        let worst = f.moments[0]
+        if k >= top {
+            less.push("${f.code} (${fixed(f.score, 2)}, f${worst.frame})")
+            continue
+        }
+        out.push("\n${right_of("${k + 1}", 2)}. ${left_of(f.level.name(), 6)} ${f.code} (${fixed(f.score, 2)}): ${f.title}\n")
+        out.push("    ${f.times} x, ${fixed(f.seconds, 1)} s in all, ${fixed(f.share * 100.0, 0)}% of the take; worst at ")
+        out.push("${fixed(worst.at_s, 1)} s, frame ${worst.frame}: ${worst.said}\n")
+        let others = [
+            "${fixed(f.moments[i].at_s, 1)} s (f${f.moments[i].frame})" for i in 1..std.num.min(f.moments.len(), 5)
+        ]
+        if !others.is_empty() { out.push("    also at ${std.text.join(others, ", ")}\n") }
+        out.push("    -> ${f.advice}\n")
+    }
+    if !less.is_empty() { out.push("\nand less than these: ${std.text.join(less, ", ")}\n") }
+    if !report.clean.is_empty() { out.push("\nclean: ${std.text.join(report.clean, ", ")}\n") }
+    for u in report.unjudged { out.push("not judged: ${u.code}: ${u.why}\n") }
+    if report.against is .Some(against) { return "$out${compared(against)}" }
+    out.push("\n")
+    for m in report.measures {
+        out.push("${left_of(m.id, 20)} ${right_of(short_f32(m.value), 8)} ${left_of(m.unit, 6)} ${m.what}\n")
+    }
+    out
+}
+
+/// Two reviews in lines: the codes, then the numbers.
+priv fn compared(against: ig.review.Against) -> str {
+    let out = "\n${left_of("before -> now", 20)} ${right_of("score", 12)} ${right_of("times", 14)}"
+    out.push(" ${right_of("of the take", 16)}\n")
+    for c in against.changes { if either_has(c) || c.verdict == "unjudged" { out.push("${change_line(c)}\n") } }
+    out.push("\n")
+    for s in against.measures { out.push("${step_line(s)}\n") }
+    if against.changes.any({ c => c.verdict == "unlike" }) {
+        out.push("\nbodies-inside is reckoned in one take from how near the player gets and told in the other by whose ")
+        out.push("skin they are under: the two do not compare\n")
+    }
+    let (was, now) = (against.step_s.from, against.step_s.to)
+    if was.max(now) > 1.3 * was.min(now) {
+        out.push("\na picture every ${fixed(was * 1000.0, 0)} ms before and every ${fixed(now * 1000.0, 0)} now: what lasts ")
+        out.push("a picture or two (blows, flashes, flat shapes) does not compare\n")
+    }
+    if !against.rules.is_empty() {
+        out.push("\nthe two were judged by different rules: ${std.text.join(against.rules, ", ")}\n")
+    }
+    out
+}
+
+priv fn change_line(c: ig.review.Change) -> str {
+    let score = "${right_of(fixed(c.score.from, 2), 4)} -> ${left_of(fixed(c.score.to, 2), 4)}"
+    let times = "${right_of("${c.times.first}", 5)} -> ${left_of("${c.times.last}", 4)}"
+    let share = "${right_of(fixed(c.share.from * 100.0, 1), 5)}% -> ${left_of(fixed(c.share.to * 100.0, 1), 5)}%"
+    "${left_of(c.code, 20)} $score $times $share ${c.verdict}"
+}
+
+priv fn step_line(s: ig.review.Step) -> str {
+    let (before, now) = (measured(s.before), measured(s.now))
+    "${left_of(s.id, 20)} ${right_of(before, 8)} -> ${left_of(now, 8)} ${left_of(s.unit, 6)} ${left_of(s.verdict, 7)} ${s.what}"
+}
+
+priv fn measured(v: Option<f32>) -> str { match v { .Some(v) => short_f32(v), .None => "-" } }
+
+/// `v` in the fewest digits that say it, a whole number without a point.
+priv fn short_f32(v: f32) -> str {
+    let said = "$v"
+    if said.ends_with(".0") { said[..said.len() - 2].clone() } else { said }
+}
+
+/// `text` filled up with blanks to `width` letters, behind it or before it.
+priv fn left_of(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, text, width, std.text.Char(32))
+    out
+}
+
+priv fn right_of(text: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, text, width, std.text.Char(32))
+    out
+}

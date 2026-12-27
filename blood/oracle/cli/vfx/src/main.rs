@@ -71,6 +71,7 @@ fn main() -> std::process::ExitCode {
         }),
         figure: studio.figure.map(|f| Figure { recipe: f.recipe, style: f.style }),
         sizes: Box::new(move || sizes.clone()),
+        things: Box::new(Vec::new),
     };
     let command = VfxCommand::augment_subcommands(clap::Command::new("vfx").subcommand_required(true));
     let command = VfxCommand::from_arg_matches(&command.get_matches()).expect("the command");

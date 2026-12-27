@@ -1,0 +1,323 @@
+/// A picture's layers as what is measured: read, made small enough and no smaller, each pixel with who it shows.
+namespace ig.review
+
+/// No wider than this is a picture measured (a wider one is averaged down by a whole number): a figure a fiftieth of the
+/// picture high is still some pixels there.
+pub const WIDTH: u64 = 640
+
+/// Who a pixel shows: nobody that is tagged (the land, the sky, an effect), else the place in the picture's `visible`,
+/// plus one.
+pub const NOBODY: u8 = 0
+
+/// Pixels either side of a silhouette it is held against what is behind it by.
+priv const BESIDE: u64 = 5
+/// How wide a gap between two parts of a body (pixels) is taken for its fur.
+priv const FUR: u64 = 3
+
+/// Why a take cannot be reviewed.
+@derive(Eq, Show)
+pub struct BadTake { pub why: str }
+
+/// The world as drawn and who each pixel shows.
+pub struct World { pub width: u64, pub height: u64, pub rgb: Vec<[u8; 3]>, pub who: Vec<u8> }
+
+/// The interface alone.
+pub struct Interface { pub alpha: Vec<u8>, pub rgb: Vec<[u8; 3]> }
+
+/// How bright the eye takes a colour to be, 0..255.
+@inline(always) pub fn luma(c: [u8; 3]) -> u8 {
+    ((c[0].to_u32() * 77 + c[1].to_u32() * 150 + c[2].to_u32() * 29) >> 8).to_u8()
+}
+
+@inline(always) fn brightest(c: [u8; 3]) -> u8 { std.num.max(std.num.max(c[0], c[1]), c[2]) }
+@inline(always) fn darkest(c: [u8; 3]) -> u8 { std.num.min(std.num.min(c[0], c[1]), c[2]) }
+/// How far a colour is from grey, 0..255.
+@inline(always) pub fn chroma(c: [u8; 3]) -> u8 { brightest(c) - darkest(c) }
+
+/// How far apart two colours are, in the channel where that is most.
+@inline(always) fn step_of(a: [u8; 3], b: [u8; 3]) -> u8 {
+    std.num.max(std.num.max(apart(a[0], b[0]), apart(a[1], b[1])), apart(a[2], b[2]))
+}
+@inline(always) fn apart(a: u8, b: u8) -> u8 { if a > b { a - b } else { b - a } }
+
+/// A colour's hue, degrees (0: a grey's too).
+pub fn hue(c: [u8; 3]) -> f32 {
+    let most = brightest(c)
+    let spread = chroma(c).to_f32()
+    if spread <= 0.0 { return 0.0 }
+    let (r, g, b) = (c[0].to_f32(), c[1].to_f32(), c[2].to_f32())
+    let sixth = if most == c[0] { ((g - b) / spread).rem_euclid(6.0) }
+    else if most == c[1] { (b - r) / spread + 2.0 }
+    else { (r - g) / spread + 4.0 }
+    sixth * 60.0
+}
+
+/// How many of some bytes have each value: which of them a share of them is under is read off it.
+struct Levels { counts: [u32; 256] = [0; 256], count: u64 = 0 }
+
+@inline(always) fn Levels.add(mut l: Levels, value: u8) {
+    l.counts[value.to_u64()] += 1
+    l.count += 1
+}
+
+/// The value `share` (0..1) of the way through them in order; 0 of none.
+fn Levels.at(l: Levels, share: f32) -> u8 {
+    if l.count == 0 { return 0 }
+    let k = ((l.count - 1).to_f32() * share).round().to_u64()
+    let under: u64 = 0
+    for value in 0u64..256 {
+        under += l.counts[value].to_u64()
+        if under > k { return value.to_u8() }
+    }
+    255
+}
+
+// ---- Reading ----
+
+/// The picture at `path`, RGBA.
+priv fn read_picture(path: str) -> ig.model.Image needs { std.sys.Fs } fails { BadTake } {
+    let bytes = std.sys.Fs.read(path) catch { why => fail BadTake { why: "$path: ${why.kind}" } }
+    ig.model.decode_png(bytes) catch { why => fail BadTake { why: "$path: ${why.why}" } }
+}
+
+/// How many times smaller than it is a picture `width` wide is measured.
+priv fn shrinking(width: u64) -> u64 { std.num.max((width + WIDTH - 1) / WIDTH, 1) }
+
+/// `image` `by` times smaller, each pixel the mean of the `by` by `by` it was, RGBA.
+priv fn smaller(image: ig.model.Image, by: u64) -> Vec<[u8; 4]> {
+    let width = image.width.to_u64()
+    let (w, h) = (width / by, image.height.to_u64() / by)
+    let out: Vec<[u8; 4]> = Vec.with_capacity(w * h)
+    let of = (by * by).to_u32()
+    for y in 0..h {
+        for x in 0..w {
+            let sum: [u32; 4] = [0; 4]
+            for row in 0..by {
+                let from = ((y * by + row) * width + x * by) * 4
+                for column in 0..by {
+                    for k in 0u64..4 { sum[k] += image.rgba[from + column * 4 + k].to_u32() }
+                }
+            }
+            out.push([(sum[0] / of).to_u8(), (sum[1] / of).to_u8(), (sum[2] / of).to_u8(), (sum[3] / of).to_u8()])
+        }
+    }
+    out
+}
+
+/// `picture`'s world and tags.
+pub fn World.read(picture: Picture) -> World needs { std.sys.Fs } fails { BadTake } {
+    let drawn = read_picture(picture.world)?
+    let tags = read_picture(picture.tags)?
+    if tags.width != drawn.width || tags.height != drawn.height {
+        fail BadTake { why: "${picture.tags}: not the size of the picture it tags" }
+    }
+    // By colour, as `visible` says each thing is painted.
+    let painted: Vec<[u8; 3]> = []
+    for thing in picture.things {
+        let .Some(colour) = thing.colour else {
+            fail BadTake {
+                why: "frame ${picture.frame}: a thing in `visible` without its `colour`: draw the take again"
+            }
+        }
+        painted.push(colour.rgb)
+    }
+    let across = drawn.width.to_u64()
+    let by = shrinking(across)
+    let (width, height) = (across / by, drawn.height.to_u64() / by)
+    let who: Vec<u8> = Vec.with_capacity(width * height)
+    // The last one looked up is most often the next.
+    let last: [u8; 3] = [0; 3]
+    let last_who = NOBODY
+    for y in 0..height {
+        for x in 0..width {
+            let at = ((y * by + by / 2) * across + x * by + by / 2) * 4
+            let colour: [u8; 3] = [tags.rgba[at], tags.rgba[at + 1], tags.rgba[at + 2]]
+            if step_of(colour, last) != 0 {
+                last = colour
+                last_who = who_is(painted, colour)
+            }
+            who.push(last_who)
+        }
+    }
+    World { width, height, rgb: [[c[0], c[1], c[2]] for c in smaller(drawn, by)], who }
+}
+
+priv fn who_is(painted: [[u8; 3]], colour: [u8; 3]) -> u8 {
+    for k in 0..std.num.min(painted.len(), 255) { if step_of(painted[k], colour) == 0 { return (k + 1).to_u8() } }
+    NOBODY
+}
+
+@inline(always) pub fn World.len(w: World) -> u64 { w.rgb.len() }
+
+/// `points` pixels of the measured picture as a share of it.
+pub fn World.share(w: World, points: u64) -> f32 { points.to_f32() / std.num.max(w.len(), 1).to_f32() }
+
+pub fn Interface.read(picture: Picture) -> Interface needs { std.sys.Fs } fails { BadTake } {
+    let drawn = read_picture(picture.ui)?
+    let small = smaller(drawn, shrinking(drawn.width.to_u64()))
+    Interface { alpha: [c[3] for c in small], rgb: [[c[0], c[1], c[2]] for c in small] }
+}
+
+// ---- Where a pixel looks ----
+
+/// Part of a picture, in fractions of it, y down.
+@derive(Copy, Eq, Show, Default)
+pub struct Bounds { pub left: f32 = 0.0, pub top: f32 = 0.0, pub right: f32 = 0.0, pub bottom: f32 = 0.0 }
+
+impl std.Json for Bounds {
+    fn to_json(b: Bounds, mut out: [u8], mut at: u64) {
+        ig.math.put_floats([b.left, b.top, b.right, b.bottom], mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Bounds fails { std.json.Bad } {
+        let xs: [f32; 4] = [0.0; 4]
+        ig.math.get_floats(bytes, mut at, mut xs)?
+        Bounds { left: xs[0], top: xs[1], right: xs[2], bottom: xs[3] }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Bounds fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Bounds fails { std.json.Bad } { fail missing("[left, top, right, bottom]") }
+}
+
+priv fn missing(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: expected.clone(), found: .Missing }
+}
+
+fn Bounds.width(b: Bounds) -> f32 { b.right - b.left }
+fn Bounds.height(b: Bounds) -> f32 { b.bottom - b.top }
+
+/// A camera's view of the world: where a point falls in the picture, where a pixel looks.
+@derive(Copy, Eq, Show)
+pub struct View {
+    pub eye: ig.math.Vec3
+    pub ahead: ig.math.Vec3
+    priv right: ig.math.Vec3
+    priv up: ig.math.Vec3
+    /// Half the picture's width and height a metre in front of the eye.
+    priv half: ig.math.Vec2
+}
+
+priv fn unit(a: ig.math.Vec3) -> ig.math.Vec3 { a.over(a.length().max(1e-9)) }
+
+pub fn View.of(camera: Camera, aspect: f32) -> View {
+    let ahead = unit(camera.target.sub(camera.eye))
+    let level = if ahead.y.abs() > 0.9999 { ig.math.vec3(1.0, 0.0, 0.0) } else { ig.math.Vec3.UP }
+    let right = unit(ahead.cross(level))
+    let tall = ig.math.tan(camera.fov_y * 0.5)
+    View { eye: camera.eye, ahead, right, up: right.cross(ahead), half: ig.math.vec2(tall * aspect, tall) }
+}
+
+/// Where `point` is in the picture (fractions, y down), if it is in front of the eye.
+@inline(always) pub fn View.project(v: View, point: ig.math.Vec3) -> Option<ig.math.Vec2> {
+    let to = point.sub(v.eye)
+    let depth = to.dot(v.ahead)
+    if !(depth > 0.05) { return .None }
+    let (x, y) = (to.dot(v.right) / depth / v.half.x, to.dot(v.up) / depth / v.half.y)
+    .Some(ig.math.vec2(0.5 + 0.5 * x, 0.5 - 0.5 * y))
+}
+
+/// Which way the pixel at `at` (fractions, y down) looks.
+@inline(always) pub fn View.toward(v: View, at: ig.math.Vec2) -> ig.math.Vec3 {
+    v.ahead.add_scaled(v.right, (at.x * 2.0 - 1.0) * v.half.x).add_scaled(v.up, (1.0 - at.y * 2.0) * v.half.y)
+}
+
+/// The two ways across the eye's line to `on` (unit): to its right, and up.
+pub fn View.across(v: View, on: ig.math.Vec3) -> (ig.math.Vec3, ig.math.Vec3) {
+    let to = unit(on.sub(v.eye))
+    let right = unit(to.cross(v.up))
+    (right, right.cross(to))
+}
+
+/// How far down it looks, degrees.
+pub fn View.down(v: View) -> f32 { degrees(ig.math.asin((-v.ahead.y).clamp(-1.0, 1.0))) }
+
+priv fn degrees(radians: f32) -> f32 { radians * (180.0 / std.f32.PI) }
+
+// ---- Parts of a picture ----
+
+/// A yes or no for each pixel of a box of the picture.
+pub struct Mask { pub x: u64, pub y: u64, pub width: u64, pub height: u64, pub on: Vec<bool> }
+
+/// Of the pixels of `world` within `bounds` and `margin` pixels round them, those that show `who`.
+pub fn Mask.of(world: World, bounds: Bounds, margin: u64, who: u8) -> Mask {
+    let x = nearest(bounds.left, world.width).saturating_sub(margin)
+    let y = nearest(bounds.top, world.height).saturating_sub(margin)
+    let width = std.num.min(nearest(bounds.right, world.width) + margin, world.width).saturating_sub(x)
+    let height = std.num.min(nearest(bounds.bottom, world.height) + margin, world.height).saturating_sub(y)
+    let on: Vec<bool> = Vec.with_capacity(width * height)
+    for row in y..y + height {
+        let from = row * world.width + x
+        for i in from..from + width { on.push(world.who[i] == who) }
+    }
+    Mask { x, y, width, height, on }
+}
+
+/// The edge between pixels nearest to a fraction of `most` of them.
+priv fn nearest(fraction: f32, most: u64) -> u64 {
+    std.num.min((fraction.clamp(0.0, 1.0) * most.to_f32()).round().to_u64(), most)
+}
+
+/// The body `who` within `bounds`, and how many pixels are tagged as it. Fur and hair are strands nothing tags: what is
+/// all but surrounded by its body is its own.
+pub fn Mask.body(world: World, who: u8, bounds: Bounds) -> (Mask, u64) {
+    let mask = Mask.of(world, bounds, BESIDE + 2, who)
+    let whole = mask.grown(FUR).within(FUR)
+    let tagged: u64 = 0
+    for i in 0..mask.on.len() {
+        if mask.on[i] { tagged += 1 } else if whole.on[i] && world.who[mask.pixel(world, i)] == NOBODY { mask.on[i] = true }
+    }
+    (mask, tagged)
+}
+
+/// The pixel of `world` that the `i`th of it is.
+@inline(always) fn Mask.pixel(m: Mask, world: World, i: u64) -> u64 {
+    (m.y + i / m.width) * world.width + m.x + i % m.width
+}
+
+/// Whether the pixel (`x`, `y`) of the picture is on.
+@inline(always) pub fn Mask.has(m: Mask, x: u64, y: u64) -> bool {
+    x >= m.x && y >= m.y && x - m.x < m.width && y - m.y < m.height && m.on[(y - m.y) * m.width + x - m.x]
+}
+
+/// Everything within `by` pixels of what is on (a square's reach).
+pub fn Mask.grown(m: Mask, by: u64) -> Mask {
+    // Along each row, then along each column: how many within reach are on, one more and one fewer a step.
+    let across: Vec<bool> = Vec.with_capacity(m.on.len())
+    for y in 0..m.height {
+        let from = y * m.width
+        let near: u32 = 0
+        for x in 0..std.num.min(by, m.width) { if m.on[from + x] { near += 1 } }
+        for x in 0..m.width {
+            if x + by < m.width && m.on[from + x + by] { near += 1 }
+            if x > by && m.on[from + x - by - 1] { near -= 1 }
+            across.push(near > 0)
+        }
+    }
+    let on: Vec<bool> = Vec.with_capacity(m.on.len())
+    let near: Vec<u32> = Vec.filled(m.width, 0)
+    for y in 0..std.num.min(by, m.height) {
+        for x in 0..m.width { if across[y * m.width + x] { near[x] += 1 } }
+    }
+    for y in 0..m.height {
+        for x in 0..m.width {
+            if y + by < m.height && across[(y + by) * m.width + x] { near[x] += 1 }
+            if y > by && across[(y - by - 1) * m.width + x] { near[x] -= 1 }
+            on.push(near[x] > 0)
+        }
+    }
+    Mask { x: m.x, y: m.y, width: m.width, height: m.height, on }
+}
+
+/// What of it is farther than `by` pixels from its edge.
+pub fn Mask.within(m: Mask, by: u64) -> Mask {
+    m.not().grown(by).not()
+}
+
+fn Mask.not(m: Mask) -> Mask {
+    Mask { x: m.x, y: m.y, width: m.width, height: m.height, on: [!on for on in m.on] }
+}
+
+/// The pixels on, as places in `world`.
+pub fn Mask.pixels(m: Mask, world: World) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..m.on.len() { if m.on[i] { out.push(m.pixel(world, i)) } }
+    out
+}

@@ -1,0 +1,430 @@
+/// A take as a replay with its layers writes it (`../docs/architecture/client-records.md`): a line of `frames.jsonl` a
+/// picture with the four pictures it names, and the client's flight log for what happened between them.
+namespace ig.review
+
+/// Pictures farther apart than this (milliseconds) are not one take: a mark drawn on its own is left out.
+priv const APART_MS: f64 = 1000.0
+
+/// The camera as a picture was drawn with it, its view's angle in radians.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Camera { pub eye: ig.math.Vec3, pub target: ig.math.Vec3, pub fov_y: f32 = 1.0471976 }
+
+/// Whose drawn body a thing's trunk is in, and how far the shortest way out is.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Inside { pub entity: u64, pub depth_m: f32 }
+
+/// The colour a thing has in the tags' picture: `[r, g, b]` in a file.
+@derive(Copy, Eq, Show)
+pub struct Painted { pub rgb: [u8; 3] }
+
+impl std.Json for Painted {
+    fn to_json(p: Painted, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "[${p.rgb[0]},${p.rgb[1]},${p.rgb[2]}]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Painted fails { std.json.Bad } {
+        let start = at
+        let read: Vec<u8> = std.Json.from_json(bytes, mut at)?
+        if read.len() != 3 { fail std.json.Bad { at: start, field: .None, expected: "[r, g, b]", found: .Other } }
+        Painted { rgb: [read[0], read[1], read[2]] }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Painted fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Painted fails { std.json.Bad } { fail missing("[r, g, b]") }
+}
+
+/// Where a body's head is in the picture (fractions, y down): `[x, y]` in a file, `null` behind the eye.
+@derive(Copy, Eq, Show, Default)
+pub enum Head {
+    /// Not known.
+    @std.Default(default) Unsaid
+    Behind
+    At { at: ig.math.Vec2 }
+}
+
+impl std.Json for Head {
+    fn to_json(h: Head, mut out: [u8], mut at: u64) {
+        match h { .At { at: head } => std.Json.to_json(head, mut out, mut at), _ => std.json.put(mut out, mut at, "null") }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Head fails { std.json.Bad } {
+        let read: Option<ig.math.Vec2> = std.Json.from_json(bytes, mut at)?
+        match read { .Some(at) => .At { at }, .None => .Behind }
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Head fails { std.json.Bad } { std.Json.from_json(bytes, mut at)? }
+    fn absent() -> Head fails { std.json.Bad } { .Unsaid }
+}
+
+/// One entry of `visible`.
+@derive(Eq, Show, std.Json)
+pub struct Thing {
+    pub kind: str
+    pub name: str
+    pub entity: Option<u64> = .None
+    pub own: bool = false
+    /// Pixels that show it, and their share of the picture (0..1).
+    pub pixels: u32
+    pub share: f32
+    /// The box round them.
+    pub bounds: Bounds
+    pub distance_m: Option<f32> = .None
+    pub at: Option<ig.math.Vec3> = .None
+    pub colour: Option<Painted> = .None
+    pub foe: bool = false
+    pub attacks: bool = false
+    pub inside: Option<Inside> = .None
+    pub head: Head = .Unsaid
+}
+
+pub fn Thing.is_guide(t: Thing) -> bool { t.kind == "guide" }
+pub fn Thing.is_body(t: Thing) -> bool { t.kind == "figure" || t.kind == "monster" }
+
+@derive(std.Json)
+struct Layers { full: str, world: str, ui: str, tags: str }
+
+/// A line of the listing.
+@derive(std.Json)
+struct Listed {
+    frame: u64
+    t_ms: f64
+    camera: Option<Camera> = .None
+    size: ig.math.Vec2
+    lock: Option<u64> = .None
+    ground: Option<f32> = .None
+    visible: Vec<Thing>
+    layers: Layers
+}
+
+/// One picture of the take.
+@derive(Eq, Show)
+pub struct Picture {
+    pub frame: u64
+    /// When it was drawn, by the listing's clock (milliseconds), and seconds from the take's first picture.
+    pub t_ms: f64
+    pub at: f32 = 0.0
+    pub camera: Option<Camera>
+    /// Its width over its height.
+    pub aspect: f32
+    /// Whom the game holds the camera onto, if anyone.
+    pub lock: Option<u64>
+    /// How high the ground under the player is.
+    pub ground: Option<f32>
+    pub things: Vec<Thing>
+    pub full: str
+    pub world: str
+    pub ui: str
+    pub tags: str
+}
+
+/// The foe that counts here, by its place in `things`: the one held in view, else the largest shown.
+pub fn Picture.foe(p: Picture) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: u32 = 0
+    for k in 0..p.things.len() {
+        let t = p.things[k]
+        if !t.foe || t.own { continue }
+        if t.entity is .Some(entity) && p.lock == .Some(entity) { return .Some(k) }
+        if best is .None || t.pixels >= most {
+            best = .Some(k)
+            most = t.pixels
+        }
+    }
+    best
+}
+
+pub fn Picture.own(p: Picture) -> Option<u64> { p.things.find_index({ t => t.own }) }
+
+/// Where the player stands in it, where that is known.
+fn Picture.stands(p: Picture) -> Option<ig.math.Vec3> {
+    let .Some(own) = p.own() else { return .None }
+    p.things[own].at
+}
+
+/// Where its pixels look.
+pub fn Picture.view(p: Picture) -> Option<View> {
+    match p.camera { .Some(camera) => .Some(View.of(camera, p.aspect)), .None => .None }
+}
+
+/// A blow that landed.
+@derive(Copy, Eq, Show)
+pub struct Impact {
+    pub frame: u64
+    pub at: f32
+    pub struck: u64
+    /// Whether the player whose take it is struck it.
+    pub yours: bool
+    pub heavy: bool
+    /// Whether it felled whom it struck.
+    pub felled: bool
+}
+
+/// Where someone was drawn.
+@derive(Copy, Eq, Show)
+pub struct Stood { pub entity: u64, pub at: ig.math.Vec3 }
+
+/// One frame the client ran, as its flight log has it.
+pub struct Frame {
+    pub frame: u64
+    pub at: f32
+    /// Milliseconds since the frame before it.
+    pub gap_ms: f32
+    /// What its own work took, part by part.
+    pub laps: Map<str, f32>
+    pub camera: Option<Camera>
+    pub bodies: Vec<Stood>
+}
+
+/// A take: its pictures in order, the frames the client ran meanwhile and the blows that landed.
+pub struct Take {
+    pub pictures: Vec<Picture>
+    pub frames: Vec<Frame>
+    pub impacts: Vec<Impact>
+    /// Whether a flight log was there to read.
+    pub flown: bool
+    /// Whether the listing itself says who the foe is and who stands inside whom; else that is reckoned from the flight
+    /// log and from how large they show.
+    pub told: bool
+}
+
+/// Someone as the flight log has them: you, another player or a monster.
+@derive(Eq, std.Json)
+struct Drawn {
+    entity: Option<u64> = .None
+    drawn: Option<ig.math.Vec3> = .None
+    /// A monster's head, where the log says it.
+    head: Option<ig.math.Vec3> = .None
+    /// Whom it hunts, what it does and which part of it.
+    target: Option<u64> = .None
+    action: u32 = 0
+    phase: u32 = 0
+}
+
+@derive(Eq, std.Json)
+struct Event {
+    kind: str
+    struck: Option<u64> = .None
+    you: Option<str> = .None
+    heavy: bool = false
+    felled: bool = false
+}
+
+/// A line of the flight log.
+@derive(std.Json)
+struct Flown {
+    frame: Option<u64> = .None
+    t_ms: f64 = 0.0
+    dt_ms: Option<f32> = .None
+    ms: Map<str, f32> = Map.new()
+    camera: Option<Camera> = .None
+    own: Option<Drawn> = .None
+    others: Vec<Drawn> = []
+    monsters: Vec<Drawn> = []
+    events: Vec<Event> = []
+}
+
+/// Everyone it has.
+fn Flown.everyone(f: Flown) -> Vec<Drawn> {
+    let out: Vec<Drawn> = []
+    if f.own is .Some(own) { out.push(own.clone()) }
+    for who in f.others { out.push(who.clone()) }
+    for who in f.monsters { out.push(who.clone()) }
+    out
+}
+
+/// Every line of the file `path`, read as `T`.
+priv fn read_lines<T: std.Json + std.Storable>(path: str) -> Vec<T> needs { std.sys.Fs } fails { BadTake } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail BadTake { why: "$path: $kind" },
+        std.Malformed { at } => fail BadTake { why: "$path: not text, from byte $at" },
+    }
+    let out: Vec<T> = []
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        out.push(std.json.decode<T>(line) catch { why => fail BadTake { why: "$path:$n: $why" } })
+    }
+    out
+}
+
+/// The take drawn in `inputs`, in any order: each a folder a replay wrote (its `frames.jsonl`, the pictures beside it) or
+/// such a listing itself. `flight` is the client's flight log; none: the `client.flight.jsonl` beside the listings, where
+/// there is one. What the listing leaves out (who the foe is, whether it attacks, where its head is) the flight log says,
+/// by `rules`.
+pub fn Take.read(inputs: [str], flight: Option<str>, rules: Rules) -> Take needs { std.sys.Fs } fails { BadTake } {
+    let pictures: Vec<Picture> = []
+    let flights: Vec<str> = []
+    if flight is .Some(path) { flights.push(path.clone()) }
+    for input in inputs {
+        let path = if ig.assets.is_folder(input) { std.path.join(input, "frames.jsonl") } else { input.clone() }
+        let folder = std.path.parent(ig.assets.absolute(path)) ?? "/"
+        for line in read_lines<Listed>(path)? { pictures.push(line.picture(folder)) }
+        let beside = std.path.join(folder, "client.flight.jsonl")
+        if flight is .None && (std.sys.Fs.exists(beside) ?? false) { flights.push(beside) }
+    }
+    one_run(mut pictures)
+    if pictures.is_empty() { fail BadTake { why: "no picture to review" } }
+    let start = pictures[0].t_ms
+    for i in 0..pictures.len() { pictures[i].at = ((pictures[i].t_ms - start) / 1000.0).to_f32() }
+    let told = pictures.any({ p => p.lock is .Some(_) || p.things.any({ t => t.foe }) })
+    let take = Take { pictures, frames: [], impacts: [], flown: !flights.is_empty(), told }
+    let flown: Vec<Flown> = []
+    for path in flights { flown.append_move(read_lines<Flown>(path)?) }
+    take.fly(flown, rules)
+    take.stand(rules)
+    take
+}
+
+fn Listed.picture(l: Listed, folder: str) -> Picture {
+    let things = l.visible.clone()
+    for i in 0..things.len() { if things[i].colour is .None { things[i].colour = .Some(painted(things[i])) } }
+    Picture {
+        frame: l.frame, t_ms: l.t_ms, camera: l.camera, aspect: l.size.x / l.size.y.max(1.0), lock: l.lock, ground: l.ground
+        things, full: std.path.join(folder, l.layers.full), world: std.path.join(folder, l.layers.world)
+        ui: std.path.join(folder, l.layers.ui), tags: std.path.join(folder, l.layers.tags)
+    }
+}
+
+/// What of `pictures` was drawn as a take: each frame once (as it was drawn last), in order, the longest run of them none
+/// of which is [[APART_MS]] from the next (without the pictures of a mark here and there).
+priv fn one_run(mut pictures: Vec<Picture>) {
+    pictures.reverse()
+    pictures.sort_by_key({ p => p.frame })
+    pictures.dedup_by({ a, b => a.frame == b.frame })
+    let (first, count) = (0u64, 0u64)
+    let from: u64 = 0
+    for i in 0..pictures.len() {
+        if i > 0 && pictures[i].t_ms - pictures[i - 1].t_ms > APART_MS { from = i }
+        if i + 1 - from >= count {
+            first = from
+            count = i + 1 - from
+        }
+    }
+    pictures.truncate(first + count)
+    pictures.drop_front(first)
+}
+
+/// The place of the picture of `frame`, if there is one.
+fn Take.picture_of(t: Take, frame: u64) -> Option<u64> {
+    let i = t.pictures.view_of().partition_point({ p => p.frame < frame })
+    if i < t.pictures.len() && t.pictures[i].frame == frame { .Some(i) } else { .None }
+}
+
+/// The flight log's lines put with it.
+fn Take.fly(mut t: Take, flown: [Flown], rules: Rules) {
+    // The two are not written by one clock: the frames both have say how far apart they are.
+    let apart: f32 = 0.0
+    for line in flown {
+        let .Some(frame) = line.frame else { continue }
+        let .Some(i) = t.picture_of(frame) else { continue }
+        apart = t.pictures[i].at - (line.t_ms / 1000.0).to_f32()
+        break
+    }
+    let (first, last) = (t.pictures[0].frame, t.pictures[t.pictures.len() - 1].frame)
+    let known: Set<u64> = Set.new()
+    for line in flown {
+        let .Some(frame) = line.frame else { continue }
+        if frame < first || frame > last || known.contains(frame) { continue }
+        known.insert(frame)
+        if t.picture_of(frame) is .Some(i) { fill(mut t.pictures[i], line, rules) }
+        let at = (line.t_ms / 1000.0).to_f32() + apart
+        for e in line.events {
+            let .Some(struck) = e.struck else { continue }
+            if e.kind != "impact" { continue }
+            let yours = (e.you ?? "") == "striker"
+            t.impacts.push(Impact { frame, at, struck, yours, heavy: e.heavy, felled: e.felled })
+        }
+        let bodies: Vec<Stood> = []
+        for who in line.everyone() {
+            if who.entity is .Some(entity) && who.drawn is .Some(at) { bodies.push(Stood { entity, at }) }
+        }
+        t.frames.push(Frame {
+            frame, at, gap_ms: line.dt_ms ?? 0.0, laps: line.ms.clone(), camera: line.camera, bodies
+        })
+    }
+    t.frames.sort_by_key({ f => f.frame })
+    t.impacts.sort_by_key({ i => i.frame })
+}
+
+/// The ground under the player, where no picture says it: under their feet at the lowest they are about then (a jump
+/// leaves it and comes back).
+fn Take.stand(mut t: Take, rules: Rules) {
+    if t.pictures.any({ p => p.ground is .Some(_) }) { return }
+    let feet = [match p.stands() { .Some(at) => at.y - rules.stands, .None => std.f32.INFINITY } for p in t.pictures]
+    for i in 0..t.pictures.len() {
+        let lowest = std.f32.INFINITY
+        for j in 0..feet.len() {
+            if (t.pictures[j].at - t.pictures[i].at).abs() <= 0.8 { lowest = lowest.min(feet[j]) }
+        }
+        if lowest < std.f32.INFINITY { t.pictures[i].ground = .Some(lowest) }
+    }
+}
+
+/// Seconds from the first picture to the last.
+pub fn Take.seconds(t: Take) -> f32 { t.pictures[t.pictures.len() - 1].at }
+
+/// Seconds from one picture to the next, as most are.
+pub fn Take.step(t: Take) -> f32 {
+    if t.pictures.len() < 2 { return 1.0 / 15.0 }
+    part_way([t.pictures[i].at - t.pictures[i - 1].at for i in 1..t.pictures.len()], 1, 2)
+}
+
+/// What `picture`'s own line leaves out and the flight log's says: where everyone stands, who hunts the player and
+/// attacks, where their heads are, whom the camera is held onto.
+priv fn fill(mut picture: Picture, line: Flown, rules: Rules) {
+    let own: Option<u64> = .None
+    if picture.own() is .Some(k) { own = picture.things[k].entity }
+    if own is .None && line.own is .Some(you) { own = you.entity }
+    let said = picture.things.any({ t => t.foe })
+    let view = picture.view()
+    let hunter: Option<u64> = .None
+    for who in line.everyone() {
+        if who.entity is .None { continue }
+        let hunts = who.target is .Some(_) && who.target == own
+        if hunts && hunter is .None { hunter = who.entity }
+        let .Some(k) = picture.things.find_index({ t => t.is_body() && t.entity == who.entity }) else { continue }
+        if picture.things[k].at is .None { picture.things[k].at = who.drawn }
+        if picture.things[k].head is .Unsaid && who.head is .Some(head) && view is .Some(view) {
+            picture.things[k].head = match view.project(head) { .Some(at) => .At { at }, .None => .Behind }
+        }
+        if !said && hunts {
+            let acts = who.action >= rules.attack_actions.first && who.action <= rules.attack_actions.last
+            picture.things[k].foe = true
+            picture.things[k].attacks = acts && rules.attack_phases.contains(who.phase)
+        }
+    }
+    if picture.lock is .None && rules.lock_mark is .Some(mark) {
+        if picture.things.any({ t => t.is_guide() && t.name == mark }) { picture.lock = hunter }
+    }
+}
+
+/// The colour the tags' picture gives a thing whose line does not say it: made of what it is, as
+/// `../docs/architecture/client-records.md` has it.
+priv fn painted(thing: Thing) -> Painted {
+    // FNV-1a over its kind, its entity and, where that is not enough to say what it is, its name.
+    let known = (thing.is_body() || thing.kind == "prop") && thing.entity is .Some(_)
+    let hash = hashed(0xcbf2_9ce4_8422_2325, std.bytes.of_str(thing.kind))
+    let entity: Vec<u8> = []
+    entity.push_u64_le(thing.entity ?? std.u64.MAX)
+    hash = hashed(hash, entity)
+    if !known { hash = hashed(hash, std.bytes.of_str(thing.name)) }
+    let hue = (hash % 360).to_f32()
+    let saturation = 0.55 + ((hash >> 16) % 40).to_f32() / 100.0
+    let value = 0.8 + ((hash >> 32) % 20).to_f32() / 100.0
+    let c = value * saturation
+    let x = c * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs())
+    let of = match (hue / 60.0).to_u32() {
+        0 => ig.math.vec3(c, x, 0.0)
+        1 => ig.math.vec3(x, c, 0.0)
+        2 => ig.math.vec3(0.0, c, x)
+        3 => ig.math.vec3(0.0, x, c)
+        4 => ig.math.vec3(x, 0.0, c)
+        _ => ig.math.vec3(c, 0.0, x)
+    }
+    let shown = of.add(ig.math.Vec3.splat(value - c)).scale(255.0)
+    Painted { rgb: [as_byte(shown.x), as_byte(shown.y), as_byte(shown.z)] }
+}
+
+priv fn as_byte(v: f32) -> u8 { v.round().clamp(0.0, 255.0).to_u8() }
+
+priv fn hashed(hash: u64, bytes: [u8]) -> u64 {
+    let hash = hash
+    for b in bytes { hash = (hash ^ b.to_u64()).wrapping_mul(0x0100_0000_01b3) }
+    hash
+}

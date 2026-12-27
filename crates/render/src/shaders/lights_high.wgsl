@@ -182,6 +182,44 @@ fn point_gathered(world: vec3<f32>) -> Gathered {
     );
 }
 
+// As `point_gathered`, on a surface facing `n`: each light past what its hero shadow holds, so
+// fur is dark on the side a lamp does not reach.
+fn point_gathered_on(world: vec3<f32>, n: vec3<f32>) -> Gathered {
+    if (light_grid.size.w <= 0.0) {
+        return Gathered(vec3<f32>(0.0), vec3<f32>(0.0));
+    }
+    let word = light_cluster(world);
+    let at = word >> 8u;
+    let count = word & 0xffu;
+    var g = Gathered(vec3<f32>(0.0), vec3<f32>(0.0));
+    var given = Gathered(vec3<f32>(0.0), vec3<f32>(0.0));
+    var total = 0.0;
+    var given_total = 0.0;
+    var lamps = 0.0;
+    var effects = 0.0;
+    for (var k = 0u; k < count; k = k + 1u) {
+        let l = lights[light_clusters[at + k]];
+        var a = light_at(l, world);
+        let bright = brightest(a.irradiance);
+        if (bright <= 0.0) {
+            continue;
+        }
+        a.irradiance = a.irradiance * local_shadow(l, world, n);
+        if (l.extra.z > 0.5) {
+            effects = effects + bright;
+            given = gather(given, &given_total, a);
+        } else {
+            lamps = lamps + bright;
+            g = gather(g, &total, a);
+        }
+    }
+    let share = effect_share(lamps, effects);
+    return Gathered(
+        (g.light + given.light * share) / PI,
+        (g.way + given.way * share) / max(total + given_total * share, 1e-6),
+    );
+}
+
 // The light every local light scatters at `p`, a point in the air, evenly every way
 // (irradiance / 4π), through its hero shadow: lanterns' halos and shafts in the mist.
 fn point_glow(p: vec3<f32>) -> vec3<f32> {

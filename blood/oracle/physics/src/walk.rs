@@ -172,6 +172,38 @@ fn wedged(h: &mut H) {
 pub fn run() {
     walkers(31, None).done("walkers");
     walkers(32, Some(&Hills(3.0))).done("walkers on hills");
-    let sweeps: [(&str, fn(&mut H)); 5] = [("props", props), ("questions", questions), ("arcs", arcs), ("climbers", climbers), ("wedged", wedged)];
+    let sweeps: [(&str, fn(&mut H)); 6] = [("props", props), ("questions", questions), ("arcs", arcs), ("climbers", climbers), ("wedged", wedged), ("pressed", pressed)];
     for (name, sweep) in sweeps { let mut h = H::new(); sweep(&mut h); h.done(name) }
+}
+/// People about a beast that walks, turns, rears, charges and comes down on them.
+fn pressed(h: &mut H) {
+    use integra_physics::press::{Shove, Walker, press};
+    use integra_spatial::compound::{Compound, Frame, Part, Upright};
+    let part = |from: Vec3, to: Vec3, radius| Part { from, to, radius };
+    let stood = [part(v(0.0, 1.4, 1.4), v(0.0, 1.5, 1.8), 0.4), part(v(0.0, 1.2, -1.2), v(0.0, 1.3, 0.9), 0.6), part(v(0.5, 1.1, 0.8), v(0.6, 0.3, 1.3), 0.25), part(v(-0.5, 1.1, 0.8), v(-0.6, 0.3, 1.3), 0.25)];
+    let reared = [part(v(0.0, 3.0, 0.6), v(0.0, 3.2, 1.0), 0.4), part(v(0.0, 1.0, -1.0), v(0.0, 2.7, 0.2), 0.6), part(v(0.5, 2.4, 0.5), v(0.6, 2.0, 1.2), 0.25), part(v(-0.5, 2.4, 0.5), v(-0.6, 2.0, 1.2), 0.25)];
+    let mut r = Random::seeded(38);
+    let mut met = 0;
+    for scene in 0..400u64 {
+        let shove = Shove { dt: 1.0 / 60.0, speed: r.range(3.0, 12.0), lead: 1 + scene as u32 % 14, headroom: r.range(0.0, 1.5) };
+        let turn = within(&mut r, 1.0, 0.0, 1.0).normalize_or(v(0.0, 0.0, 1.0));
+        let travel = match scene % 4 { 0 => Vec3::ZERO, 1 => turn * 3.0, 2 => turn * 16.0, _ => v(turn.x * 4.0, -13.0, turn.z * 4.0) };
+        let share = r.range(0.0, 1.0);
+        let mut origin = if scene % 4 == 3 { v(0.0, 5.0, 0.0) } else { turn * -r.range(0.0, 4.0) };
+        let mut at = Upright::within(within(&mut r, 2.0, 0.6, 2.0) + v(0.0, 1.5, 0.0), v(0.35, 0.9, 0.35));
+        let mut vel = within(&mut r, 9.0, 9.0, 9.0);
+        let stands = scene % 3 != 0;
+        for _ in 0..60 {
+            origin = origin + travel * shove.dt;
+            if stands { vel.y = 0.0 } else { vel.y -= 22.0 * shove.dt }
+            at.centre += vel * shove.dt;
+            let body = Compound::blend([(1.0 - share, &stood[..]), (share, &reared[..])]).placed(&Frame { origin, facing: turn });
+            match press(&Walker { at, vel, stands }, &body, travel, at.centre - origin, &shove) {
+                None => h.n(1),
+                Some(p) => { met += 1; h.v(p.by); h.v(p.shove); h.v(p.vel); at.centre += p.by; vel = p.vel }
+            }
+        }
+        h.v(at.centre);
+    }
+    println!("// {met} pressed");
 }

@@ -51,13 +51,42 @@ priv struct Above {
     restart: bool = false
     /// The keep-clear zones they may cover.
     allowed: u64 = 0
+    fit: Fit = .{}
+    /// One of them is a `surface`, and how bright what lies on it is drawn, of its own colours.
+    on_surface: bool = false
+    bright: f32 = 1.0
+}
+
+/// How what one of them shrinks (its `attention`) is drawn: `size` times as large as it is laid out, and this far on
+/// from there, where it is and where it lands.
+@derive(Copy)
+priv struct Fit { size: f32 = 1.0, by: ig.math.Vec2 = .{}, landed: ig.math.Vec2 = .{} }
+
+/// Within this, shrunk to `size` about the point `about` has it (and `landed`, where it lands).
+priv fn Fit.shrunk(fit: Fit, size: f32, about: ig.math.Vec2, landed: ig.math.Vec2) -> Fit {
+    .{
+        size: fit.size * size, by: fit.by.add(about.scale(fit.size).scale(1.0 - size)),
+        landed: fit.landed.add(landed.scale(fit.size).scale(1.0 - size)),
+    }
+}
+priv fn Rect.fitted(r: Rect, size: f32, by: ig.math.Vec2) -> Rect {
+    rect(r.x * size + by.x, r.y * size + by.y, r.w * size, r.h * size)
+}
+priv fn Fit.quad(fit: Fit, mut q: Quad) {
+    q.rect = q.rect.fitted(fit.size, fit.by)
+    // An edge stays a pixel soft.
+    let soft = (q.shape.w * fit.size).max(q.shape.w.min(1.0))
+    q.shape = vec4(q.shape.x * fit.size, q.shape.y * fit.size, q.shape.z * fit.size, soft)
 }
 
 /// Whether what is painted within the two is painted alike: to the bit, and nothing starts over.
 priv fn Above.same(a: Above, b: Above) -> bool {
     let at = same_bits(a.origin.x, b.origin.x) && same_bits(a.origin.y, b.origin.y)
         && same_bits(a.landed.x, b.landed.x) && same_bits(a.landed.y, b.landed.y)
-    at && same_bits(a.opacity, b.opacity) && same_bits(a.shown, b.shown) && !a.restart && !b.restart
+    let fit = same_bits(a.fit.size, b.fit.size) && same_bits(a.fit.by.x, b.fit.by.x)
+        && same_bits(a.fit.by.y, b.fit.by.y) && same_bits(a.fit.landed.x, b.fit.landed.x)
+        && same_bits(a.fit.landed.y, b.fit.landed.y)
+    at && fit && same_bits(a.bright, b.bright) && same_bits(a.opacity, b.opacity) && same_bits(a.shown, b.shown) && !a.restart && !b.restart
 }
 @inline priv fn same_bits(a: f32, b: f32) -> bool { a.to_bits() == b.to_bits() }
 
@@ -150,6 +179,13 @@ priv fn paint_spine(mut k: Kept, s: Scene, i: u64, above: Above) {
         for part in spine.parts {
             match part { .Spine(at) => paint_spine(mut k, s, at, within), .Piece(at) => paint_piece(mut k, s, at, within) }
         }
+        let node = s.doc.nodes[spine.node]
+        if node.spec.attention is .Some(_) {
+            k.attending[node.tag].note_drawn(
+                within.origin.scale(within.fit.size).add(within.fit.by), within.fit.size, within.opacity,
+                k.paint.quads[spine.quads.from..k.row.len],
+            )
+        }
     }
     k.pieces.spines[i] = spine
 }
@@ -195,14 +231,17 @@ priv fn stands(p: Piece, pictured: u64, above: Above) -> bool {
 /// Paints node `at` and what is under it.
 priv fn paint_tree(mut k: Kept, s: Scene, at: u64, above: Above) {
     let under = paint_node(mut k, s, at, above) ?? return
+    // What is under a text is not laid out.
+    let end = if s.doc.nodes[at].text is .Some(_) { at } else { s.doc.nodes[at].end }
     let child = at + 1
-    while child < s.doc.nodes[at].end {
+    while child < end {
         paint_tree(mut k, s, child, under)
         child = s.doc.nodes[child].end
     }
 }
 
-/// Paints node `at`: what is under it is painted within what is returned (none: nothing is).
+/// Paints node `at`: what is under it is painted within what is returned (none: it is not in the layout, nor is
+/// anything under it).
 priv fn paint_node(mut k: Kept, s: Scene, at: u64, above: Above) -> Option<Above> {
     let node = s.doc.nodes[at]
     let spec = node.spec
@@ -224,6 +263,15 @@ priv fn paint_node(mut k: Kept, s: Scene, at: u64, above: Above) -> Option<Above
         landed = .{ x: above.landed.x + spot.offset.x, y: above.landed.y + spot.offset.y, ..landed }
     }
     let restart = above.restart || (state.seen && read.reset != state.reset)
+    // How it stands in the moment: moved to another place, dimmed, shrunk or gone. Hidden or starting over, it is at
+    // once as the moment has it.
+    let anew = restart || (above.shown * read.target).max(state.opacity) <= SEEN
+    let stance = Stance { opacity: 1.0, scale: 1.0, toward: .{}, moved: .{} }
+    if spec.attention is .Some(attention) && s.now is .Some(now) {
+        stance = k.attending[node.tag].stand(attention, landed, now, s, k.frames, anew)
+        rect = .{ x: rect.x + stance.moved.x, y: rect.y + stance.moved.y, ..rect }
+        landed = .{ x: landed.x + stance.moved.x, y: landed.y + stance.moved.y, ..landed }
+    }
     if !state.seen || restart { state.start_over(read) }
     let flash_starts = state.step(read, spec, s.dt)
     // An optional label with no room is drawn nowhere, as though hidden.
@@ -236,7 +284,9 @@ priv fn paint_node(mut k: Kept, s: Scene, at: u64, above: Above) -> Option<Above
     let pulse = if read.pulsing {
         0.55 + 0.45 * (0.5 + 0.5 * ig.math.cos(std.f32.TAU * spec.pulse_rate * k.clock))
     } else { 1.0 }
-    let opacity = if left_out { 0.0 } else { above.opacity * state.opacity * pulse * entrance.faded * (1.0 - gone) }
+    let opacity = if left_out { 0.0 } else {
+        above.opacity * state.opacity * pulse * entrance.faded * (1.0 - gone) * stance.opacity
+    }
     // Hidden and faded out: nothing it does shows, and an entrance starts over when it does.
     let hidden = above.opacity * state.opacity == 0.0
     k.now.rests = k.now.rests && present && state.rests(read, spec) && (!read.pulsing || hidden)
@@ -255,6 +305,16 @@ priv fn paint_node(mut k: Kept, s: Scene, at: u64, above: Above) -> Option<Above
         rect.x += leave.to[0] * gone * gone * s.scale
         rect.y += leave.to[1] * gone * gone * s.scale
     }
+    // Shrunk with everything under it, about the point of it that stays put.
+    let fit = above.fit
+    if stance.scale < 1.0 {
+        let about = ig.math.vec2(rect.x + rect.w * stance.toward.x, rect.y + rect.h * stance.toward.y)
+        let lands = ig.math.vec2(landed.x + landed.w * stance.toward.x, landed.y + landed.h * stance.toward.y)
+        fit = fit.shrunk(stance.scale, about, lands)
+    }
+    // One surface on another is the one sheet.
+    let bright = above.bright
+    if spec.surface && !above.on_surface && s.now is .Some(now) { bright = now.bright }
     let allowed = above.allowed | node.may_cover
     let before = k.now.quads.len()
     if opacity > SEEN {
@@ -270,16 +330,26 @@ priv fn paint_node(mut k: Kept, s: Scene, at: u64, above: Above) -> Option<Above
         let drawn = if spec.kind == .Text && grow != 1.0 { bounds(k.now.quads[before..]) } else { rect.grown(grow) }
         check_place(node.key, drawn, allowed, k.zones, s, mut k.now.warnings)
     }
+    for i in before..k.now.quads.len() {
+        if fit.size != 1.0 { fit.quad(mut k.now.quads[i]) }
+        if bright != 1.0 { shade(mut k.now.quads[i], bright) }
+    }
     if spec.id is .Some(id) {
-        report_node(mut k.row_of_nodes, mut k.report.nodes, k.now.reported, id, landed, opacity)
+        let at = landed.fitted(fit.size, fit.landed)
+        report_node(mut k.row_of_nodes, mut k.report.nodes, k.now.reported, id, at, opacity)
         k.now.reported += 1
     }
-    // What is under a text is not laid out.
-    if node.text is .Some(_) { return .None }
     .Some(.{
         origin: ig.math.vec2(rect.x, rect.y), landed: ig.math.vec2(landed.x, landed.y), opacity, shown, restart,
-        allowed,
+        allowed, fit, on_surface: above.on_surface || spec.surface, bright,
     })
+}
+
+/// `q` as bright as `by` of its own colours.
+priv fn shade(mut q: Quad, by: f32) {
+    q.color = vec4(q.color.x * by, q.color.y * by, q.color.z * by, q.color.w)
+    q.color_bottom = vec4(q.color_bottom.x * by, q.color_bottom.y * by, q.color_bottom.z * by, q.color_bottom.w)
+    q.border_color = vec4(q.border_color.x * by, q.border_color.y * by, q.border_color.z * by, q.border_color.w)
 }
 
 /// The opacity a node of `spec` is to have this frame, by its `opacity` and `visible`.

@@ -1296,11 +1296,18 @@ fn stroke(seed: u64, clock: f32, speed: f32, strikes: u32) -> (u64, f32) {
     let last = if strikes > 0 { strikes as f32 - 1.0 } else { f32::INFINITY };
     let roll = x.floor().min(last);
     let strength = if roll < 1.0 { 1.0 } else { 0.5 + 0.5 * hash(seed, 71, roll as u64) };
-    (roll as u64, strength * (AFTERIMAGE + (1.0 - AFTERIMAGE) * (-3.2 * (x - roll)).exp()))
+    (roll as u64, strength * (AFTERIMAGE + (1.0 - AFTERIMAGE) * (-DIES * (x - roll)).exp()))
+}
+
+/// How bright a bolt struck `speed` times a second is on the average of a stroke, to when it strikes.
+pub(crate) fn flaring(speed: f32) -> f32 {
+    if speed <= 0.0 { 1.0 } else { AFTERIMAGE + (1.0 - AFTERIMAGE) * (1.0 - (-DIES).exp()) / DIES }
 }
 
 /// What a stroke leaves of its light once it has died away: the channel still faintly aglow.
 const AFTERIMAGE: f32 = 0.08;
+/// How fast a stroke's light dies away: by this many times e until the next would strike.
+const DIES: f32 = 3.2;
 
 /// The randomness of a bolt's shape: what stays from stroke to stroke (`kept`: a return stroke runs
 /// down the channel the first one opened) and what each stroke changes of it (`rolled`).

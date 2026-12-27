@@ -326,7 +326,7 @@ fn figures(model: ModelId, baked: &integra_model::bake::Baked) -> Vec<ModelInsta
     let mut tints = Tints::one(0, [0.3, 0.5, 0.2]);
     tints.push(1, [0.6, 0.1, 0.1]);
     vec![
-        ModelInstance { flash: [1.0, 0.4, 0.2, 0.5], ..one(-0.9, 2.6) },
+        ModelInstance { flash: Accent::glow([1.0, 0.4, 0.2], 0.5), ..one(-0.9, 2.6) },
         ModelInstance {
             bones: Shared::from(vec![integra_model::Rigid::IDENTITY, bend, bend]),
             tints, ..one(0.2, 2.2)

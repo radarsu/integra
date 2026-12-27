@@ -1,0 +1,313 @@
+/// **Marks**: guides that say something, and how much of the picture they may take between them.
+///
+/// A game says what each thing it draws means ([[Mark]]: harm on its way and how soon, what the player is about to do, a
+/// place), draws it as it likes ([[GuideMesh.mark]]), and has the whole frame's weighed against each other at the end
+/// ([[GuideMesh.settle]], by a [[MarkSpec]] kept as its data). What is most urgent is drawn in full; the rest is quieter;
+/// of one attack's zones lying inside each other only the one to act on is drawn; no more than a few kinds are up at
+/// once; and all of them together stay under a share of the picture. Every stroke is then given its weight on the
+/// picture: never too thin to read far away, never a band across the screen close by.
+///
+/// What is drawn on the ground outside any mark is one of its own, a place ([[Meaning]] `Place`): the first to give way.
+namespace ig.render
+
+priv const MEANINGS: u64 = 5
+/// The most a stroke is widened to be read far off or at a glancing angle.
+priv const WIDEN: f32 = 8.0
+/// A mark thinned below this share of its weight says nothing: it is left out (the most urgent is drawn at it instead).
+priv const THINNEST: f32 = 0.4
+/// Nearer the eye than this, metres, a point has no place on the picture.
+priv const MARK_NEAR: f32 = 0.15
+/// Zones of one attack landing within this many seconds of each other land together.
+priv const TOGETHER: f32 = 0.05
+/// How much of a dashed stroke is dash (guides.wgsl's `DASH`).
+priv const DASH_DRAWN: f32 = 0.62
+
+/// A run of a mesh's vertices or indices.
+@derive(Copy)
+priv struct MarkSpan { from: u64, to: u64 }
+
+/// A mark drawn this frame: which vertices and indices are its, and what [[GuideMesh.settle]] makes of it.
+@derive(Copy)
+struct MarkEntry {
+    mark: Mark
+    vertices: MarkSpan
+    indices: MarkSpan
+    /// The ground it covers: its least x and z, and its greatest.
+    low: ig.math.Vec2 = ig.math.Vec2.ZERO
+    high: ig.math.Vec2 = ig.math.Vec2.ZERO
+    /// The share of the picture it covers, drawn in full.
+    area: f32 = 0.0
+    weight: f32 = 1.0
+    opacity: f32 = 1.0
+}
+
+/// What `draw` draws is one mark, saying `mark`. One inside another is the outer one's.
+pub fn GuideMesh.mark(mut m: GuideMesh, mark: Mark, draw: |mut GuideMesh| -> ()) {
+    let from = m.open_mark()
+    draw(mut m)
+    m.close_mark(mark, from)
+}
+
+/// Begins a mark: where its vertices and indices start, none inside another (whose it is).
+fn GuideMesh.open_mark(mut m: GuideMesh) -> Option<(u64, u64)> {
+    if m.marking { return .None }
+    m.marking = true
+    .Some((m.vertices.len(), m.indices.len()))
+}
+
+/// Ends the mark begun at `from`: it said `mark`.
+fn GuideMesh.close_mark(mut m: GuideMesh, mark: Mark, from: Option<(u64, u64)>) {
+    if from is .Some((vertices, indices)) {
+        m.marking = false
+        if m.indices.len() == indices { return }
+        m.marks.push(MarkEntry {
+            mark, vertices: .{ from: vertices, to: m.vertices.len() }, indices: .{ from: indices, to: m.indices.len() }
+        })
+    }
+}
+
+/// Weighs this frame's marks against each other as `spec` says, seen in `view`. Called once, when all are drawn: every
+/// guide keeps its vertices where they were, and what is left out keeps no triangles.
+pub fn GuideMesh.settle(mut m: GuideMesh, spec: MarkSpec, view: MarkView) {
+    if MarkLens.of(view) is .Some(lens) {
+        for i in 0..m.marks.len() { m.marks[i] = m.measured(m.marks[i], spec, lens) }
+        merge_marks(mut m.marks)
+        // The most urgent first: what is left out last.
+        m.marks.sort_unstable_by { a, b =>
+            (a.opacity <= 0.0).cmp(b.opacity <= 0.0).then(a.mark.meaning.cmp(b.mark.meaning))
+                .then(a.mark.within.cmp(b.mark.within)).then(a.vertices.from.cmp(b.vertices.from))
+        }
+        weigh_marks(mut m.marks, spec)
+        let dropped = false
+        for i in 0..m.marks.len() {
+            let entry = m.marks[i]
+            dropped = dropped || entry.opacity <= 0.0
+            m.apply(entry, spec, lens)
+        }
+        if dropped { m.leave_out() }
+        m.marks.clear()
+    }
+}
+
+/// Takes the triangles of the marks left out from among the others', which stay in their order.
+priv fn GuideMesh.leave_out(mut m: GuideMesh) {
+    m.marks.sort_unstable_by { a, b => a.indices.from.cmp(b.indices.from) }
+    let kept: u64 = 0
+    let from: u64 = 0
+    for i in 0..m.marks.len() {
+        let entry = m.marks[i]
+        if entry.opacity > 0.0 { continue }
+        m.indices.copy_within(kept, from, entry.indices.from - from)
+        kept += entry.indices.from - from
+        from = entry.indices.to
+    }
+    let rest = m.indices.len() - from
+    m.indices.copy_within(kept, from, rest)
+    m.indices.truncate(kept + rest)
+}
+
+/// `entry` with how much of the picture it covers drawn in full, and the ground it lies on.
+priv fn GuideMesh.measured(m: GuideMesh, entry: MarkEntry, spec: MarkSpec, lens: MarkLens) -> MarkEntry {
+    let low = ig.math.vec2(std.f32.INFINITY, std.f32.INFINITY)
+    let high = low.neg()
+    for v in m.vertices[entry.vertices.from..entry.vertices.to] {
+        let at = ig.math.vec2(v.position.x, v.position.z)
+        low = low.min(at)
+        high = high.max(at)
+    }
+    let area: f32 = 0.0
+    for t in entry.indices.from / 3..entry.indices.to / 3 {
+        let i = m.indices[3 * t].to_u64()
+        let j = m.indices[3 * t + 1].to_u64()
+        let k = m.indices[3 * t + 2].to_u64()
+        let v = m.vertices[i]
+        if v.color.w <= 0.0 { continue }
+        if v.is_stroke() {
+            // A stroke by the weight it will be given, not the one it was built with: once a section, from its first
+            // triangle (`GuideMesh.quad`: this section's two sides, then the next's outer).
+            if j == i + 1 { area += m.stretch(i, k - 1, spec, lens) }
+        } else if lens.triangle(v.position, m.vertices[j].position, m.vertices[k].position) is .Some(shown) {
+            area += v.drawn_share() * shown
+        }
+    }
+    MarkEntry { low, high, area: area / lens.aspect, weight: 1.0, opacity: 1.0, ..entry }
+}
+
+/// How much of the picture (in its heights, squared) a stroke covers from one section to the next (each its inner
+/// vertex), drawn as thick as `spec` says.
+priv fn GuideMesh.stretch(m: GuideMesh, from: u64, to: u64, spec: MarkSpec, lens: MarkLens) -> f32 {
+    let v = m.vertices[from]
+    if lens.stroke(v, m.vertices[from + 1]) is .Some((a, thick_a))
+        && lens.stroke(m.vertices[to], m.vertices[to + 1]) is .Some((b, thick_b)) {
+        if !lens.holds(a) && !lens.holds(b) { return 0.0 }
+        let thick = (thick_a.clamp(spec.thinnest, spec.thickest) + thick_b.clamp(spec.thinnest, spec.thickest)) * 0.5
+            * v.params.z
+        let dashes = if v.look == .Dashes { DASH_DRAWN } else { 1.0 }
+        return ig.math.hypot(b.x - a.x, b.y - a.y) * thick * dashes
+    }
+    0.0
+}
+
+/// Draws `entry` as heavy and as opaque as it was weighed, its strokes as thick on the picture as they should be.
+priv fn GuideMesh.apply(mut m: GuideMesh, entry: MarkEntry, spec: MarkSpec, lens: MarkLens) {
+    let drawn = m.vertices.slice_mut(entry.vertices.from, entry.vertices.to)
+    for v in mut drawn { v.color.w *= entry.opacity }
+    if entry.opacity <= 0.0 { return }
+    let at = entry.vertices.from
+    while at + 1 < entry.vertices.to {
+        let a = m.vertices[at]
+        if !a.is_stroke() {
+            at += 1
+            continue
+        }
+        let b = m.vertices[at + 1]
+        a.color = extended(xyz(a.color).scale(spec.glow), a.color.w)
+        b.color = extended(xyz(b.color).scale(spec.glow), b.color.w)
+        if lens.stroke(a, b) is .Some((_, thick)) {
+            let wanted = thick.clamp(spec.thinnest, spec.thickest) * entry.weight * a.params.z
+            let by = (wanted / thick.max(1e-6)).min(WIDEN)
+            let middle = a.position.add(b.position).scale(0.5)
+            let side = b.position.sub(a.position).scale(0.5 * by)
+            a.position = middle.sub(side)
+            b.position = middle.add(side)
+            a.params.x *= by
+            b.params.x *= by
+        }
+        m.vertices[at] = a
+        m.vertices[at + 1] = b
+        at += 2
+    }
+}
+
+/// Of one attack's zones lying inside each other, leaves out all but the one to act on: the soonest; of two landing
+/// together, the wider.
+priv fn merge_marks(mut marks: [MarkEntry]) {
+    for i in 0..marks.len() {
+        for j in 0..marks.len() {
+            let a = marks[i]
+            let b = marks[j]
+            if i == j || a.mark.attack == 0 || a.mark.attack != b.mark.attack || a.opacity <= 0.0 || b.opacity <= 0.0 {
+                continue
+            }
+            // `b` inside `a`, near enough.
+            let slack = 0.1 * (a.high.x - a.low.x).max(a.high.y - a.low.y)
+            let inside = b.low.x >= a.low.x - slack && b.low.y >= a.low.y - slack && b.high.x <= a.high.x + slack
+                && b.high.y <= a.high.y + slack
+            if inside { marks[if b.mark.within < a.mark.within - TOGETHER { i } else { j }].opacity = 0.0 }
+        }
+    }
+}
+
+/// How heavy and how opaque each of `marks` (the most urgent first) is drawn.
+priv fn weigh_marks(mut marks: [MarkEntry], spec: MarkSpec) {
+    if marks.is_empty() { return }
+    let first = marks[0].mark
+    let harm: f32 = 0.0
+    for e in marks { if e.mark.meaning == .Harm && e.opacity > 0.0 { harm = harm.max(e.mark.shown) } }
+    // How far each meaning drawn has come in, in the order they press.
+    let kinds: [Option<(Meaning, f32)>; 5] = [.None; 5]
+    let left = spec.share
+    let leading = true
+    for entry in mut marks {
+        if entry.mark.yields { entry.opacity *= 1.0 - harm }
+        if !(entry.opacity > 0.0) { continue }
+        let mark = entry.mark
+        let slot: u64 = 0
+        while slot < MEANINGS - 1 && kinds[slot] is .Some((meaning, _)) && meaning != mark.meaning { slot += 1 }
+        let come = mark.shown
+        if kinds[slot] is .Some((_, shown)) { come = come.max(shown) }
+        kinds[slot] = .Some((mark.meaning, come))
+        if slot >= spec.kinds {
+            // It gives way as those before it come in.
+            let least: f32 = 1.0
+            for k in 0..std.num.min(spec.kinds, MEANINGS) {
+                if kinds[k] is .Some((_, shown)) { least = least.min(shown) }
+            }
+            entry.opacity *= 1.0 - least
+        }
+        let leads = leading || first.meaning == .Harm && mark.meaning == .Harm && mark.within <= first.within + spec.together
+        leading = false
+        // Full weight is a warning's alone.
+        if !leads || mark.meaning > .Threat { entry.weight = spec.quiet_weight }
+        if !leads { entry.opacity *= spec.quiet_opacity }
+        // Within what is left of the picture's share: thinner, then not at all.
+        let asks = entry.area * entry.weight
+        if asks > left {
+            let thinner = left.max(0.0) / asks
+            if entry.weight * thinner < THINNEST && !leads {
+                entry.opacity = 0.0
+                continue
+            }
+            entry.weight = (entry.weight * thinner).max(THINNEST)
+        }
+        if entry.opacity > 0.01 { left -= entry.area * entry.weight } else { entry.opacity = 0.0 }
+    }
+}
+
+@inline
+priv fn GuideVertex.is_stroke(v: GuideVertex) -> bool { v.look == .Stroke || v.look == .Dashes }
+
+/// The share of a triangle's face its look (no stroke's) draws, near enough to weigh it by.
+priv fn GuideVertex.drawn_share(v: GuideVertex) -> f32 {
+    if v.look == .Disc && v.params.y <= 0.0 {
+        // A square holding a ring's rim alone.
+        let inner = 1.0 - v.params.x.min(1.0)
+        std.f32.PI * 0.25 * (1.0 - inner * inner)
+    } else if v.look == .Glyph { 0.4 } else { 1.0 }
+}
+
+/// Where points lie on the picture, in its heights from its middle.
+@derive(Copy)
+struct MarkLens {
+    eye: ig.math.Vec3
+    forward: ig.math.Vec3
+    right: ig.math.Vec3
+    up: ig.math.Vec3
+    /// Picture heights to a metre, a metre from the eye.
+    scale: f32
+    aspect: f32
+}
+
+/// None if it looks nowhere, or straight up or down.
+fn MarkLens.of(view: MarkView) -> Option<MarkLens> {
+    let forward = view.forward.normalize_or_zero()
+    let right = forward.cross(ig.math.Vec3.UP).normalize_or_zero()
+    if !(right.length_squared() > 0.5 && view.fov_y > 0.0 && view.aspect > 0.0) { return .None }
+    let scale = 0.5 / ig.math.tan(0.5 * view.fov_y)
+    .Some(.{ eye: view.eye, forward, right, up: right.cross(forward), scale, aspect: view.aspect })
+}
+
+@inline
+priv fn MarkLens.at(l: MarkLens, p: ig.math.Vec3) -> Option<ig.math.Vec2> {
+    let d = p.sub(l.eye)
+    let depth = d.dot(l.forward)
+    if !(depth > MARK_NEAR) { return .None }
+    .Some(.{ x: d.dot(l.right) / depth * l.scale, y: d.dot(l.up) / depth * l.scale })
+}
+
+priv fn MarkLens.holds(l: MarkLens, at: ig.math.Vec2) -> bool { at.x.abs() <= 0.5 * l.aspect && at.y.abs() <= 0.5 }
+
+/// How much of the picture a triangle covers, if any corner of it is on the picture and none is behind the eye.
+fn MarkLens.triangle(l: MarkLens, p: ig.math.Vec3, q: ig.math.Vec3, r: ig.math.Vec3) -> Option<f32> {
+    if l.at(p) is .Some(a) && l.at(q) is .Some(b) && l.at(r) is .Some(c) {
+        if !l.holds(a) && !l.holds(b) && !l.holds(c) { return .None }
+        return .Some(0.5 * ((b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)).abs())
+    }
+    .None
+}
+
+/// Where a stroke's section (its two sides) lies on the picture, and how thick the stroke is there, across the way it
+/// runs.
+fn MarkLens.stroke(l: MarkLens, a: GuideVertex, b: GuideVertex) -> Option<(ig.math.Vec2, f32)> {
+    let middle = a.position.add(b.position).scale(0.5)
+    let side = b.position.sub(a.position).scale(0.5)
+    // It runs across its sides, level.
+    let along = ig.math.vec3(side.z, 0.0, -side.x).normalize_or_zero().scale(0.05)
+    if l.at(middle) is .Some(at) && l.at(middle.add(side)) is .Some(beside) && l.at(middle.add(along)) is .Some(on) {
+        let run = ig.math.vec2(on.x - at.x, on.y - at.y)
+        let across = ig.math.vec2(beside.x - at.x, beside.y - at.y)
+        let long = ig.math.hypot(run.x, run.y).max(1e-6)
+        return .Some((at, 2.0 * (run.x * across.y - run.y * across.x).abs() / long))
+    }
+    .None
+}

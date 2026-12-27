@@ -12,6 +12,9 @@ crate=$(cd "$1/crates/render" && pwd)
 [ ! -e "$crate/src/scene.rs" ] || { echo "it records already" >&2; exit 1; }
 
 cp "$here/oracle/render/src/probe/scene.rs" "$crate/src/scene.rs"
+# What the trails keep to themselves.
+cp "$here/oracle/render/src/inside/trails.rs" "$crate/src/trails/oracle.rs"
+echo 'pub(crate) mod oracle;' >> "$crate/src/trails.rs"
 sed -i '0,/^mod /s//mod scene;\nmod /' "$crate/src/lib.rs"
 perl -0pi -e 's|(\npub struct Renderer \{\n)|$1    tape: crate::scene::Tape,\n|; s|(let renderer = Renderer \{\n)|$1            tape: crate::scene::Tape::new(),\n|' "$crate/src/lib.rs"
 sed -i '0,/^\[dependencies\]$/s//[dependencies]\nserde_json = { workspace = true }/; s/^\[features\]$/[features]\ndefault = ["serde"]/' "$crate/Cargo.toml"

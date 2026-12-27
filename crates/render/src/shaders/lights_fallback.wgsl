@@ -96,3 +96,8 @@ fn point_gathered(world: vec3<f32>) -> Gathered {
         (g.way + given.way * share) / max(total + given_total * share, 1e-6),
     );
 }
+
+// As `point_gathered`, on a surface facing `n`: this tier's lights cast no shadows.
+fn point_gathered_on(world: vec3<f32>, n: vec3<f32>) -> Gathered {
+    return point_gathered(world);
+}

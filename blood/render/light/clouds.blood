@@ -3,18 +3,21 @@
 ///
 /// Each frame marches one pixel of every 2×2 of the half picture and takes the rest from the last, reprojected; over
 /// `CLOUD_CYCLE` frames every pixel is marched once. Where the last picture says nothing of this one (a cut, a jump,
-/// other clouds, lightning) all of it is marched. A still never uses it.
+/// other clouds) all of it is marched. Weather that changes gradually takes the last picture over in this frame's light
+/// (`CloudSchedule.gain`), and lightning is put over the clouds as they are drawn. A still never uses it.
 namespace ig.render
 
 /// The order the pixels of a 2×2 are marched in.
 priv const CLOUD_ORDER: [u32; 4] = [0, 3, 1, 2]
 priv const CLOUD_CYCLE: u32 = 4
-/// What makes a frame another picture: a turn of the camera (radians), a step (metres), cover, a turn of the sun
-/// (radians).
+/// What makes a frame another picture: a turn of the camera (radians), a step (metres), cover (well above what weather
+/// changes it by from frame to frame), a turn of the sun (radians).
 priv const CUT_TURN: f32 = 0.35
 priv const CUT_STEP: f32 = 4.0
-priv const CUT_COVER: f32 = 0.02
+priv const CUT_COVER: f32 = 0.15
 priv const CUT_SUN: f32 = 0.02
+/// What drift from one frame to the next softens the picture entirely: of the cover, of the light's share.
+const DRIFTS: ig.math.Vec2 = ig.math.Vec2 { x: 0.002, y: 0.015 }
 
 /// What a picture of the clouds was drawn for.
 @derive(Copy, Eq)
@@ -25,7 +28,8 @@ pub struct CloudsSeen {
     /// `SceneUniform.clouds`.
     clouds: ig.math.Vec4
     sun: ig.math.Vec3
-    flash: f32
+    /// The steady light on them, the sun's and the sky's: no lightning.
+    light: ig.math.Vec3
 }
 
 /// Whether `next` can take nothing over from `s`.
@@ -34,7 +38,22 @@ pub fn CloudsSeen.cut(s: CloudsSeen, next: CloudsSeen) -> bool {
         || next.eye.sub(s.eye).length_squared() > CUT_STEP * CUT_STEP
         || s.clouds.y != next.clouds.y || s.clouds.z != next.clouds.z
         || (s.clouds.x - next.clouds.x).abs() > CUT_COVER || s.sun.dot(next.sun) < ig.math.cos(CUT_SUN)
-        || s.flash != next.flash
+}
+
+/// What the light on `next`'s clouds is of that on those of `s`, a channel each.
+pub fn CloudsSeen.gain_to(s: CloudsSeen, next: CloudsSeen) -> ig.math.Vec3 {
+    ig.math.vec3(gained(s.light.x, next.light.x), gained(s.light.y, next.light.y), gained(s.light.z, next.light.z))
+}
+
+priv fn gained(from: f32, to: f32) -> f32 { (to.max(1e-4) / from.max(1e-4)).clamp(0.5, 2.0) }
+
+/// How soft the picture of `next` is, 0..1, carried over from that of `s`, whose own was `softness`, by `gain`: wholly while
+/// the cover or the light drifts, so that pixels marched in turn blend instead of checkering, and sharp again once it held
+/// still for a cycle.
+priv fn softened(s: CloudsSeen, next: CloudsSeen, gain: ig.math.Vec3, softness: f32) -> f32 {
+    let lit = (gain.x - 1.0).abs().max((gain.y - 1.0).abs()).max((gain.z - 1.0).abs())
+    let drift = ((next.clouds.x - s.clouds.x).abs() / DRIFTS.x).max(lit / DRIFTS.y).clamp(0.0, 1.0)
+    drift.max(softness - 1.0 / CLOUD_CYCLE.to_f32())
 }
 
 /// `Reuse` in clouds_reuse.wgsl.
@@ -45,6 +64,8 @@ priv struct CloudSchedule {
     schedule: ig.math.Vec4 = ig.math.Vec4 {}
     /// The half picture's size, then 1 / it.
     size: ig.math.Vec4 = ig.math.Vec4 {}
+    /// What the last picture's light is multiplied by to be this one's; how soft it is drawn, 0..1.
+    gain: ig.math.Vec4 = ig.math.Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 0.0 }
 }
 
 pub struct CloudPicture {
@@ -57,11 +78,13 @@ pub struct CloudPicture {
     priv frame: u32 = 0
     /// How many frames of the same view it takes until every pixel was marched for it.
     priv stale: u32 = 0
+    /// How soft the last picture was drawn (`softened`).
+    priv softness: f32 = 0.0
     priv held: Held = Held {}
 }
 
 @derive(Copy)
-pub struct CloudWork { into: u64, all: bool, priv seen: CloudsSeen }
+pub struct CloudWork { into: u64, all: bool, priv seen: CloudsSeen, priv softness: f32 }
 
 @derive(Copy)
 priv struct CloudTargets {
@@ -82,7 +105,7 @@ pub fn CloudPicture.new(mut core: Core) -> CloudPicture {
 pub fn CloudPicture.resize(mut c: CloudPicture, mut core: Core, size: Size) {
     c.held.release(mut core)
     c.targets = .None
-    c.last = .None
+    c.forget()
     c.work = .None
     c.written = 1
     if !core.is_high() || !core.switches.cloud_reuse { return }
@@ -103,7 +126,10 @@ pub fn CloudPicture.resize(mut c: CloudPicture, mut core: Core, size: Size) {
 }
 
 /// Nothing of the last picture is taken over: other things are in the sky.
-pub fn CloudPicture.forget(mut c: CloudPicture) { c.last = .None }
+pub fn CloudPicture.forget(mut c: CloudPicture) {
+    c.last = .None
+    c.softness = 0.0
+}
 
 /// Decides what is drawn of the clouds for `seen`. A `still` marches its own, and leaves what is kept as it was.
 pub fn CloudPicture.prepare(mut c: CloudPicture, mut core: Core, seen: CloudsSeen, still: bool) {
@@ -112,7 +138,7 @@ pub fn CloudPicture.prepare(mut c: CloudPicture, mut core: Core, seen: CloudsSee
     if still { return }
     let compiled = core.has(.CloudMarch) && core.has(.Clouds) && core.has(.SkyReused)
     if !compiled || seen.clouds.x <= 0.0 {
-        c.last = .None
+        c.forget()
         return
     }
     let block = CloudSchedule {}
@@ -124,6 +150,10 @@ pub fn CloudPicture.prepare(mut c: CloudPicture, mut core: Core, seen: CloudsSee
         // A camera that has not moved takes each texel as it is: projected back, a texel's centre lands on itself
         // only to within rounding, and sampled again frame after frame it would drift.
         held = last.view_proj == seen.view_proj
+        if !all {
+            let gain = last.gain_to(seen)
+            block.gain = extended(gain, softened(last, seen, gain, c.softness))
+        }
     }
     let phase = CLOUD_ORDER[(c.frame % CLOUD_CYCLE).to_u64()]
     block.schedule = vec4(phase.to_f32(), if all { 1.0 } else { 0.0 }, if held { 1.0 } else { 0.0 }, 0.0)
@@ -131,7 +161,7 @@ pub fn CloudPicture.prepare(mut c: CloudPicture, mut core: Core, seen: CloudsSee
     let height = targets.size.height.to_f32()
     block.size = vec4(width, height, 1.0 / width, 1.0 / height)
     c.schedule.write(mut core, 0, block)
-    c.work = .Some(CloudWork { into: 1 - c.written, all, seen })
+    c.work = .Some(CloudWork { into: 1 - c.written, all, seen, softness: block.gain.w })
 }
 
 /// Whether the clouds drawn last are what drawing them again would show, if nothing changed.
@@ -153,6 +183,7 @@ pub fn CloudPicture.encode(
     c.stale = if work.all { 0 } else if c.last != .Some(work.seen) { CLOUD_CYCLE - 1 } else { c.stale.saturating_sub(1) }
     c.written = work.into
     c.last = .Some(work.seen)
+    c.softness = work.softness
     c.frame = c.frame.wrapping_add(1)
 }
 

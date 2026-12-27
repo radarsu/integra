@@ -103,6 +103,9 @@ pub const SHOULDER: f32 = 0.65;
 /// ...at most: with the camera close behind the figure, no further than puts it this share of the
 /// way from the picture's middle to its edge.
 const SHOULDER_IN_PICTURE: f32 = 0.45;
+/// The furthest to the side of the picture (a share of the way from its middle to its edge) the figure's
+/// middle may be, the boom cut short.
+const ASIDE_IN_PICTURE: f32 = 0.75;
 /// The lowest the look point comes, over the figure's centre: its shoulders (looking down in a
 /// room whose ceiling leaves the boom no room to rise).
 pub const LOWEST_LOOK_HEIGHT: f32 = 0.45;
@@ -613,6 +616,10 @@ pub struct Rig {
     /// its length), per second.
     motion: Vec3,
     turning: Vec3,
+    /// How the look point moves about the figure, level, per second: across to its other shoulder, or round
+    /// with the view; and where it was last frame.
+    sliding: Vec3,
+    last_aside: Vec3,
     /// The way the figure stood last frame (zero before the first: upright).
     up: Vec3,
     /// Whether the figure was left out last frame.
@@ -733,6 +740,13 @@ impl Rig {
             };
             next.turning = self.turning.lerp(turning, k);
             next.last_boom = offset;
+            let aside = (ideal_target - focus).horizontal();
+            let sliding = match step.filter(|&dt| dt > 1e-4) {
+                Some(dt) => (aside - self.last_aside) * (1.0 / dt),
+                None => Vec3::ZERO,
+            };
+            next.sliding = self.sliding.lerp(sliding, k);
+            next.last_aside = aside;
         }
         let side = if next.side == 0.0 { 1.0 } else { next.side };
 
@@ -1049,12 +1063,22 @@ impl Rig {
                 } else {
                     f32::INFINITY
                 };
+                // Nor does it go on through what stands in its way: beside a pillar it runs into the look
+                // point would, off to its side, and its head be hidden there.
+                let level = moving.horizontal();
+                let far = level.length() * GLIDE_AHEAD[GLIDE_AHEAD.len() - 1];
+                let stops = if far > 0.02 {
+                    space.sweep(focus, level.normalize_or_zero(), far, r, true) / level.length()
+                } else {
+                    f32::INFINITY
+                };
                 let predicted = |ahead: f32| {
-                    let mut going = moving * ahead;
-                    going.y = going.y.max(-lands);
-                    let reach = going.length();
+                    let going = level * ahead.min(stops) + Vec3::UP * (moving.y * ahead).max(-lands);
+                    // The look point goes with it, and on to the side it is sliding to.
+                    let slid = going + next.sliding * BOOM_AHEAD;
+                    let reach = slid.length();
                     let soon = if reach > 0.02 {
-                        let way = going * (1.0 / reach);
+                        let way = slid * (1.0 / reach);
                         goal_pivot + way * space.sweep(goal_pivot, way, reach, r, false)
                     } else {
                         goal_pivot
@@ -1063,7 +1087,7 @@ impl Rig {
                         return goal_free;
                     }
                     // The figure's head goes with it: what the camera must see then.
-                    let head = sight + (soon - goal_pivot);
+                    let head = sight + going;
                     let turned = offset + next.turning * BOOM_AHEAD;
                     let reach = turned.length();
                     if reach > 1e-3 {
@@ -1122,6 +1146,28 @@ impl Rig {
                 next.duck.value += down;
                 free = boom(space, pivot, back, length, r, sight);
                 limited = limited.min(free);
+            }
+        }
+        // ...and out to the side only as far as leaves it in the picture there: an open-air camera that
+        // stands well aside of the figure (`duel`), its boom cut short.
+        if step.is_some() && up.y > 0.5 {
+            let aside = |pivot: Vec3, reach: f32| {
+                let depth = reach - (focus - pivot).dot(back);
+                (pivot - focus).dot(right).abs() / lens.half_width(depth.max(0.05))
+            };
+            let off = (pivot - focus).dot(right);
+            let shown = aside(pivot, limited);
+            if shown > ASIDE_IN_PICTURE {
+                let over = right * -off.signum();
+                let by = off.abs() * (1.0 - ASIDE_IN_PICTURE / shown);
+                let nearer = pivot + over * space.sweep(pivot, over, by, r, true);
+                let there = boom(space, nearer, back, length, r, sight);
+                // Not where that is behind what cut the boom short, which would only be shorter still.
+                if aside(nearer, limited.min(there)) < shown {
+                    pivot = nearer;
+                    free = there;
+                    limited = limited.min(free);
+                }
             }
         }
         let mut reach = limited;
@@ -1241,7 +1287,14 @@ fn off_nearest(space: &impl Surroundings, eye: Vec3, ways: &[[f32; 3]], radius: 
 /// solid, never ending inside a thin thing (in front of it instead), and near enough to see
 /// `sight` (the figure's head) past everything but thin things: a wall lower than the look point
 /// but higher than its head hides the figure, though the look point is in plain view.
-fn boom(space: &impl Surroundings, pivot: Vec3, back: Vec3, length: f32, radius: f32, sight: Vec3) -> f32 {
+pub(crate) fn boom(
+    space: &(impl Surroundings + ?Sized),
+    pivot: Vec3,
+    back: Vec3,
+    length: f32,
+    radius: f32,
+    sight: Vec3,
+) -> f32 {
     let mut free = space.sweep(pivot, back, length, radius, false);
     let spans = space.thin_along(pivot, back, free, radius);
     // Farthest first: stepping in front of one can only bring the eye into one nearer.
@@ -1672,5 +1725,44 @@ mod tests {
         let eye = Vec3::new(0.0, 1.2, 0.4);
         assert!(FIGURE.coverage(eye, focus + Vec3::new(0.0, 0.2, 0.0), &LENS, focus, up) > FILLED.0);
         assert_eq!(FIGURE.coverage(Vec3::new(0.0, 1.0, 50.0), focus, &LENS, focus, up), 0.0);
+    }
+
+    #[test]
+    fn its_boom_cut_short_beside_a_pillar_the_figure_stays_in_the_picture() {
+        // An open-air camera a stride aside of the figure, a pillar behind it that leaves the boom next to
+        // nothing: the look point comes back towards the figure rather than leave it out at the side.
+        let focus = Vec3::new(0.0, 0.9, 0.0);
+        let aim = Vec3::new(0.0, 0.0, -1.0);
+        let target = focus + Vec3::new(0.8, 0.9, 0.0);
+        for z in [0.7f32, 0.9, 1.2, 1.6] {
+            let space = Walls(vec![Aabb { min: Vec3::new(0.5, 0.0, z), max: Vec3::new(1.7, 5.0, z + 1.2) }]);
+            let placed = settled(&space, focus, (target - aim * 3.4, target));
+            let to = focus + Vec3::UP * FIGURE.sight - placed.eye;
+            let side = to.x.abs() / LENS.half_width(to.dot(aim).max(0.05));
+            assert!(placed.hide_body || side < 0.9, "{z} m behind it: {side} of the way to the side, {placed:?}");
+            assert!(!space.blocked(placed.eye, LENS.clearance() * 0.9), "{placed:?}");
+        }
+    }
+
+    #[test]
+    fn sliding_to_its_other_shoulder_the_boom_is_not_drawn_in_for_the_one_it_leaves() {
+        // Running to its right past a pillar behind it, the look point on its way to the figure's left: what
+        // would be behind its right shoulder by then is behind nobody's.
+        let pillar = Aabb { min: Vec3::new(1.2, 0.0, -3.8), max: Vec3::new(2.4, 5.0, -2.6) };
+        let space = Walls(vec![pillar]);
+        let aim = Vec3::new(-1.0, 0.0, 0.0);
+        let shortest = |slides: bool| {
+            let mut rig = Rig::default();
+            (0..40).fold(f32::MAX, |least, k| {
+                let run = (k as f32 - 10.0).clamp(0.0, 16.0) / 60.0;
+                let focus = Vec3::new(0.0, 0.9, -6.0 * run);
+                let aside = if slides { (0.7 - 6.0 * run).max(-0.7) } else { 0.7 };
+                let target = focus + Vec3::new(0.0, 0.9, -aside);
+                let placed = rig.update(1.0 / 60.0, &space, focus, Vec3::UP, (target - aim * 2.8, target), &LENS);
+                least.min((placed.eye - placed.target).length())
+            })
+        };
+        assert!(shortest(true) > 2.7, "{} m", shortest(true));
+        assert!(shortest(false) < 2.0, "and staying, it is drawn in: {} m", shortest(false));
     }
 }

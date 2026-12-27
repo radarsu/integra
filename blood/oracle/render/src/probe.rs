@@ -13,6 +13,7 @@ mod meshes;
 mod overlays;
 mod packed;
 mod sort;
+mod trails;
 mod triangle;
 mod uniforms;
 mod vfx;
@@ -76,6 +77,8 @@ pub fn run(args: &[String]) {
         "uniforms" => uniforms::run(),
         "triangle" => triangle::run(directory),
         "vfx" => vfx::run(directory),
+        "trails" => trails::run(directory),
+        "guides" => overlays::on_the_ground(directory),
         "light" => light::run(directory),
         "light-frames" => light::frames::run(directory),
         "light-bench" => light::bench(),
@@ -91,7 +94,7 @@ pub fn run(args: &[String]) {
         "whole-golden" => whole::golden(&args[1], &args[2]),
         "whole-trim" => whole::trim(&args[1], args[2].parse().unwrap(), &args[3]),
         "whole-cost" => args[2..].iter().for_each(|mode| whole::cost(&args[1], mode)),
-        _ => eprintln!("wgsl | math | packed | sort | cull | uniforms | light <dir> | light-frames <dir> | light-bench | triangle <dir> | vfx <dir> | effects <dir> | overlays | bench | cost | meshes | mesh-pictures <dir> [name] | mesh-bench | whole <scene> <mode> <out> | whole-compare <a> <b> [sheet.png] | whole-golden <scene> <out> | whole-trim <scene> <frames> <out> | whole-cost <scene> <mode>..."),
+        _ => eprintln!("wgsl | math | packed | sort | cull | uniforms | light <dir> | light-frames <dir> | light-bench | triangle <dir> | vfx <dir> | trails <dir> | guides <dir> | effects <dir> | overlays | bench | cost | meshes | mesh-pictures <dir> [name] | mesh-bench | whole <scene> <mode> <out> | whole-compare <a> <b> [sheet.png] | whole-golden <scene> <out> | whole-trim <scene> <frames> <out> | whole-cost <scene> <mode>..."),
     }
 }
 

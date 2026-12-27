@@ -1218,6 +1218,9 @@ fn lint_is_silent_on_a_sound_effect_and_names_each_mistake_where_it_is_made() {
     assert_eq!(alone(&lamp("[60, 0]", "[0.3, 0.4, 1]")), [("flood", "it".to_string())]);
     assert_eq!(alone(&lamp("[4, 0]", "[0.3, 0.4, 1]")), [], "it reaches a few metres");
     assert_eq!(alone(&lamp("[60, 0]", "[0.9, 0.95, 1]")), [], "near white");
+    let arc = |more: &str| bolt(&format!(r#""speed": 12, "color": [0.3, 0.4, 1], "light": [60, 30]{more}"#)).replace(r#""width": 0.5"#, r#""width": 0.1"#);
+    assert_eq!(alone(&arc("")), [("flood", "it".to_string())], "a crackle that lights the whole place blue as long as it goes on");
+    assert_eq!(alone(&arc(r#", "strikes": 2"#)), [], "two strokes are gone in a few frames");
     // Fire with no light of its own is noted, not warned of: it may play with one that has.
     let unlit = SOUND.replace(r#""name": "light", "role": "gameplay", "kind": "light""#, r#""name": "light", "role": "gameplay", "kind": "light", "start": 5"#);
     assert!(parse_effects(&[("effect", &unlit)]).is_err(), "a layer starting after the end is an error, not a finding");
