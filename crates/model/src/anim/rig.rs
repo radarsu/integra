@@ -26,7 +26,10 @@
 //!
 //! - **Chains** are runs of bones a posture turns directly: each bone's turn is in model space, or,
 //!   with `from`, relative to that bone's posed turn, each after the one before (a tail bends from
-//!   the hips, its tip from the tail; a jaw opens from the head).
+//!   the hips, its tip from the tail; a jaw opens from the head). A model that rests bent (a great
+//!   ape modelled as it stands, on its knuckles) says so in `rest`: the turns, as a posture would
+//!   write them (Euler degrees), its bones already have at rest. Postures then mean the same body
+//!   whichever way it was modelled: a turn of nothing holds its trunk upright.
 //! - **Limbs** reach their `end` joint for a target by two-bone IK, bending towards a pole (in model
 //!   space, or in the frame of the bone `pole` names); a limb of three bones (a hind leg's thigh,
 //!   shin and metatarsus) reaches its middle joint for the target less the posture's line of the
@@ -43,7 +46,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::math::V3;
+use super::posture::euler;
+use crate::math::{Quat, V3};
 use crate::recipe::Skeleton;
 
 /// The most bones the chains of one rig may hold together, and the most limbs: a posture's
@@ -82,6 +86,9 @@ pub struct ChainSpec {
     /// The bone the chain bends from (none: its turns are model space).
     #[serde(default)]
     pub from: Option<String>,
+    /// The turns its bones have at rest (Euler degrees; none, or fewer than its bones: no turn).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rest: Vec<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -174,6 +181,9 @@ pub struct Rig {
     pub parents: Vec<Option<usize>>,
     /// Every joint at rest (model space, metres).
     pub rest: Vec<V3>,
+    /// How each bone is turned at rest (model space), as its chain's `rest` says or as its parent is:
+    /// the frame its postures and its girdles' and poles' directions are in.
+    pub stands: Vec<Quat>,
     pub root: usize,
     /// Postures are scaled by this.
     pub scale: f32,
@@ -190,6 +200,8 @@ pub struct Chain {
     pub bones: Vec<Option<usize>>,
     pub from: Option<usize>,
     pub first: usize,
+    /// Its bones' turns at rest, as a posture has them.
+    pub rest: Vec<Quat>,
 }
 
 #[derive(Clone, Debug)]
@@ -239,7 +251,11 @@ impl Rig {
         for (name, chain) in &spec.chains {
             let bones: Vec<Option<usize>> = chain.bones.iter().map(|b| find(b)).collect();
             let from = chain.from.as_deref().and_then(&mut find);
-            chains.push(Chain { name: name.clone(), first, from, bones });
+            if chain.rest.len() > bones.len() {
+                return Err(format!("chain `{name}`: {} turns at rest for {} bones", chain.rest.len(), bones.len()));
+            }
+            let rest = (0..bones.len()).map(|k| chain.rest.get(k).map_or(Quat::IDENTITY, |t| euler(*t))).collect();
+            chains.push(Chain { name: name.clone(), first, from, bones, rest });
             first += chain.bones.len();
         }
         let mut limbs = Vec::new();
@@ -278,8 +294,10 @@ impl Rig {
         if limbs.len() > MAX_LIMBS {
             return Err(format!("{} limbs, more than {MAX_LIMBS}", limbs.len()));
         }
+        let parents: Vec<Option<usize>> = skeleton.bones.iter().map(|b| b.parent).collect();
         Ok(Rig {
-            parents: skeleton.bones.iter().map(|b| b.parent).collect(),
+            stands: stands(&parents, &chains),
+            parents,
             rest,
             root: root.expect("missing bones are reported"),
             scale: scale.expect("missing bones are reported"),
@@ -315,6 +333,23 @@ impl Rig {
     pub fn rest_at(&self, bone: usize) -> V3 {
         self.rest[bone] * (1.0 / self.scale)
     }
+}
+
+/// How each bone is turned at rest: a chain's as it says (from the bone it bends from), any other's as
+/// its parent's. Parents come before their children in a skeleton.
+fn stands(parents: &[Option<usize>], chains: &[Chain]) -> Vec<Quat> {
+    let mut stands: Vec<Quat> = Vec::with_capacity(parents.len());
+    for (i, parent) in parents.iter().enumerate() {
+        let chained = chains.iter().find_map(|c| c.bones.iter().position(|b| *b == Some(i)).map(|k| (c, k)));
+        stands.push(match chained {
+            Some((chain, k)) => match chain.from {
+                None => chain.rest[k],
+                Some(from) => chain.rest[..=k].iter().fold(stands[from], |turn, t| turn * *t).normalize(),
+            },
+            None => parent.map_or(Quat::IDENTITY, |p| stands[p]),
+        });
+    }
+    stands
 }
 
 #[cfg(test)]

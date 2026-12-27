@@ -327,7 +327,11 @@ impl Rig {
 /// [`Rig`], the same bones bound by direction.
 pub fn profile() -> super::rig::RigSpec {
     use super::rig::{ChainSpec, LimbSpec, SwingSpec};
-    let chain = |bones: &[&str]| ChainSpec { bones: bones.iter().map(|b| b.to_string()).collect(), from: None };
+    let chain = |bones: &[&str]| ChainSpec {
+        bones: bones.iter().map(|b| b.to_string()).collect(),
+        from: None,
+        rest: Vec::new(),
+    };
     let limb = |girdle: Option<&str>, bones: [&str; 2], end: &str, digits: &str, side: f32, aim: bool| LimbSpec {
         girdle: girdle.map(str::to_owned),
         bones: bones.iter().map(|b| b.to_string()).collect(),
@@ -345,7 +349,14 @@ pub fn profile() -> super::rig::RigSpec {
         let n = |b: &str| format!("{b}.{s}");
         spec.limbs.insert(
             n("arm"),
-            limb(Some(&format!("{}?", n("shoulder"))), [&n("upper_arm"), &n("forearm")], &n("hand"), &n("fingers"), side, true),
+            limb(
+                Some(&format!("{}?", n("shoulder"))),
+                [&n("upper_arm"), &n("forearm")],
+                &n("hand"),
+                &n("fingers"),
+                side,
+                true,
+            ),
         );
         spec.limbs.insert(n("leg"), limb(None, [&n("thigh"), &n("shin")], &n("foot"), &n("toe"), side, false));
     }

@@ -125,15 +125,21 @@ impl Posture {
             let line = (end - root).normalize_or(V3::new(0.0, -1.0, 0.0));
             let off = (mid - root) - line * (mid - root).dot(line);
             reach.at = rig.rest_at(limb.end);
-            reach.pole = off.normalize_or(V3::Z);
+            // In the frame of the bone it is given in, as that is turned at rest.
+            let frame = limb.pole.map_or(Quat::IDENTITY, |b| rig.stands[b]);
+            reach.pole = frame.conjugate().rotate(off.normalize_or(V3::Z));
             let last = *limb.bones.last().expect("a limb has bones");
             reach.meta = (end - rig.rest[last]).normalize_or(V3::new(0.0, -1.0, 0.0));
             reach.aim = reach.meta;
         }
         let root = rig.rest_at(rig.root);
+        let mut turns = [Quat::IDENTITY; MAX_TURNS];
+        for chain in &rig.chains {
+            turns[chain.first..chain.first + chain.rest.len()].copy_from_slice(&chain.rest);
+        }
         Posture {
             root,
-            turns: [Quat::IDENTITY; MAX_TURNS],
+            turns,
             reaches,
             over: Quat::IDENTITY,
             settle: root,
@@ -245,7 +251,8 @@ impl Solver {
                 None => {
                     for (k, bone) in chain.bones.iter().enumerate() {
                         if let Some(b) = bone {
-                            self.model[*b] = Some(posture.turns[chain.first + k].normalize());
+                            let turn = posture.turns[chain.first + k] * rig.stands[*b].conjugate();
+                            self.model[*b] = Some(turn.normalize());
                         }
                     }
                 }
@@ -260,11 +267,12 @@ impl Solver {
                 .position(|&c| !waiting(rig.chains[c].from.expect("pending chains bend from a bone"), &pending))
                 .unwrap_or(0);
             let chain = &rig.chains[pending.remove(ready)];
-            let mut turn = self.inherited(rig, chain.from.expect("pending chains bend from a bone"));
+            let from = chain.from.expect("pending chains bend from a bone");
+            let mut turn = self.inherited(rig, from) * rig.stands[from];
             for (k, bone) in chain.bones.iter().enumerate() {
                 turn = turn * posture.turns[chain.first + k];
                 if let Some(b) = bone {
-                    self.model[*b] = Some(turn.normalize());
+                    self.model[*b] = Some((turn * rig.stands[*b].conjugate()).normalize());
                 }
             }
         }
@@ -278,10 +286,12 @@ impl Solver {
             let upper = limb.bones[0];
             let (base, root) = match limb.girdle {
                 Some(girdle) => {
-                    let parent = rig.parents[girdle].map_or(Quat::IDENTITY, |p| self.world[p]);
+                    // Its parent's own frame, however that was turned at rest.
+                    let stood = rig.stands[girdle];
+                    let parent = rig.parents[girdle].map_or(Quat::IDENTITY, |p| self.world[p]) * stood;
                     let from = self.at[girdle];
                     let rel = parent.conjugate().rotate(target - from);
-                    let rest = rig.rest[limb.end] - rig.rest[girdle];
+                    let rest = stood.conjugate().rotate(rig.rest[limb.end] - rig.rest[girdle]);
                     let angle = |follow: &Option<super::rig::Follow>| match follow {
                         Some(f) => {
                             let along = f.from.of(rel) - if f.rest { f.from.of(rest) } else { 0.0 };
@@ -295,14 +305,15 @@ impl Solver {
                     let collar = parent
                         * Quat::from_rotation_y(yaw.to_radians())
                         * Quat::from_rotation_z(roll.to_radians())
-                        * Quat::from_rotation_x(pitch.to_radians());
+                        * Quat::from_rotation_x(pitch.to_radians())
+                        * stood.conjugate();
                     self.model[girdle] = Some(collar.normalize());
                     (collar, from + collar.rotate(rig.rest[upper] - rig.rest[girdle]))
                 }
                 None => (rig.parents[upper].map_or(Quat::IDENTITY, |p| self.world[p]), self.at[upper]),
             };
             let pole = match limb.pole {
-                Some(frame) => self.world[frame].rotate(reach.pole),
+                Some(frame) => (self.world[frame] * rig.stands[frame]).rotate(reach.pole),
                 None => reach.pole,
             };
             let three = limb.bones.len() == 3;
@@ -682,6 +693,66 @@ mod tests {
                 skeleton.bones[i].name,
                 joint.translation
             );
+        }
+    }
+
+    /// The beast modelled as another posture bends it (its trunk pitched, its neck up, its tail out)
+    /// is posed like the one modelled straight: `rest` says how it was modelled, and every joint
+    /// lands where the straight one's does, its girdles swung as far.
+    #[test]
+    fn a_body_modelled_bent_is_posed_as_one_modelled_straight() {
+        // (Girdles swung by where a limb reaches, not by how far that is from where it rests, which differs.)
+        let spec =
+            BEAST.replace(r#""rest": true, "#, "").replace(r#""scale": { "joint": "chest", "height": 0.78 },"#, "");
+        let straight = Rig::parse(&spec, &beast()).unwrap();
+        let skeleton = beast();
+        let bend = |p: &mut Posture, trunk: [f32; 3], neck: [f32; 2], tail: f32| {
+            for (k, x) in trunk.iter().enumerate() {
+                p.turns[straight.turn("trunk", k).unwrap()] = euler([*x, 0.0, 0.0]);
+            }
+            for (k, x) in neck.iter().enumerate() {
+                p.turns[straight.turn("neck", k).unwrap()] = euler([*x, 0.0, 0.0]);
+            }
+            p.turns[straight.turn("tail", 0).unwrap()] = euler([tail, 0.0, 0.0]);
+        };
+        // Bent, its limbs hanging as they do at rest; its joints as they then are, a skeleton of its own.
+        let mut modelled = Posture::rest(&straight);
+        bend(&mut modelled, [30.0, 42.0, 50.0], [20.0, -10.0], 15.0);
+        modelled.reaches.iter_mut().for_each(|r| r.swing = 0.0);
+        let mut pose = Pose::rest(&skeleton);
+        Solver::default().solve(&straight, &modelled, &mut pose);
+        let mut bent = skeleton.clone();
+        for (bone, joint) in bent.bones.iter_mut().zip(pose.bone_transforms(&skeleton)) {
+            bone.at = joint.translation;
+        }
+        let json = spec
+            .replace(
+                r#""bones": ["hips", "spine", "chest"]"#,
+                r#""bones": ["hips", "spine", "chest"], "rest": [[30, 0, 0], [42, 0, 0], [50, 0, 0]]"#,
+            )
+            .replace(r#""bones": ["neck", "head"]"#, r#""bones": ["neck", "head"], "rest": [[20, 0, 0], [-10, 0, 0]]"#)
+            .replace(r#""from": "hips""#, r#""from": "hips", "rest": [[15, 0, 0]]"#);
+        let rig = Rig::parse(&json, &bent).unwrap();
+        let joints = |rig: &Rig, skeleton: &crate::recipe::Skeleton, p: &Posture| -> Vec<V3> {
+            let mut pose = Pose::rest(skeleton);
+            Solver::default().solve(rig, p, &mut pose);
+            pose.bone_transforms(skeleton).iter().map(|j| j.translation).collect()
+        };
+        let mut resting = Posture::rest(&rig);
+        resting.reaches.iter_mut().for_each(|r| r.swing = 0.0);
+        for (i, at) in joints(&rig, &bent, &resting).iter().enumerate() {
+            assert!((*at - bent.bones[i].at).length() < 2e-3, "at rest, {}: {at:?}", bent.bones[i].name);
+        }
+        // Reared, its forelegs reaching: the same body, however it was modelled.
+        let mut reared = Posture::rest(&straight);
+        bend(&mut reared, [-35.0, -28.0, -20.0], [5.0, 12.0], -25.0);
+        reared.root = V3::new(0.0, 0.6, -0.3);
+        for (limb, at) in [("fore.l", V3::new(0.2, 0.9, 0.5)), ("fore.r", V3::new(-0.2, 0.7, 0.4))] {
+            let reach = &mut reared.reaches[straight.limb(limb).unwrap()];
+            (reach.at, reach.pole) = (at, V3::new(0.0, -0.4, -1.0));
+        }
+        for (i, (a, b)) in joints(&straight, &skeleton, &reared).iter().zip(joints(&rig, &bent, &reared)).enumerate() {
+            assert!((*a - b).length() < 3e-3, "reared, {}: {a:?} against {b:?}", skeleton.bones[i].name);
         }
     }
 

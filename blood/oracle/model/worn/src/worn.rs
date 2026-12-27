@@ -174,7 +174,7 @@ fn model(skeleton: Skeleton, parts: Vec<Part>, cloth: Vec<Piece>) -> Model {
         hair: None,
         cloth,
         keep: None,
-        far: None,
+        least_strands: None,
         scale: 1.0,
     }
 }
@@ -673,11 +673,11 @@ fn coat(r: &mut Rng, locks: usize) -> MeshGroom {
 fn coats() -> u64 {
     let mut h = Fnv64::default();
     let r = &mut Rng::seeded(36);
-    for locks in [1, 40, 700, 12_000] {
+    for locks in [1, 40, 700, 10_000] {
         let c = coat(r, locks);
-        groom(&mut h, &hair::coat::resolve(&c, &[4, 9, 2, 11, 0], &[3, 2]).unwrap());
+        groom(&mut h, &hair::coat::resolve(&c, &[4, 9, 2, 11, 0], &[Some(3), Some(2)]).unwrap());
     }
-    h.write(hair::coat::resolve(&coat(r, 4), &[4, 9, 2], &[3, 2]).err().unwrap().as_bytes());
+    h.write(hair::coat::resolve(&coat(r, 4), &[4, 9, 2], &[Some(3), Some(2)]).err().unwrap().as_bytes());
     h.finish()
 }
 

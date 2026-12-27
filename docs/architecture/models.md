@@ -99,7 +99,9 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   turns (a trunk, a neck, a jaw, a tail), its limbs (two bones or three, a girdle that swings
   with where the limb reaches, which way the middle joint points, digits that follow) and
   sockets, bound to a model's skeleton by the names it declares, never guessed (a bone it names and
-  the skeleton lacks is an error unless marked optional). A `Posture` says where the root is,
+  the skeleton lacks is an error unless marked optional). A chain's `rest` says how its bones are
+  bent as the model was made (an ape modelled on its knuckles), so postures are written from the
+  straight body whatever stance it was sculpted in. A `Posture` says where the root is,
   how each chain bone turns and where each limb reaches; postures blend channel by channel and a
   generic solver turns one into a pose by IK, so any creature's hands and feet land where they are
   put. What a body does is an animation graph (`anim::graph`, JSON): typed params a game sets from
@@ -263,7 +265,8 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   bone it blends towards and the weight), so a coat follows the skin as it bends. It is stored,
   grown and drawn as hair is; its `detail` (the size whose height on screen sets the share drawn)
   is larger than a head's, since its fewer strands each stand for many hairs, and its points are
-  spaced wider (`segment`), as its locks are short and straight.
+  spaced wider (`segment`), as its locks are short and straight. A coat of more strands than the
+  engine grows (`groom::MAX_STRANDS`) is refused rather than grown without its last locks.
 - **Loose cloth is simulated, presentation only.** A recipe's `cloth` pieces (tubes: sleeves,
   hakama legs, skirts, coat tails as arcs; strips: sash, belt, scarf and headband tails, flaps,
   tabards) bake into panels of particles. Pins (the rows at the attached edge) are skinned exactly

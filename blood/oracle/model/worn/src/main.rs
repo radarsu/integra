@@ -14,6 +14,7 @@ mod engine {
     pub mod deform;
     pub mod far;
     pub mod detail;
+    pub mod encode;
     pub mod gltf;
     pub mod hair;
     pub mod imported;

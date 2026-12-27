@@ -4,18 +4,23 @@
 //! mesh says); its strands spread across the skin and out of it, and the locks lying over it
 //! shade it ([`Lock::outer`]), as a head's hair is shaded.
 
-use super::groom::{Groom, Lock, Pass, shade};
 use super::cards::directions;
+use super::groom::{Groom, Lock, MAX_STRANDS, Pass, shade};
 use crate::gltf::MeshGroom;
 use crate::math::V3;
 
 /// `groom` on the model: its joints are the mesh's (`bones` maps them to the model's bones) and
 /// its material the mesh's (`materials` maps it to the model's; one the mesh never draws has the
-/// model's first).
+/// model's first). A coat of more strands than are grown ([`MAX_STRANDS`]) is refused: cut short, it
+/// would leave the locks written last bald.
 pub(crate) fn resolve(groom: &MeshGroom, bones: &[usize], materials: &[Option<u8>]) -> Result<Groom, String> {
     let bone = |j: usize| -> Result<u8, String> {
         bones.get(j).map(|&b| b as u8).ok_or_else(|| format!("groom: joint {j} is bound to no bone"))
     };
+    let strands: usize = groom.locks.iter().map(|l| l.strands as usize).sum();
+    if strands > MAX_STRANDS {
+        return Err(format!("groom: {strands} strands, more than {MAX_STRANDS}"));
+    }
     let material = materials.get(groom.material).ok_or("groom: its material is not the model's")?.unwrap_or(0);
     let mut locks = Vec::with_capacity(groom.locks.len());
     for (k, l) in groom.locks.iter().enumerate() {
@@ -105,7 +110,10 @@ mod tests {
             width: 0.0005,
             detail: 1.2,
             segment: 0.02,
-            locks: vec![lock(V3::new(0.0, 1.0, 0.0), [0, 1], [0.3, 0.3]), lock(V3::new(0.5, 1.0, 1.0), [1, 1], [0.0, 0.0])],
+            locks: vec![
+                lock(V3::new(0.0, 1.0, 0.0), [0, 1], [0.3, 0.3]),
+                lock(V3::new(0.5, 1.0, 1.0), [1, 1], [0.0, 0.0]),
+            ],
         };
         let coat = resolve(&groom, &[4, 7], &[Some(2)]).unwrap();
         assert!(coat.scalp.is_none());
@@ -146,5 +154,18 @@ mod tests {
             locks: vec![lock(V3::ZERO, [0, 3], [0.2, 0.2])],
         };
         assert!(resolve(&groom, &[0, 1], &[Some(0)]).is_err());
+    }
+
+    #[test]
+    fn a_coat_of_more_strands_than_are_grown_is_refused() {
+        let coat = |locks: usize| MeshGroom {
+            material: 0,
+            width: 0.0005,
+            detail: 1.0,
+            segment: 0.02,
+            locks: vec![lock(V3::ZERO, [0, 0], [0.0, 0.0]); locks],
+        };
+        assert!(resolve(&coat(MAX_STRANDS / 12), &[0], &[Some(0)]).is_ok());
+        assert!(resolve(&coat(MAX_STRANDS / 12 + 1), &[0], &[Some(0)]).unwrap_err().contains("more than"));
     }
 }
