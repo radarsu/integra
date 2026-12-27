@@ -1218,9 +1218,7 @@ fn clear_view(world: vec3<f32>, params: vec3<f32>) -> f32 {
     let eye = view.eye.xyz;
     let line = view.subject.xyz - eye;
     let t = clamp(dot(world - eye, line) / max(dot(line, line), 1e-6), 0.0, 1.0);
-    // (How far it is from the whole code of its pattern, on either side: interpolated, a needle's 1.0
-    // comes out a hair under it at some pixels.)
-    let narrow = params.z > 1.5 || abs(params.z - round(params.z)) > 0.1;
+    let narrow = params.z > 1.5 || abs(params.z - round(params.z)) > 0.1; // (Interpolated, a needle's 1 may fall a hair short.)
     let clear = select(CLEAR_AT_EYE, mix(CLEAR_AT_EYE, NARROW_AT_SUBJECT, t), narrow);
     return smoothstep(clear.x, clear.y, distance(world, eye + line * t));
 }

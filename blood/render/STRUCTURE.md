@@ -82,7 +82,7 @@ particles stepped (4).
 | `lib` `frame` `prepare` `encode` | `whole/{renderer,view,picture,prepare,encode,present}`; the frame's data `data/frame` |
 | `keep` `inset` `memory` (the sum) | `whole/{keep,inset,footprint}`, `effects/inset` (an inset's own overlays) |
 | `settings` `lighting` `motion` `bursts` `fill`, the data of `volume` `vfx*` `shatter` `tags` | `data/*` |
-| `packed` `sort` `frustum` `view_cone` `math*` | `math/*`; the matrix is `ig.math.Mat4` (`../math/matrix`) |
+| `packed` `sort` `frustum` `view_cone` `math*` | `math/*`; the matrix is `ig.math.Mat4` (`../math/matrix.blood`) |
 | `tier` | `shaders/{tier,library,sources}` |
 | `pipelines*` `startup` | `pipelines/*`; `Core.change`, `advance` and `Pipelines.step` compile beside the frames |
 | `gpu` `uploads` `shared` `bound` `baked` `targets` `textures` `mipmaps` `timing` `memory` `readback` `glance` `snap` `soft_order` `weathering` | `base/*` |
@@ -91,7 +91,7 @@ particles stepped (4).
 | `models` `skinning` `strands` `hair` | `meshes/{models,model_maps,model_source,skinning}` |
 | `box_sets` `blades` | `meshes/{box_sets,shape_lists,blade_fields}` |
 | `lights` `shadow` `shadow_cache` | `light/{lights,clusters,local,steady,heroes,cascades,shadows,shadow_cache,receivers}` |
-| `air` `atmosphere` `clouds` `storm` `weather` `water` `ground_cache` `panorama` | `light/*` of those names; `ground`; the wind they all drift on `light/wind` |
+| `air` `atmosphere` `clouds` `storm` `weather` `water` `ground_cache` `panorama` | `light/*` of those names; `ground`; the wind they all drift on `base/wind` |
 | `balance`, what of `feedback` a game gives (`Hit`, `Accent`) | `data/balance`; what a frame makes of it `light/balance` |
 | `post` `temporal` | `light/{lens,temporal}` |
 | `environment` `screen_light` `motion_blur` | `light/*` of those names |
