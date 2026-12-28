@@ -33,8 +33,9 @@ use axum::routing::get;
 use integra_data::Pack;
 
 /// Brotli's setting and window (log2 bytes) for the parts: compressed at every start, so quick
-/// rather than densest.
-const BROTLI_QUALITY: i32 = 9;
+/// rather than densest. Most of their bytes are meshes already packed: 9 took twenty times as long
+/// over Shinobi Society's 125 MB (95 s of a core against 5) to send 2% less.
+const BROTLI_QUALITY: i32 = 6;
 const BROTLI_WINDOW: i32 = 24;
 
 /// Brotli's setting and window for a lazy file: compressed while a page waits for it.
