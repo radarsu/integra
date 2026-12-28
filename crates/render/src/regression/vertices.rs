@@ -373,8 +373,8 @@ fn solid_draws_are_the_picture_discarding_ones_draw() {
         }
     }
     let (discarding, fading, boxes_fading) = draw(&scene, wide);
-    // Stone, plain, bark, textured and the building drawn near.
-    assert_eq!((whole - fading, boxes_whole, boxes_fading), (5, true, false), "{whole} solid, then {fading}");
+    // Stone, plain, bark, textured, the building and the one drawn near.
+    assert_eq!((whole - fading, boxes_whole, boxes_fading), (6, true, false), "{whole} solid, then {fading}");
     let most = solid.iter().zip(&discarding).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     assert!(most <= 1, "the pictures differ by up to {most}");
     // Past the band's end what is drawn near is gone, however it is drawn.

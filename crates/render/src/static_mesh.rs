@@ -428,7 +428,9 @@ impl MeshInstance {
     /// It with `share` (0..1) of it dissolved through an ordered dither: a mesh's instances leave
     /// those pixels out, an impostor's ([`Shading::Impostor`]) the complement of them, so a prop
     /// drawn both ways at once, its meshes at `share` and its impostor at `1 - share`, shows every
-    /// pixel once. Kept in the transform's w row, which drawing never reads.
+    /// pixel once. A building's mesh ([`Shading::Built`]) seen near leaves patches of its own frame
+    /// out instead, as ink leaves paper, darker along their edges; seen far it is as any other.
+    /// Kept in the transform's w row, which drawing never reads.
     pub fn dissolved(self, share: f32) -> MeshInstance {
         let mut out = self;
         out.transform[0][3] = share.clamp(0.0, 1.0);

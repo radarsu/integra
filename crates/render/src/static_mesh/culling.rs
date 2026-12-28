@@ -304,7 +304,9 @@ impl StaticMeshes {
         // Whether a draw of `mesh` leaves out no fragment (*Solid draws*): asked of the camera's
         // draws, the only ones shaded.
         let whole = |shading: Shading, mesh: usize, fades: Fades, sphere: Sphere| match shading {
-            Shading::Built => handed.get(&mesh).is_none_or(|&[near, far]| !leaving.hands_over(near, far, sphere)),
+            Shading::Built => {
+                !leaving.fades(fades, sphere) && handed.get(&mesh).is_none_or(|&[near, far]| !leaving.hands_over(near, far, sphere))
+            }
             Shading::Plain | Shading::Bark | Shading::Stone | Shading::Textured | Shading::Layered => {
                 !leaving.fades(fades, sphere)
             }

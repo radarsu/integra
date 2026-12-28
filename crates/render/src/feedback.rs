@@ -392,7 +392,30 @@ fn what_gives_way_clears_the_line_to_the_subject_and_stands_beside_it() {
     let red = [0.8, 0.1, 0.05];
     let corners = [[-2.0, -1.0, 1.5], [2.0, -1.0, 1.5], [2.0, 3.0, 1.5], [-2.0, 3.0, 1.5]];
     let vertices = corners.map(|p| MeshVertex::new(p, [0.0, 0.0, 1.0], red));
-    let mesh = renderer.upload_mesh(&vertices, &[0, 1, 2, 0, 2, 3], Shading::Plain);
+    let built = crate::Built {
+        pattern: crate::Pattern::Plain,
+        unit: 1.0,
+        roughness: 0.8,
+        emissive: 0.0,
+        weathering: crate::WeatheringId::NONE,
+        along_level: true,
+        seed: 0,
+        ground: -1.0,
+    };
+    let boards = corners.map(|p @ [x, y, _]| built.vertex(p, [0.0, 0.0, 1.0], red, x, y + 1.0, 4.0, [x + 2.0, 2.0 - x]));
+    // A prop's, and a building's (a kit's still parts: a banner's pole).
+    let sheets = [
+        renderer.upload_mesh(&vertices, &[0, 1, 2, 0, 2, 3], Shading::Plain),
+        renderer.upload_built(&boards, &[0, 1, 2, 0, 2, 3]),
+    ];
+    for mesh in sheets {
+        clears(renderer, mesh);
+    }
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// Holds `mesh`, a sheet across the whole view between the eye and its target, to clearing the line there.
+fn clears(renderer: &mut Renderer, mesh: crate::MeshId) {
     let boxes = wall();
     let whole = MeshInstance { transform: IDENTITY, color: [1.0, 1.0, 1.0, 0.0] };
     let clearing = Clearing { toward: [0.0, 1.0, 0.0], radius: 0.6 };
@@ -405,7 +428,9 @@ fn what_gives_way_clears_the_line_to_the_subject_and_stands_beside_it() {
     let solid = draw(renderer, whole, Clearing::NONE);
     assert_ne!(solid, empty, "the sheet is seen");
     assert_eq!(draw(renderer, whole, clearing), solid, "what does not give way is drawn whole");
-    assert_eq!(draw(renderer, whole.giving_way(), Clearing::NONE), solid, "no clearing: whole");
+    let unasked = draw(renderer, whole.giving_way(), Clearing::NONE);
+    let furthest = unasked.iter().zip(&solid).map(|(a, b)| a.abs_diff(*b)).max();
+    assert!(furthest <= Some(1), "no clearing: whole, to the rounding: {furthest:?}");
     let cleared = draw(renderer, whole.giving_way(), clearing);
     // Round the middle of the picture (the line, seen end on): each pixel is nearer the sheet or
     // the wall behind it.
@@ -422,7 +447,6 @@ fn what_gives_way_clears_the_line_to_the_subject_and_stands_beside_it() {
     assert!((0.05..0.3).contains(&share), "a faint screen of it stays on the line: {share}");
     // In a corner, further from the line than the clearing reaches, it is as it was.
     assert!(change(mean(&cleared, 4, 4, 2), mean(&solid, 4, 4, 2)) <= 1.0, "it stands whole beside the line");
-    assert!(renderer.take_errors().is_empty());
 }
 
 #[test]

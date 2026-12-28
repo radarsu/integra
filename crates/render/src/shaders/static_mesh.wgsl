@@ -420,6 +420,11 @@ struct BuiltOut {
     @location(6) @interpolate(flat) codes: vec2<u32>,
     // the baked occlusion and sky
     @location(7) light: vec2<f32>,
+    // The share of it dissolved, and whether it gives way to the subject (the transform's w row:
+    // `MeshInstance::dissolved`, `MeshInstance::giving_way`).
+    @location(8) @interpolate(flat) leaves: vec2<f32>,
+    // Where it is in its mesh's own frame, metres: what it dissolves by (`built_left`).
+    @location(9) own: vec3<f32>,
 };
 
 @vertex
@@ -437,6 +442,8 @@ fn vs_built(raw: BuiltIn) -> BuiltOut {
     out.surface = vec4<f32>(clamp(v.tint.a, 0.0, 1.0), v.surface.z + v.m3.y, v.surface.x, v.surface.y);
     out.codes = v.codes.xy;
     out.light = vec2<f32>(f32(v.codes.z & 65535u), f32(v.codes.z >> 16u)) / 65535.0;
+    out.leaves = vec2<f32>(v.m0.w, v.m1.w);
+    out.own = v.position;
     return out;
 }
 
@@ -453,9 +460,46 @@ fn built_handover(dressing: u32) -> u32 {
     return select(select(0u, 2u, ((dressing >> 26u) & 1u) == 1u), 1u, ((dressing >> 25u) & 1u) == 1u);
 }
 
+// A building's mesh dissolves in patches of its own frame, which move with it: as ink leaves paper.
+// How large the patches are and how ragged their edges, metres; and how much of what shows, along
+// those edges, is inked, down to which share of its colour.
+const PATCH: f32 = 0.055;
+const PATCH_RAGGED: f32 = 0.017;
+const PATCH_EDGE: f32 = 0.09;
+const PATCH_INK: f32 = 0.12;
+// Its noise's spread as an even one, 0..1 (a logistic curve of the noise's own deviation), so that
+// the share dissolved is the share left out.
+const PATCH_EVEN: f32 = 6.4;
+
+// How far a built fragment is from being left out by its instance's dissolved share: below 0 it is
+// gone, just above it lies along an edge of what is left. Patches too small to see on the picture
+// give way to the ordered dither every mesh dissolves through.
+fn built_left(in: BuiltOut) -> f32 {
+    if (in.leaves.x <= 0.0) {
+        return 1.0;
+    }
+    let pixel = 2.0 * view.viewport.w * view_depth(in.world) / view.viewport.y;
+    let coarse = cloud_noise3(in.own / PATCH);
+    let ragged = cloud_noise3(in.own / PATCH_RAGGED + 17.0);
+    let even = 1.0 / (1.0 + exp(-PATCH_EVEN * (0.7 * coarse + 0.3 * ragged)));
+    return mix(even, ordered_dither(in.clip.xy), smoothstep(0.2, 0.5, pixel / PATCH)) - in.leaves.x;
+}
+
+// Whether a built fragment is left out: its instance's dissolved share, what of it gives way to the
+// subject (through the ordered dither, as every mesh does: it is looked through, not gone), or handed over.
+fn built_gone(in: BuiltOut) -> bool {
+    if (SOLID) {
+        return false;
+    }
+    if (in.leaves.y > 0.0 && dissolved(in.clip.xy, in_the_way(in.world))) {
+        return true;
+    }
+    return built_left(in) < 0.0 || handed_over(in.clip.xy, in.world, built_handover(in.codes.x));
+}
+
 @fragment
 fn fs_built_prepass(in: BuiltOut) -> @location(0) vec4<f32> {
-    if (handed_over(in.clip.xy, in.world, built_handover(in.codes.x))) {
+    if (built_gone(in)) {
         discard;
     }
     return prepass_output(normalize(in.normal), in.world);
@@ -463,10 +507,15 @@ fn fs_built_prepass(in: BuiltOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_built(in: BuiltOut) -> @location(0) vec4<f32> {
-    if (handed_over(in.clip.xy, in.world, built_handover(in.codes.x))) {
+    if (built_gone(in)) {
         discard;
     }
-    let b = built_surface(in);
+    var b = built_surface(in);
+    if (!SOLID && in.leaves.x > 0.0) {
+        // (Inked as it starts to go, not at once.)
+        let inked = smoothstep(0.0, PATCH_EDGE, in.leaves.x) * (1.0 - smoothstep(0.0, PATCH_EDGE, built_left(in)));
+        b.surface.base *= mix(1.0, PATCH_INK, inked);
+    }
     return finish_weathered(b.surface, in.world, in.clip.xy, 0.8 * b.weathers, b.weathers);
 }
 

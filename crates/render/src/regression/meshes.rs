@@ -140,6 +140,52 @@ fn an_impostor_stands_in_for_its_prop() {
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
 
+/// A building's mesh (a kit's: [`Shading::Built`]) dissolves as any other does: that share of its
+/// pixels is left out, by the renderer's own levels of detail as by a frame's placements, all of it
+/// dissolved as if it were not there.
+#[test]
+fn a_dissolved_kit_leaves_out_its_share_of_pixels() {
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
+    renderer.capture_errors();
+    let (vertices, indices) = built_quad(&Built {
+        pattern: Pattern::Masonry,
+        unit: 0.6,
+        roughness: 0.7,
+        emissive: 0.0,
+        weathering: WeatheringId::NONE,
+        along_level: true,
+        seed: 3,
+        ground: -1.5,
+    });
+    let mesh = renderer.upload_built(&vertices, &indices);
+    let lods = Lods::new(vec![Level::new(vec![mesh], 50.0)]);
+    let sky = renderer.render_image(&frame(&[])).expect("draws");
+    let mut shown = |instance: MeshInstance, retained: bool| {
+        let set = renderer.upload_lod_instances(&lods, &[instance]);
+        let placements = [instance];
+        let batches = if retained {
+            [MeshBatch::Retained(set)]
+        } else {
+            [MeshBatch::Transient { mesh, instances: &placements }]
+        };
+        let image = renderer.render_image(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws");
+        renderer.remove_mesh_instances(set);
+        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+        image.chunks(4).zip(sky.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 8)).count()
+    };
+    let at = placed(0.0, 1.0, 0.0);
+    for retained in [false, true] {
+        let whole = shown(at, retained);
+        assert!(whole > 400, "{whole} pixels of it");
+        for share in [0.25, 0.6, 0.85] {
+            let left = shown(at.dissolved(share), retained) as f32 / whole as f32;
+            assert!((left - (1.0 - share)).abs() < 0.12, "retained {retained}: {share} dissolved, {left} of it shows");
+        }
+        assert_eq!(shown(at.dissolved(1.0), retained), 0, "retained {retained}: all of it dissolved");
+    }
+}
+
 /// A texel an edge crosses holds less of the prop, not a darker prop: an impostor of slats an
 /// atlas texel or two wide, all edge, is as bright as they are.
 #[test]

@@ -18,6 +18,9 @@
 //!   a moment ahead along the figure's motion, so it starts to duck before the figure walks under a
 //!   lintel and does not drop when it is already there. Looking up, the open-air camera sets it
 //!   back behind the figure; it goes back as far as there is room (its back to a wall, not at all).
+//!   A game that looks ahead of the figure has it go ahead as far. Kept short, it goes on out
+//!   gently once what kept it is gone (a gate the figure presses against swings open), not in one
+//!   frame; on a wall, a runner whipping round its eave, it keeps up at once.
 //!   What cuts the boom short behind the figure (a wall's top or the ground rising behind it,
 //!   looking up; a wall that hides its head, looking level or down) holds it down as a ceiling does,
 //!   there and a moment ahead: no higher than keeps the figure's chest as far up the picture as in
@@ -506,10 +509,13 @@ fn thread(doors: &[Doorway], column: Vec3, right: Vec3, back: Vec3, length: f32,
         }
         let centre = door.opening.center();
         let t = (centre - column).dot(door.out) / toward;
-        if t <= 0.0 || t > length + radius || best.is_some_and(|(near, _, _)| t >= near) {
+        let (half, thick) = door.extent();
+        // Until its end is out of the whole depth of it: let go at its middle, the look point swung back
+        // would take the eye into the jamb it is still between.
+        let depth = thick * 0.5 / toward.abs();
+        if t <= 0.0 || t - depth > length + radius || best.is_some_and(|(near, _, _)| t >= near) {
             continue;
         }
-        let (half, thick) = door.extent();
         let across = door.across();
         let off = (column + back * t - centre).dot(across);
         if off.abs() > half + SHOULDER {
@@ -520,8 +526,7 @@ fn thread(doors: &[Doorway], column: Vec3, right: Vec3, back: Vec3, length: f32,
         let shift = right.dot(across) - back.dot(across) * right.dot(door.out) / toward;
         let over = if shift.abs() < 0.3 { 0.0 } else { (-off / shift).clamp(-SHOULDER, SHOULDER) };
         // Under the lintel at whichever face of the wall the boom is higher.
-        let far = t + thick * 0.5 / toward.abs();
-        let rise = back.y * if back.y > 0.0 { far } else { t - thick * 0.5 / toward.abs() };
+        let rise = back.y * if back.y > 0.0 { t + depth } else { t - depth };
         let down = (column.y + rise - (door.opening.max.y - radius - LINTEL_CLEAR)).max(0.0);
         best = Some((t, over, down));
     }
@@ -601,6 +606,9 @@ pub struct Rig {
     room_boom: f32,
     /// Share of the forward framing eased back over the figure on an outside wall.
     wall_pull: Eased,
+    /// How much of its way out from the figure (ahead of it, or set back looking up) the look
+    /// point lacks, metres: something solid keeps it short.
+    short: Eased,
     /// How far below its open-air height the look point is, metres.
     duck: Eased,
     /// The look point's offset to the right of the view, metres (negative: to the left).
@@ -771,8 +779,24 @@ impl Rig {
         let set_back = setback.length();
         let foot = if set_back > 1e-3 {
             let way = setback * (1.0 / set_back);
-            start + way * space.sweep(start, way, set_back, r, true)
+            let lacking = set_back - space.sweep(start, way, set_back, r, true);
+            let short = match (dt, step) {
+                (Some(_), Some(dt)) if lacking < next.short.value && up.y > 0.5 => {
+                    next.short.toward(lacking, OPEN_OUT, dt);
+                    next.short.value
+                }
+                (Some(_), _) => {
+                    next.short.set(lacking);
+                    lacking
+                }
+                (None, _) if primed => self.short.value.max(lacking),
+                (None, _) => lacking,
+            };
+            start + way * (set_back - short)
         } else {
+            if dt.is_some() {
+                next.short.set(0.0);
+            }
             start
         };
         // An open camera looking lower than the figure's middle (one that does not take a whole jump

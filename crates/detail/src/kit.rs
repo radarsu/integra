@@ -39,6 +39,9 @@
 //!   recipe of its own ([`crate::plants::Planted`]: `{"name": "maple", "plant": {…}, "seed": 3,
 //!   "at": [0, 0, 0], "yaw": 0, "scale": 1}`), its colours its own: it takes no slot. A client
 //!   draws them as it draws the wild's ([`Kit::plants`]).
+//! - **In the way.** `gives_way` (false): a thin thing standing free that nobody is behind for long (a
+//!   camp curtain, a banner on its pole), which a client dissolves where it stands between its camera
+//!   and whom it follows, as it does a trunk; never one with a wall in it, which a camera is kept out of.
 //! - **Levels.** `lods`: the distances, metres, up to which the near and the mid levels are
 //!   drawn; the far level beyond. `budget`: triangles at most at each level, which the game's
 //!   tests hold every kit to.
@@ -268,6 +271,9 @@ pub struct Recipe {
     pub slots: BTreeMap<String, Slot>,
     pub lods: [f32; 2],
     pub budget: [usize; 3],
+    /// Dissolved where it stands between a camera and whom it follows.
+    #[serde(default)]
+    pub gives_way: bool,
     #[serde(default)]
     pub parts: Vec<Part>,
     #[serde(default)]
