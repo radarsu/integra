@@ -110,6 +110,25 @@ fn light(p: &[u8; 4]) -> f32 {
     0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
 }
 
+/// How much fine detail an RGBA picture `width` pixels wide shows: how far each pixel's light is from
+/// the mean of the four beside it, of 255, over the picture. Blur takes it away before anything
+/// else, so the same view drawn moving and standing says what the move cost.
+pub fn detail(width: u32, rgba: &[u8]) -> f32 {
+    let width = width as usize;
+    let lights: Vec<f32> = rgba.as_chunks::<4>().0.iter().map(light).collect();
+    let height = lights.len() / width;
+    let (mut sum, mut count) = (0.0f64, 0u32);
+    for y in 1..height.saturating_sub(1) {
+        for x in 1..width.saturating_sub(1) {
+            let i = y * width + x;
+            let beside = (lights[i - 1] + lights[i + 1] + lights[i - width] + lights[i + width]) / 4.0;
+            sum += f64::from((lights[i] - beside).abs());
+            count += 1;
+        }
+    }
+    (sum / f64::from(count.max(1))) as f32
+}
+
 impl Steadiness {
     /// Of a sweep whose first picture is `rgba`, `width` pixels wide.
     pub fn new(width: u32, rgba: &[u8]) -> Steadiness {
@@ -176,6 +195,17 @@ mod tests {
         assert_eq!(flicker(&[100, 102, 99, 103, 100, 102]), 0, "rounding");
         assert_eq!(flicker(&[200, 60, 200, 60, 200, 60]), 255, "two faces taking turns");
         assert_eq!(flicker(&[100, 130, 100, 130]), 30, "one turn too many");
+    }
+
+    #[test]
+    fn a_blurred_picture_shows_less_detail() {
+        let grey = |light: fn(usize) -> u8| {
+            (0..64).flat_map(|i| [light(i % 8), light(i % 8), light(i % 8), 255]).collect::<Vec<u8>>()
+        };
+        let (lines, soft, flat) =
+            (grey(|x| if x % 2 == 0 { 200 } else { 100 }), grey(|x| if x % 2 == 0 { 160 } else { 140 }), grey(|_| 150));
+        assert_eq!(detail(8, &flat), 0.0);
+        assert!((detail(8, &lines) - 50.0).abs() < 1e-3 && (detail(8, &soft) - 10.0).abs() < 1e-3);
     }
 
     #[test]

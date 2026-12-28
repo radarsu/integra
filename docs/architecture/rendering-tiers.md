@@ -38,7 +38,9 @@ and everything written for a tier may use what it promises without checking agai
   multisampling:
   - Lines thinner than a pixel fade while the camera steps past them. Their locks hold them only
     where the camera's move takes them with the surface behind.
-  - Fine texture softens in motion (the resolve's sharpening, `Settings::sharpen`, gives some back).
+  - Fine texture softens in motion, as the history is read between its pixels every frame. Where the
+    picture moves the resolve takes more of the frame itself (temporal.wgsl `MOVING_NEW`), which
+    keeps nearly all of it; the sharpening (`Settings::sharpen`) gives some back.
   - What moves by itself without a skinned model's motion (wind sway, rigid and shattered
     pieces) is reprojected as if only the camera moved, so grass close by blurs in the wind.
 
@@ -89,7 +91,8 @@ and everything written for a tier may use what it promises without checking agai
     has no maps of its own, and of what has, below the reach of its texels.
 - **After the scene**, `High` with float targets: **motion blur** (`Settings::motion_blur`,
   `motion_blur.rs`: a shutter open for a share of a film frame whatever the frame rate, along the
-  motion the temporal resolve reads; it needs `Settings::temporal`), **local exposure**
+  motion the temporal resolve reads; it needs `Settings::temporal`, and is 0 unless asked for: under
+  a camera that follows a runner it smears the whole ground), **local exposure**
   (`Settings::local_exposure`, post.rs: a 40 × 24 × 8 bilateral grid of the scene's luminance, laid out as
   the eye meters it) and the **sun's shafts** (with bloom and `Settings::volumetrics`: the bright sky
   round the sun dragged away from it, at bloom's half-size levels). **Film grain**

@@ -48,6 +48,12 @@ const NO_VELOCITY: f32 = 1000.0;
 // has where the samples land nearest the pixel.
 const LEAST_NEW: f32 = 0.06;
 const MOST_NEW: f32 = 0.5;
+// The share it has instead from this many output pixels of motion a frame. A history that moves is
+// read between its pixels every frame, and each reading takes a little of the finest detail: at the
+// share of one that holds still a pixel is read some sixteen times over, and gravel and grass
+// smear as soon as the camera walks.
+const MOVING_NEW: f32 = 0.25;
+const MOVING_READ: f32 = 1.0;
 // How wide the clipping box is, in standard deviations of the light round the pixel: wider where
 // the history holds still, narrower where the picture moves (less of a trail).
 const BOX_STILL: f32 = 1.25;
@@ -379,13 +385,15 @@ fn fs_resolve(in: FullOut) -> Resolved {
     // This frame's share: more where its samples land near the pixel's centre (their weight over
     // what a pixel takes on average), all of it where the pixel is reactive.
     let confidence = weight / max(t.depth.z, 1.0e-3);
-    var share = clamp(LEAST_NEW * confidence, LEAST_NEW * 0.2, MOST_NEW);
-    // Anti-flicker: light that differs from the history only a little goes in more slowly, so a
-    // highlight a sample catches one frame in several does not pulse.
+    let moving = smoothstep(0.0, MOVING_READ, moved);
+    let least = mix(LEAST_NEW, MOVING_NEW, moving);
+    var share = clamp(least * confidence, least * 0.2, MOST_NEW);
+    // Anti-flicker: where the history holds still, light that differs from it only a little goes in
+    // more slowly, so a highlight a sample catches one frame in several does not pulse.
     let lc = luma(current);
     let lh = luma(carried);
     let steady = 1.0 - abs(lc - lh) / max(max(lc, lh), 0.2);
-    share = share * mix(1.0, 0.6, steady * steady);
+    share = share * mix(1.0, 0.6, steady * steady * (1.0 - moving));
     // Reactive, this frame's light alone, a scene pixel wide (the sprites drawn at its scale).
     share = mix(share, 1.0, reactive);
     return Resolved(vec4<f32>(mix(carried, mix(current, fresh, reactive), share), depth_now), lock);

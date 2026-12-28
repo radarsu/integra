@@ -10,7 +10,8 @@
 //! where that point was a frame before, fetched sharply (Catmull-Rom, five taps), clipped to the
 //! colours this frame shows round it (their variance in YCoCg, in the scene's stored light, which is
 //! compressed already: `encode_hdr`) and blended in by how many samples near the pixel this frame
-//! brought. A line thinner than a scene pixel, which the samples catch in some frames only, would
+//! brought, and more of it where the picture moves: there the history is read between its pixels
+//! every frame, and what is read over and over that way loses its finest detail. A line thinner than a scene pixel, which the samples catch in some frames only, would
 //! be clipped away in the others: where one was seen lately the history is held against the
 //! clipping (a lock, after AMD's FSR 2) while it stays between the line's light and what is round
 //! it. The result is the history the next frame reads, and the picture the eye meters, bloom

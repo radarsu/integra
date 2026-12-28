@@ -260,6 +260,29 @@ fn a_moving_model_leaves_no_trail() {
     assert!(trail < settled * 2.0 + 2.0, "a trail: column {trail} against {settled}");
 }
 
+/// The camera walking past fine detail keeps it: what a frame shows on the way has most of the
+/// detail of the same view stood in, for all that the history is read between its pixels every frame
+/// (what is lost is lines thinner than a pixel, which fade on the move).
+#[test]
+fn a_walking_camera_keeps_the_detail() {
+    let boxes = detail();
+    let Some(mut renderer) = open(Settings { temporal: true, ..base() }) else { return };
+    let steps = 24;
+    let here = |k: usize| Frame { camera: camera([-0.9 + 0.05 * k as f32, 1.3, 2.2]), boxes: &boxes, ..frame(&[]) };
+    let mut walking = Vec::new();
+    for k in 0..steps {
+        walking = draw(&mut renderer, &here(k));
+    }
+    let mut standing = Vec::new();
+    for _ in 0..steps {
+        standing = draw(&mut renderer, &here(steps - 1));
+    }
+    assert!(renderer.take_errors().is_empty());
+    let kept = crate::steady::detail(SIZE.0, &walking) / crate::steady::detail(SIZE.0, &standing);
+    eprintln!("walking keeps {kept:.3} of the detail");
+    assert!(kept > 0.7, "walking keeps {kept} of the detail");
+}
+
 /// What moves is smeared along its way, as an open shutter shows it (`Settings::motion_blur`), what
 /// stands still round it stays as sharp as without, and once it stands nothing is.
 #[test]
