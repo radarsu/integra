@@ -15,11 +15,15 @@
 //! the same priority or higher at any time; one of lower priority takes over only once the
 //! playing one is past its clip's [`FOLLOW`] event (it only recovers from there), so pressing on
 //! never skips the next action's animation behind a long recovery. A clip without the event is
-//! guarded to its end.
+//! guarded to its end, never through the blend-out that follows it: what has played out only fades.
 //!
 //! **A one-shot may be cut** ([`ActionLayer::cut`]: what it showed was called off, a cast broken
 //! before it let go): it stops where it is, nothing of it left to play, and what it had reached
 //! fades out over its action's blend-out, coasting as any replaced pose does.
+//!
+//! **A one-shot may be released** ([`ActionLayer::release`]: what had the figure play it has let the
+//! figure go): it plays on to its end, but guards nothing more, so what the figure does of its own is
+//! seen at once, however near its end the clip was.
 //!
 //! **Below the spine it may yield to the gait**: moving ([`ActionSpec::moving_lower`]) and in
 //! the air ([`ActionSpec::aloft_lower`]: a blow swung in a jump cuts with the arms while the legs
@@ -257,10 +261,12 @@ struct Playback {
     previous: f32,
     /// Fitted to a span ([`ActionLayer::play_fitted`]), or at the action's own rate.
     fit: Option<Fit>,
+    /// Let go of its slot ([`ActionLayer::release`]): it plays on, guarding nothing.
+    released: bool,
 }
 impl Playback {
     fn new(id: usize, fit: Option<Fit>) -> Self {
-        Self { id, time: 0.0, age: 0.0, previous: -f32::EPSILON, fit }
+        Self { id, time: 0.0, age: 0.0, previous: -f32::EPSILON, fit, released: false }
     }
     /// On by `dt`, `event` told every event of its clip crossed.
     fn step(&mut self, action: &Action, dt: f32, event: &mut impl FnMut(&str)) {
@@ -489,8 +495,8 @@ impl Default for ActionLayer {
 }
 impl ActionLayer {
     /// Start a one-shot (or an explicit loop). Equal priority can retrigger; lower priority
-    /// cannot interrupt until the one playing is past its follow-through ([`FOLLOW`]). The
-    /// background held action continues underneath.
+    /// cannot interrupt until the one playing is past its follow-through ([`FOLLOW`]) or its clip's
+    /// end. The background held action continues underneath.
     pub fn play(&mut self, id: usize, set: &ActionSet) -> bool {
         self.start(id, set, None)
     }
@@ -512,12 +518,22 @@ impl ActionLayer {
         let Some(next) = set.actions.get(id) else { return false };
         if self.shot.playing.is_some_and(|p| {
             let playing = &set.actions[p.id];
-            let recovering = !playing.clip.looping && playing.clip.events.get(FOLLOW).is_some_and(|&f| p.time >= f);
+            // From its follow-through on, or, without one, played out: fading, it guards nothing.
+            let guarded = playing.clip.events.get(FOLLOW).copied().unwrap_or(playing.clip.duration());
+            let recovering = p.released || (!playing.clip.looping && p.time >= guarded);
             playing.spec.priority > next.spec.priority && !recovering
         }) {
             return false;
         }
         self.shot.switch(Some(Playback::new(id, fit)), next.spec.blend_in, set, self.yielding);
+        true
+    }
+    /// Let the one-shot playing, if it is action `id`, guard nothing from here on: it plays on to its
+    /// end, but any action may take over from it at once (what played it has let its figure go).
+    /// Whether it was playing.
+    pub fn release(&mut self, id: usize) -> bool {
+        let Some(p) = self.shot.playing.as_mut().filter(|p| p.id == id) else { return false };
+        p.released = true;
         true
     }
     /// Cut the one-shot playing short, if it is action `id`: it stops where it is (none of its
@@ -825,6 +841,59 @@ mod tests {
         // Equal or higher priority interrupts at any time.
         assert!(layer.play(strong, &set));
         assert!(layer.play(strong, &set));
+    }
+
+    /// Played out, a shot of the highest priority guards nothing while it fades: a blow pressed as
+    /// a long gesture ends is seen, not swallowed by the pose the gesture leaves.
+    #[test]
+    fn a_shot_played_out_yields_to_any_while_it_fades() {
+        let (dt, mut set) = (1.0 / 60.0, set());
+        let mut weak = set.actions[0].clone();
+        weak.name = "weak".into();
+        weak.spec.priority = 1;
+        set.actions.push(weak);
+        let (strong, weak) = (0, 1);
+        set.actions[strong].spec.blend_out = 0.5;
+        let frames = (set.actions[strong].clip.duration() / (dt * set.actions[strong].spec.rate)).ceil() as usize;
+        let mut layer = ActionLayer::default();
+        assert!(layer.play(strong, &set));
+        run(&mut layer, &set, dt, frames - 2);
+        assert!(!layer.play(weak, &set), "guarded to its end");
+        run(&mut layer, &set, dt, 3);
+        assert_eq!(layer.active(), Some(strong), "fading still");
+        assert!(layer.play(weak, &set), "played out, it guards nothing");
+        assert_eq!(layer.active(), Some(weak));
+        // Fitted to a span, its end is the span's.
+        let mut layer = ActionLayer::default();
+        assert!(layer.play_fitted(strong, &set, Fit { from: 0.0, hold: None, mark: 0.5, at: 0.1, end: 0.3 }));
+        run(&mut layer, &set, dt, 15);
+        assert!(!layer.play(weak, &set), "guarded to its span's end");
+        run(&mut layer, &set, dt, 6);
+        assert!(layer.play(weak, &set), "its span over, it guards nothing");
+    }
+
+    #[test]
+    fn a_released_shot_plays_on_and_yields_to_any() {
+        let (dt, mut set) = (1.0 / 60.0, set());
+        let mut weak = set.actions[0].clone();
+        weak.name = "weak".into();
+        weak.spec.priority = 1;
+        set.actions.push(weak);
+        let (strong, weak) = (0, 1);
+        let mut layer = ActionLayer::default();
+        assert!(!layer.release(strong), "nothing playing");
+        assert!(layer.play(strong, &set));
+        run(&mut layer, &set, dt, 3);
+        assert!(!layer.release(weak), "another action is not the one playing");
+        assert!(!layer.play(weak, &set), "guarded");
+        let reached = layer.playing();
+        assert!(layer.release(strong));
+        assert_eq!(layer.playing(), reached, "it stands where it was");
+        run(&mut layer, &set, dt, 3);
+        assert!(layer.playing().unwrap().1 > reached.unwrap().1, "and plays on");
+        assert!(layer.play(weak, &set), "guarding nothing");
+        // Played anew, it guards again.
+        assert!(layer.play(strong, &set) && !layer.play(weak, &set));
     }
 
     #[test]
