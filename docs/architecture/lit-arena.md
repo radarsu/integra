@@ -2,8 +2,9 @@
 
 One lit town drawn by integra, Bevy 0.20.1, Godot 4.7.2 and Unreal 5.8 on the same computer, the
 same camera path, the same meshes, maps, lights and fog, each engine's own frame timing recorded.
-Code: `bench/frame/lit/` (generator, integra and Bevy entries, Godot project, Unreal project
-scripts, runner).
+Code: `bench/frame/lit/` (Godot project, Unreal project scripts, runner). The scene's generator and integra's
+and Bevy's entries were Rust and are gone from the tree: they are at engine commit `356683d50`, and the runner
+builds integra's entry again once it is Blood. The scene they wrote is still on radarsu-omen (below).
 
 ## The scene
 

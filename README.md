@@ -242,13 +242,8 @@ order, the same in every build.
 Competitors are the floor, not the target. Every kernel is measured apples to apples (same work,
 same inputs, same accuracy and guarantees) against Bevy natively and against three.js and
 PlayCanvas in WebAssembly, and a speedup may not loosen accuracy, determinism or edge cases.
-[Performance guards](docs/architecture/performance-guards.md) explains the arenas, the guards and
-the frame budgets. The arenas are in [`bench/`](bench), with fixtures of their own, and run here:
-
-```sh
-scripts/bench.sh --quick       # both arenas, judged against bench/guards.json (a smoke check)
-scripts/bench.sh               # the full run; exits non-zero when a guard is broken
-```
+[Performance guards](docs/architecture/performance-guards.md) explains the guards, what was measured
+and the frame budgets; [`bench/`](bench) holds the guards, the competitors' sides and the fixtures.
 
 ## Getting started
 

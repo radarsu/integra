@@ -6,6 +6,11 @@ what was examined and left alone, and what nobody has looked at yet. *Performanc
 [../docs/architecture/performance-guards.md](../docs/architecture/performance-guards.md) says how the arenas measure; this file says where the
 grinding has been and where to go next.
 
+The Rust benches named here (`bench/src/bin/<name>.rs`, the arenas, `frame/{scene,web,native}`) are no longer in the
+tree: the engine is moving to Blood alone. Every one is at engine commit `356683d50`
+(`git show 356683d50:bench/src/bin/<name>.rs`), and the competitors' JavaScript sides stay in `bench/js`. A kernel
+worked on from here is timed in Blood (`blood/bench`).
+
 ## The bar
 
 - **The competitors are the floor, not the target.** The best of three.js (`/work/refs/three.js`),
@@ -37,14 +42,14 @@ grinding has been and where to go next.
   determinism (bit-identical native and WASM wherever that holds today) or edge-case behaviour.
   Prove each with exhaustive or large randomized checks against an f64 oracle. If a change
   alters outputs (seed sequences, tangent orientation), say so in the row's *Trade-off*.
-- **Done means:** the change lands with its `bench/src/bin/<name>.rs` (and `bench/js/` side
-  where the web arena applies), a median-of-interleaved-samples table against the previous
+- **Done means:** the change lands with its case in `blood/bench` (and its `bench/js/` side
+  where the web applies), a median-of-interleaved-samples table against the previous
   production code and every competitor, and its row here.
 
 ## Keeping it current
 
 When an optimization lands, remove its entry from *Not yet* and record the change under *Done*.
-Include the function, benchmark (`bench/src/bin/<name>.rs` unless noted), result against the
+Include the function, benchmark (`blood/bench/<name>.blood` unless noted), result against the
 previous production code and the best competitor, trade-offs, and the commit's `Conversation-Id`.
 Record any open performance requirement under *Below the bar*. A row leaves it only with a win
 (under *Done*) or a proof (under *At the floor*: a cheaper contract, identical code, a trade-off or

@@ -1,29 +1,26 @@
 # Performance guards
 
-How integra is held faster than Bevy, three.js and PlayCanvas on the same work: the arenas, the guards and the budgets.
+How integra is held faster than Bevy, three.js and PlayCanvas on the same work: the guards, what the arenas measured, and the budgets.
 
 integra has to stay faster than the engines a game could otherwise be built on: **Bevy** (Rust),
 **three.js** and **PlayCanvas** (the browser), on the work a real game does, or at worst on par
-where it knowingly spends time on quality they do not have. That is checked, not assumed:
-`bench/` times every engine mechanism a competitor also has, on the same work, in each engine's
-own idiom, and every result is held to a guard.
+where it knowingly spends time on quality they do not have.
+
+The arenas that timed this were Rust and went with it, on the way to an engine that is Blood alone. Their
+last version, runnable, is at engine commit `356683d50` (`git show 356683d50:bench/Cargo.toml`), and what they
+measured stands below and in `bench/optimizations/`. What stays is what holds the Blood engine to the same bar:
 
 ```text
-bench/src/cases/<group>.rs   integra's side of each case: its sizes, its check value, its workload
-bench/src/bevy/<group>.rs    Bevy's side (native)
-bench/js/cases/<group>.mjs   three.js's and PlayCanvas's sides (web)
-bench/fixtures/              the inputs the engine's cases read, owned by the bench (SOURCES.md)
 bench/guards.json            per case and competitor: win | par (and why), floors
-scripts/bench.sh             builds both arenas, runs them, judges: exit 1 on any broken guard
-shinobi-society/tools/bench/   the game's own cases, joined to both arenas when it is present
+bench/js/cases/<group>.mjs   three.js's and PlayCanvas's sides of each case (web); js/<kernel>.mjs of one kernel
+bench/frame/                 whole frames: three.js's side (web/www), Godot's and Unreal's (lit), their runners
+bench/fixtures/              the inputs the cases read, owned by the bench (SOURCES.md)
+bench/src/cases/<group>.rs   the cases in Rust: blood/bench/rust builds them, and they go with the Rust crates
+blood/bench/                 the same cases in Blood, timed against the Rust (blood/scripts/bench.py)
 ```
 
-- **Two arenas, like with like.** *Native*: integra against Bevy, both Rust, both built with the
-  engine's release profile, in one process, single-threaded (the kernel's contract; Bevy on its
-  single-threaded executor). *Web*: the bench crate compiled to WebAssembly with the shipping
-  profile (what the browser client runs) against three.js and PlayCanvas, all in one V8 (Node),
-  PlayCanvas on its null graphics device. Each workload runs wholly inside its engine: one call per
-  run, so no boundary is timed.
+The rules a case and its guard keep:
+
 - **The same work.** Every engine's run returns a check value (a count, a sum of what it
   computed); before anything is timed they must agree (`Agree::Exact` or within a stated
   tolerance), or the case is refused. The engine's cases work on real content the bench owns
@@ -34,42 +31,17 @@ shinobi-society/tools/bench/   the game's own cases, joined to both arenas when 
   thousand entities, 100 figures, 20k scattered props, a 257² map). What only integra's side can
   produce (a skeleton and its keyframes, a map's heights) is handed to the others
   (`cases::fixture_json`), so all of them work on the same data.
-- **The engine alone, or with the game.** The engine's cases read nothing of a game, so `bench/`
-  builds and runs in an export of the engine alone. A case whose point is the game's live content
-  is the game's: walkers in its village as its architecture builds the town (`physics.character`),
-  its HUD every frame of a fight (`ui.frame`), its Great Fireball and a siege of its effects
-  (`vfx.burst`, `vfx.siege`, `vfx.siege_expanded`, `vfx.weigh`, `vfx.price`). Those live with the
-  game in `shinobi-society/tools/bench`, a Cargo workspace of its own that links the bench
-  crate and joins its cases to the engine's (`integra_bench::join`): its binary is the native
-  arena, its WebAssembly module the web one, and `js/sides.mjs` there gives three.js's side of the
-  village walk (`run.mjs --sides`). `scripts/bench.sh --game <dir>` runs a game's arena (the game's own
-  `scripts/bench.sh` passes its `tools/bench`), so a run there times every case; without `--game`
-  it runs the engine's alone. Every report names the game its build joined
-  (`"game"`), and `guards.json` marks the game's guards (`"game": "shinobi-society"`): those are
-  owed only by an arena that ran with that game, and a run of the engine alone lists them as not
-  held instead of failing, while a case marked for the game that ran without it fails, as does any
-  case that ran without a guard.
 - **Fair timing.** Warm up, calibrate runs per sample (≥ 20 ms), then 15 samples interleaved across
   engines (A B C, B C A, …) so the machine's drift hits everyone alike; the score is the ratio of
-  medians (competitor ÷ integra: above 1, integra is faster). Run it on a quiet machine: other
-  heavy work makes every number noisy. Inside Intentic the timing steps
-  (the native arena, `js/run.mjs`) run under `quiet --`, the sandbox's exclusive lane; the builds before
-  them do not.
+  medians (competitor ÷ integra: above 1, integra is faster). Run it on a quiet machine
+  (`quiet -- <command>` inside Intentic): other heavy work makes every number noisy.
 - **Guards are strict.** `win` needs at least 1.2×; `par` at least 0.95×, allowed only where
   integra does more (foot IK, baked occlusion, hydrology) and the reason is written next to it.
-  A measured pair without a guard fails, and so does a guard that is no longer measured. Where
-  integra does far more than any competitor's counterpart (the terrain's baked appearance, its
+  Where integra does far more than any competitor's counterpart (the terrain's baked appearance, its
   droplet erosion and hydrology), the shared mechanism is its own case, guarded `win`, and the
   full pipeline beside it is held to a *budget*: at most N× integra's like-for-like case, in the
-  same run, so the extra quality cannot quietly grow expensive.
-  `scripts/bench.sh --ratchet` records floors at half of each lead more than twice its target, so a
-  100× lead cannot quietly shrink to 2×.
-- **Standing practice.** A new engine mechanism that a competitor also has lands with its case and
-  its guard; a change that breaks a guard is fixed, or the guard's change is argued in review.
-  Competitors are pinned (`bench/Cargo.toml`, `bench/js/package.json` with its lockfile) and
-  bumped on purpose: re-pin, re-run, fix what they overtook, re-ratchet. Mechanisms no competitor
-  has (snapshot hashes and deltas, prediction, recordings, cloth, hair, reactions, scatter, ground
-  cover…) are not guarded, and listed as such.
+  same run, so the extra quality cannot quietly grow expensive. A lead more than twice its target has a
+  floor at half of it, so a 100× lead cannot quietly shrink to 2×.
 - **Kernel optimizations are tracked** in [bench/OPTIMIZATIONS.md](../../bench/OPTIMIZATIONS.md). Its
   *bar* governs that work: research the best algorithm known today (or design a better one). The
   best of three.js, PlayCanvas and Bevy is the floor, and integra may not lose to it on any metric
@@ -92,34 +64,11 @@ shinobi-society/tools/bench/   the game's own cases, joined to both arenas when 
   any effect over its ceiling (Shinobi Society's guide to them is its VFX budgets, in its
   presentation docs).
 
-**Whole frames (the frame arena, `bench/frame/`).** The arenas above time mechanisms, not frames:
-they say nothing of a whole frame's mean or its p95. The frame arena does. One scene
-(`bench/frame/scene`: cubes and icospheres in 8 colours on a jittered grid, each spinning and
-bobbing, a camera circling the field; everything a pure function of the object and the time, the
-same in every engine, its JSON with known answers for the JavaScript sides) is drawn whole, at
-1920×1080 with 4× MSAA, on the bench computer's GPU:
-
-```text
-bench/frame/scene/    the scene (Rust; `frame-scene <count>` prints it as JSON)
-bench/frame/web/      integra (WebAssembly, WebGPU) against three.js's WebGPURenderer in Chrome:
-                      `three-instanced` (an InstancedMesh per shape) and `three-mesh` (a Mesh per
-                      object, how most three.js apps are written); run.mjs
-bench/frame/native/   integra against Bevy (an entity per object, its default multi-threaded,
-                      pipelined app), each a program of its own in a window, both on Vulkan; run.mjs
-```
-
-Each runs `static` (nothing moves), `orbit` (the camera alone), `dynamic` (every object every
-frame) and `churn` (dynamic, and 1/64 of the objects removed and made again every frame), lit by a
-sun alone (`lit`) or with each engine's own sun shadows (`shadows`: not the same work, said with
-the results), at 1k to 64k objects, uncapped and at vsync. Per frame: the interval between
-presented frames, the frame's CPU work and its GPU time from each engine's own timestamp queries;
-per run mean, p50, p95, p99, max and the frames over 16.7 and 33.3 ms. A fresh page or process per
-run, 3 s of warm-up, 15 s measured, engines interleaved over 3 repetitions, each run under `quiet`
-and only while nothing else times on the bench computer (the two runners take turns there).
-Integra keeps its HDR target, sky lighting and composite pass. A constant sky can now be drawn
-by the target clear. Both runners keep their state in the bench
-computer's home folder, `FRAME_ARENA_HOME` (Windows). Neither runner is a guard yet: they are run by
-hand, and each run's `report.json` and `report.md` name the machine, the versions and every caveat.
+**Whole frames (the frame arena).** The arenas above time mechanisms, not frames: they say nothing of a whole
+frame's mean or its p95. The frame arena drew one scene (cubes and icospheres in 8 colours on a jittered grid, each
+spinning and bobbing, a camera circling the field) whole, at 1920×1080 with 4× MSAA, on the bench computer's GPU:
+integra in WebAssembly against three.js's WebGPURenderer in Chrome (`three-instanced`, an InstancedMesh per shape, and
+`three-mesh`, a Mesh per object, how most three.js apps are written), and natively against Bevy.
 
 What they measured on radarsu-omen (RTX 3080 Laptop, i9-11900H, Chrome 159; 2026-12-16, nobody
 signed in there, so uncapped is the comparable pacing), at 16384 objects, frame interval mean /
@@ -157,16 +106,14 @@ all six orders of the old renderer, the updated renderer and instanced three.js.
 16,384 moving objects, deferring leaf baking and specializing plain meshes helped cut
 the median first queue callback from 1,050 to 762 ms. Three.js took 759 ms, with wide
 variation. Integra led on camera-only mean interval and on p95 for 1,024 moving objects.
-Three.js still led on camera-only p95. The frame arena's `--query prewarm=true` prepares
-plain mesh pipelines during loading and counts that time in both first-frame clocks.
+Three.js still led on camera-only p95.
 
 **A lit town against Unreal and Godot.** The arenas above measure kernels and a field of cubes. The
-[lit arena](lit-arena.md) draws one textured, shadowed, fogged town with up to 128 lamps in integra,
+[lit arena](lit-arena.md) drew one textured, shadowed, fogged town with up to 128 lamps in integra,
 Bevy, Godot and Unreal on the same laptop and camera path, and says what could not be matched and
-where integra loses. Run it after a change to the scene pass, the prepass, culling or shadows, with
-Godot in the same run.
+where integra loses.
 
-**Characters in a town.** `physics.character` (the game's case: it runs with the game) walks 64
+**Characters in a town.** `physics.character` (the game's case) walked 64
 walkers for 300 ticks through the wood city's town as the game plans and builds it, each on a
 fixed script of runs, turns and jumps with the game's walker and tuning. integra sweeps each
 through the hulls `pieces_in` gathers near it and over the graded land (`move_character`); three
@@ -174,9 +121,8 @@ moves a `Capsule` through an `Octree` of the same hulls' triangles and the same 
 `games_fps.html` does (five substeps a tick, move, then push out), but 8 levels deep rather than
 16: the town's touching hulls lay faces on one another, and three's Octree splits a node holding
 more than 8 triangles to its last level, which at 16 levels takes more than 3.5 GB of heap. Neither
-Bevy nor PlayCanvas ships a character controller. In WebAssembly the town is planned from the
-game's data installed in the module, as the browser installs it (the native program writes it with
-`--data-part`; the game's `js/sides.mjs` installs it). Each side also audits its own motion once,
+Bevy nor PlayCanvas ships a character controller. three's side is
+`shinobi-society/tools/bench/js/sides.mjs`. Each side also audits its own motion once,
 untimed (walker-ticks ending with the body's centre in a hull, and moves that pass through one),
 reported as the side's notes beside its timing; integra's side refuses to run if any walker ever
 ends a tick in a solid (`integra_physics::embedded`). At walking and jumping speeds three's
