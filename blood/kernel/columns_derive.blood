@@ -1,37 +1,90 @@
 /// `@derive(ig.kernel.Columns)`: the columns of a struct are its fields' in order.
 namespace ig.kernel
 
+/// How many columns or tables a field has: what its type says here, and what a nested struct says of itself.
+priv struct HowMany {
+    known: u64
+    nested: Vec<std.meta.Expr>
+}
+
+/// A field that is a column or a table itself is known by its type, so that a struct of hundreds of them is
+/// numbered while it is derived and not by the code it gets. So is a nested struct that says how many it has
+/// (`@ig.kernel.Columns(columns: 5, tables: 4)`, `said`): each field after one that does not is numbered by code that
+/// asks it, and hundreds of them are more than the compiler derives.
+priv fn count_of(
+    s: std.meta.Schema, f: std.meta.Field, own: [str], other: [str], said: str, nested: std.meta.Expr
+) -> HowMany fails { std.meta.Refused } {
+    let says = std.meta.attr_int(f.attrs, said, -1)?
+    if says >= 0 { return HowMany { known: says.to_u64(), nested: [] } }
+    if own.any({ path => std.meta.is_instance(s, f.ty, path, 1) }) { return HowMany { known: 1, nested: [] } }
+    if other.any({ path => std.meta.is_instance(s, f.ty, path, 1) }) { return HowMany { known: 0, nested: [] } }
+    HowMany { known: 0, nested: [nested] }
+}
+
+priv fn HowMany.and(c: HowMany, more: HowMany) -> HowMany {
+    let nested = c.nested.clone()
+    for count in more.nested { nested.push(count) }
+    HowMany { known: c.known + more.known, nested }
+}
+
+priv fn HowMany.expr(c: HowMany, mut b: std.meta.Builder) -> std.meta.Expr {
+    let sum = std.meta.u64_lit(mut b, c.known)
+    for count in c.nested { sum = quote { $sum + $count } }
+    sum
+}
+
+/// A field that has any, and how many are before its.
+priv struct FieldAt {
+    field: std.meta.Field
+    before: HowMany
+}
+
 /// `call(field, i)` of the field the `i`th is in, `i` there counted from the field's first; `counts` is how many
 /// each field has.
 priv fn route(
-    mut b: std.meta.Builder, fields: Vec<std.meta.Field>, counts: Vec<std.meta.Expr>, i: std.meta.Expr,
+    mut b: std.meta.Builder, fields: Vec<std.meta.Field>, counts: Vec<HowMany>, i: std.meta.Expr,
     call: (mut std.meta.Builder, std.meta.Field, std.meta.Expr) -> std.meta.Expr,
 ) -> std.meta.Expr {
-    // Where each field's start.
-    let starts: Vec<std.meta.Expr> = [std.meta.u64_lit(mut b, 0)]
-    for k in 0..fields.len() {
-        let (before, count) = (starts[k], counts[k])
-        starts.push(quote { $before + $count })
+    let places: Vec<FieldAt> = []
+    let before = HowMany { known: 0, nested: [] }
+    for k in 0..counts.len() {
+        let count = counts[k].clone()
+        if count.known > 0 || count.nested.len() > 0 {
+            places.push(FieldAt { field: fields[k].clone(), before: before.clone() })
+        }
+        before = before.and(count)
     }
-    let last = fields.len() - 1
-    let start = starts[last]
-    let at = quote { $i - ($start) }
-    let out = call(mut b, fields[last], at)
-    for back in 0..last {
-        let k = last - 1 - back
-        let (from, end) = (starts[k], starts[k + 1])
-        let here = quote { $i - ($from) }
-        let one = call(mut b, fields[k], here)
-        out = quote { if $i < ($end) { $one } else { $out } }
-    }
-    out
+    // None has any: the first says that there is no such one.
+    if places.len() == 0 { return call(mut b, fields[0], i) }
+    branch(mut b, places, i, 0, places.len(), call)
 }
 
-priv fn total(mut b: std.meta.Builder, counts: Vec<std.meta.Expr>) -> std.meta.Expr {
-    let sum = std.meta.u64_lit(mut b, 0)
-    for count in counts { sum = quote { $sum + $count } }
-    sum
+/// Halved at each `if`: a game has hundreds of columns.
+priv fn branch(
+    mut b: std.meta.Builder, places: Vec<FieldAt>, i: std.meta.Expr, lo: u64, hi: u64,
+    call: (mut std.meta.Builder, std.meta.Field, std.meta.Expr) -> std.meta.Expr,
+) -> std.meta.Expr {
+    if hi - lo == 1 {
+        let from = places[lo].before.expr(mut b)
+        let at = quote { $i - ($from) }
+        return call(mut b, places[lo].field, at)
+    }
+    let mid = lo + (hi - lo) / 2
+    let end = places[mid].before.expr(mut b)
+    let low = branch(mut b, places, i, lo, mid, call)
+    let high = branch(mut b, places, i, mid, hi, call)
+    quote { if $i < ($end) { $low } else { $high } }
 }
+
+priv fn total(mut b: std.meta.Builder, counts: Vec<HowMany>) -> std.meta.Expr {
+    let sum = HowMany { known: 0, nested: [] }
+    for count in counts { sum = sum.and(count) }
+    sum.expr(mut b)
+}
+
+/// The types that are one column, and those that are one table.
+priv const COLUMNS: [str; 2] = ["ig.kernel.Column", "ig.kernel.One"]
+priv const TABLES: [str; 3] = ["ig.kernel.Defs", "ig.kernel.Setting", "ig.kernel.Table"]
 
 @budget(max_steps: 5000000)
 pub fn derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
@@ -39,8 +92,15 @@ pub fn derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
         std.meta.check_target_non_linear(s)?
         let kept: Vec<std.meta.Field> = []
         let state: Vec<std.meta.Field> = []
+        let carried: Vec<std.meta.Field> = []
         for f in s.fields() {
-            if std.meta.attr_bool(f.attrs, "derived")? { kept.push(f.clone()) } else { state.push(f.clone()) }
+            if std.meta.attr_bool(f.attrs, "derived")? {
+                kept.push(f.clone())
+            } else if std.meta.attr_bool(f.attrs, "carried")? {
+                carried.push(f.clone())
+            } else {
+                state.push(f.clone())
+            }
         }
         if state.len() == 0 {
             fail std.meta.Refused { field: "", reason: "a world's state has at least one column" }
@@ -48,8 +108,8 @@ pub fn derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
         let b = std.meta.builder(s)
         let empty = std.meta.declared_use(s, "std.Default")?
 
-        let columns: Vec<std.meta.Expr> = []
-        for f in state { columns.push(quote { $(s.trait_def).count::<$(f.ty)>() }) }
+        let columns: Vec<HowMany> = []
+        for f in state { columns.push(count_of(s, f, COLUMNS, TABLES, "columns", quote { $(s.trait_def).count::<$(f.ty)>() })?) }
 
         let one = std.meta.param(mut b, 0)
         let two = std.meta.param(mut b, 1)
@@ -60,7 +120,14 @@ pub fn derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
         let fresh: Vec<std.meta.FieldInit> = []
         let replica: Vec<std.meta.FieldInit> = []
         for f in state {
-            fresh.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $(s.trait_def).fresh::<$(f.ty)>() } })
+            let (has, holds) = (std.meta.attr_int(f.attrs, "columns", -1)?, std.meta.attr_int(f.attrs, "tables", -1)?)
+            let new = if has >= 0 && holds >= 0 {
+                let (has, holds) = (std.meta.u64_lit(mut b, has.to_u64()), std.meta.u64_lit(mut b, holds.to_u64()))
+                quote { $(s.trait_def).fresh_said::<$(f.ty)>($has, $holds) }
+            } else {
+                quote { $(s.trait_def).fresh::<$(f.ty)>() }
+            }
+            fresh.push(std.meta.FieldInit { name: f.name.clone(), value: new })
             replica.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $(s.trait_def).replica::<$(f.ty)>($one.$(f.name)) } })
         }
         for f in kept {
@@ -68,19 +135,38 @@ pub fn derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
             replica.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $empty.default::<$(f.ty)>() } })
         }
 
+        for f in carried {
+            fresh.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $empty.default::<$(f.ty)>() } })
+            replica.push(std.meta.FieldInit { name: f.name.clone(), value: quote { $one.$(f.name).clone() } })
+        }
+
         let become: Vec<std.meta.Expr> = []
+        let carry: Vec<std.meta.Expr> = []
+        let lend: Vec<std.meta.Expr> = []
         let settle: Vec<std.meta.Expr> = []
         let forget: Vec<std.meta.Expr> = []
         let forget_many: Vec<std.meta.Expr> = []
         let adopt: Vec<std.meta.Expr> = []
         let stamps: Vec<std.meta.Expr> = []
+        let digests: Vec<std.meta.Expr> = []
         for f in state {
             become.push(quote { $(s.trait_def).become::<$(f.ty)>(mut $one.$(f.name), $two.$(f.name)) })
+            carry.push(quote { $(s.trait_def).carry::<$(f.ty)>(mut $one.$(f.name), $two.$(f.name)) })
+            lend.push(quote { $(s.trait_def).lend::<$(f.ty)>(mut $one.$(f.name), mut $two.$(f.name)) })
             settle.push(quote { $(s.trait_def).settle::<$(f.ty)>(mut $one.$(f.name)) })
             forget.push(quote { $(s.trait_def).forget::<$(f.ty)>(mut $one.$(f.name), $two) })
             forget_many.push(quote { $(s.trait_def).forget_many::<$(f.ty)>(mut $one.$(f.name), $two) })
             adopt.push(quote { $(s.trait_def).adopt::<$(f.ty)>(mut $one.$(f.name), $two.$(f.name), $three) })
             stamps.push(quote { $(s.trait_def).stamps::<$(f.ty)>($one.$(f.name), mut $two) })
+            digests.push(quote { $(s.trait_def).digests::<$(f.ty)>($one.$(f.name), mut $two, mut $three) })
+        }
+        for f in carried {
+            carry.push(quote {
+                if $two.$(f.name).stamp != 0 && $one.$(f.name).stamp != $two.$(f.name).stamp {
+                    $one.$(f.name) = $two.$(f.name).clone()
+                }
+            })
+            lend.push(quote { std.mem.swap(mut $one.$(f.name), mut $two.$(f.name)) })
         }
 
         let info = route(mut b, state, columns, one) { mut b, f, at => quote { $(s.trait_def).info::<$(f.ty)>($at) } }
@@ -119,6 +205,8 @@ pub fn derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
             std.meta.ImplFn { name: "fresh", overflow: .Default, body: quote { $(s.target) { ..$fresh } } },
             std.meta.ImplFn { name: "replica", overflow: .Default, body: quote { $(s.target) { ..$replica } } },
             std.meta.ImplFn { name: "become", overflow: .Default, body: std.meta.block_stmts(mut b, become) },
+            std.meta.ImplFn { name: "carry", overflow: .Default, body: std.meta.block_stmts(mut b, carry) },
+            std.meta.ImplFn { name: "lend", overflow: .Default, body: std.meta.block_stmts(mut b, lend) },
             std.meta.ImplFn { name: "settle", overflow: .Default, body: std.meta.block_stmts(mut b, settle) },
             std.meta.ImplFn { name: "forget", overflow: .Default, body: std.meta.block_stmts(mut b, forget) },
             std.meta.ImplFn { name: "forget_many", overflow: .Default, body: std.meta.block_stmts(mut b, forget_many) },
@@ -126,6 +214,7 @@ pub fn derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
             std.meta.ImplFn { name: "info", overflow: .Wrap, body: info },
             std.meta.ImplFn { name: "stamp", overflow: .Wrap, body: stamp },
             std.meta.ImplFn { name: "stamps", overflow: .Default, body: std.meta.block_stmts(mut b, stamps) },
+            std.meta.ImplFn { name: "digests", overflow: .Default, body: std.meta.block_stmts(mut b, digests) },
             std.meta.ImplFn { name: "rows", overflow: .Wrap, body: rows },
             std.meta.ImplFn { name: "digest", overflow: .Wrap, body: digest },
             std.meta.ImplFn { name: "put", overflow: .Wrap, body: put },
@@ -137,7 +226,7 @@ pub fn derive_columns(s: std.meta.Schema) -> std.meta.DerivePlan {
             std.meta.ImplFn { name: "write_json", overflow: .Wrap, body: write_json },
             std.meta.ImplFn { name: "read_json", overflow: .Wrap, body: read_json },
         ]
-        for f in derive_tables(mut b, s, state, columns) { fns.push(f.clone()) }
+        for f in derive_tables(mut b, s, state, columns)? { fns.push(f.clone()) }
         std.meta.emit(b, fns)
     } catch {
         std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },

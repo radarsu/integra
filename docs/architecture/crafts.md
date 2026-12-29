@@ -1,6 +1,6 @@
 # Crafts
 
-Man-made things as data (`crates/craft`): what a smith, a joiner or a lacquerer makes, written as a JSON recipe and made into a game's model (GLB, maps and all) without a modelling program. A sword, a bow, a chest, a lantern.
+Man-made things as data (`blood/craft`): what a smith, a joiner or a lacquerer makes, written as a JSON recipe and made into a game's model (GLB, maps and all) without a modelling program. A sword, a bow, a chest, a lantern.
 
 What lives, or was carved free-hand, does not start here: it starts from a scan or a sculpt ([models](models.md)). Gear fitted to a body starts in a tool of its own, which has only its surfaces baked here (*A bake for another tool*, below).
 
@@ -18,7 +18,7 @@ integra-craft make RECIPE.json --out DIR [--draft]     # the same under DIR inst
 integra-craft bake JOB.json                            # a surface another tool made
 ```
 
-`integra-craft` is a binary of its own, so that a tool never builds a game to bake a bowl. A full bake takes from a few seconds to a minute; `--draft` (half the size, a dozen rays) one or two seconds. A draft is to be looked at, so it is never written where a game reads.
+`integra-craft` (`blood build craft --release -o integra-craft`, in `blood/`) is a binary of its own, so that a tool never builds a game to bake a bowl. A full bake takes from a few seconds to a minute; `--draft` (half the size, a dozen rays) one or two seconds. A draft is to be looked at, so it is never written where a game reads.
 
 ## A recipe
 
@@ -93,7 +93,7 @@ Those last three are what a photograph cannot know. Lacquer goes at edges, dirt 
 
 ## A bake for another tool
 
-`integra-craft bake JOB.json` takes a surface as arrays (`JOB.bin`), with its materials as surfaces and, if it has one, a detailed surface to take its form from (`high`, looked for within `cage` metres), and gives back the maps, where each corner lies on them and which way it faces. `integra_craft::job` says how both files are laid out.
+`integra-craft bake JOB.json` takes a surface as arrays (`JOB.bin`), with its materials as surfaces and, if it has one, a detailed surface to take its form from (`high`, looked for within `cage` metres), and gives back the maps, where each corner lies on them and which way it faces. `blood/craft/job.blood` says how both files are laid out.
 
 ## Judged how
 

@@ -1,0 +1,283 @@
+/// What is heavy, found by measuring and never declared: whatever goes on in the game (a technique used, an effect
+/// playing, a weather, a building burning or coming down) weighed by what the frames cost while it goes on, against
+/// what they cost right before it began.
+///
+/// The client says every frame what goes on, by name ([[Happenings.observe]]'s `going`), from what its world holds:
+/// nothing has to say of itself that it is heavy, so a new technique or event is weighed the first time it happens.
+/// From the frame's line come its costs: its laps (`ms`, together the page's thread), each layer's share of them
+/// (`costs`) and the GPU's passes (`gpu`).
+///
+/// Each happening is weighed once it is over ([[LINGERS_MS]] after it was last named, so what it leaves is counted
+/// with it), or [[LONGEST_MS]] into one that goes on, as a `weighed` event:
+///
+/// - `cpu_ms`, `gpu_ms`: what the mean frame cost over the frames before it; `spike_ms`, what its dearest frame cost
+///   the page's thread over them; `seconds`, how long it went on;
+/// - `heavy`: whether any of them is past [[HEAVY_MS]] (the means) or [[SPIKE_MS]] (one frame);
+/// - `parts`: where it went, the most first;
+/// - `with`: what else began while it went on. A frame has one cost and several things may go on in it, so a
+///   happening is weighed alone only where it happened alone (a bench's stretch, a quiet moment); among others, read
+///   it with these.
+///
+/// A heavy one is said each time it happens (at most every [[HEAVY_EVERY_MS]]), a light one now and then
+/// ([[LIGHT_EVERY_MS]]): a name never said never happened.
+namespace ig.web
+
+/// The event a happening weighed is.
+pub const WEIGHED: str = "weighed"
+
+/// Milliseconds a frame a happening adds, on the page's thread or on the GPU, to be heavy: a sixteenth of a frame at
+/// 60 frames a second.
+pub const HEAVY_MS: f64 = 1.0
+/// Milliseconds one frame of it adds to the page's thread to be heavy whatever its mean: half such a frame, which
+/// with the half the rest of a game takes is a frame missed.
+pub const SPIKE_MS: f64 = 8.0
+/// How long after it was last named a happening is over, ms.
+pub const LINGERS_MS: f64 = 400.0
+/// How long one that goes on is watched before it is weighed, ms: a storm's onset, not its hour.
+pub const LONGEST_MS: f64 = 10_000.0
+/// How often one name is said while it is heavy, and while it is light, ms.
+pub const HEAVY_EVERY_MS: f64 = 2_000.0
+pub const LIGHT_EVERY_MS: f64 = 20_000.0
+
+/// How long the frames before a happening are looked back over, ms (a running mean's time).
+priv const USUAL_MS: f64 = 1_000.0
+/// How long the frames must have been judged before anything is weighed against them, ms.
+priv const SETTLED_MS: f64 = 2_000.0
+/// The parts a verdict names, and the least of one named, ms.
+priv const PARTS_SAID: u64 = 4
+priv const LEAST_PART_MS: f64 = 0.05
+/// The most of what else began a verdict names.
+priv const WITH_SAID: u64 = 6
+
+/// One thing a frame's time goes to.
+@derive(Eq, Ord)
+priv enum TimePart {
+    /// All of the page's thread, all of the GPU.
+    Cpu
+    Gpu
+    /// One part of either, as a verdict names it.
+    Of { name: str }
+}
+
+priv fn TimePart.on_gpu(p: TimePart) -> bool {
+    match p { .Gpu => true, .Cpu => false, .Of { name } => name.starts_with("gpu ") }
+}
+
+/// What a frame spent on the part at `at`.
+@derive(Copy)
+priv struct PartCost { at: u64, ms: f64 }
+
+/// What is going on, and what the frames cost without it.
+pub struct Happenings {
+    /// Every part met, by its place in the lists below.
+    priv places: Sorted<TimePart, u64> = Sorted.new()
+    priv names: Vec<TimePart> = []
+    /// What each part has cost a frame lately.
+    priv usual: Vec<f64> = []
+    /// This frame's costs by part.
+    priv costs: Vec<PartCost> = []
+    priv now: Vec<f64> = []
+    priv going: Sorted<str, Ongoing> = Sorted.new()
+    /// When each name was last said.
+    priv said: Sorted<str, f64> = Sorted.new()
+    /// When the frames began to be judged, and the last one.
+    priv since: Option<f64> = .None
+    priv last: f64 = 0.0
+}
+
+pub fn Happenings.new() -> Happenings { Happenings {} }
+
+/// One happening, from its first frame.
+priv struct Ongoing {
+    since: f64
+    /// When it was last named.
+    named: f64
+    /// What each part cost a frame before it, and has cost since: the frames summed, and how many of them were timed
+    /// on the page's thread and on the GPU (which times only some).
+    before: Vec<f64>
+    sums: Vec<f64> = []
+    frames: u32 = 0
+    gpu_frames: u32 = 0
+    /// The page's thread's dearest frame since.
+    spike: f64 = 0.0
+    beside: Vec<str> = []
+    /// Weighed already, and still going on.
+    is_said: bool
+}
+
+/// A frame's `line` as it goes into the flight log, at `now_ms`, with the names of what is `going` on in it; what is
+/// over, weighed (each a [[WEIGHED]] event's fields). A frame not judged (behind the veil, the page hidden) starts
+/// everything again.
+pub fn Happenings.observe(
+    mut h: Happenings, now_ms: f64, is_judged: bool, line: std.json.Value, going: [str]
+) -> Vec<std.json.Value> {
+    if !is_judged {
+        let said = std.mem.replace(mut h.said, Sorted.new())
+        h = Happenings { said }
+        return []
+    }
+    let since = h.since ?? now_ms
+    h.since = .Some(since)
+    let is_settled = now_ms - since >= SETTLED_MS
+    let is_timed = h.read(line)
+    // What began: against the frames before this one.
+    for name in going { h.name(name, now_ms, is_settled) }
+    for i in 0..h.going.rows.len() {
+        if h.going.rows[i].is_said { continue }
+        let sums = std.mem.take(mut h.going.rows[i].sums)
+        while sums.len() < h.names.len() { sums.push(0.0) }
+        h.going.rows[i].frames += 1
+        if is_timed { h.going.rows[i].gpu_frames += 1 }
+        for one in h.costs {
+            sums[one.at] += one.ms
+            if h.names[one.at] is .Cpu {
+                let before = if one.at < h.going.rows[i].before.len() { h.going.rows[i].before[one.at] } else { 0.0 }
+                h.going.rows[i].spike = h.going.rows[i].spike.max(one.ms - before)
+            }
+        }
+        h.going.rows[i].sums = sums
+    }
+    h.follow(now_ms, is_timed)
+    h.weigh(now_ms)
+}
+
+/// `name` is going on at `now_ms`, from now on unless it was already.
+priv fn Happenings.name(mut h: Happenings, name: str, now_ms: f64, is_settled: bool) {
+    if h.going.find(name) is .Some(at) { h.going.rows[at].named = now_ms; return }
+    for i in 0..h.going.rows.len() {
+        if h.going.rows[i].beside.len() < WITH_SAID && !h.going.rows[i].beside.any({ one => one == name }) {
+            h.going.rows[i].beside.push(name.clone())
+        }
+    }
+    let begun = Ongoing { since: now_ms, named: now_ms, before: h.usual.clone(), is_said: !is_settled }
+    let _ = h.going.put(name.clone(), begun)
+}
+
+/// The frame's costs by part, and whether the GPU's are among them.
+priv fn Happenings.read(mut h: Happenings, line: std.json.Value) -> bool {
+    h.costs.clear()
+    let finer = line.get_view("costs")
+    let cpu: f64 = 0.0
+    if line.get_view("ms") is .Some(phases) {
+        in_name_order(phases) { phase, ms =>
+            let ms = ms.as_f64() ?? 0.0
+            cpu += ms
+            // A phase told part by part says where it went better than the whole of it does.
+            let is_told = if finer is .Some(told) { told.get_view(phase) is .Some(_) } else { false }
+            if !is_told { h.add(.Of { name: phase.clone() }, ms) }
+        }
+    }
+    if finer is .Some(finer) {
+        in_name_order(finer) { phase, parts =>
+            in_name_order(parts) { part, ms => h.add(.Of { name: "$phase $part" }, ms.as_f64() ?? 0.0) }
+        }
+    }
+    h.add(.Cpu, cpu)
+    let .Some(gpu) = line.get_view("gpu") else { return false }
+    let .Some(total) = gpu.get_view("total_ms") else { return false }
+    let .Some(all) = total.as_f64() else { return false }
+    h.add(.Gpu, all)
+    if gpu.get_view("ms") is .Some(passes) {
+        in_name_order(passes) { pass, ms => h.add(.Of { name: "gpu $pass" }, ms.as_f64() ?? 0.0) }
+    }
+    true
+}
+
+priv fn Happenings.add(mut h: Happenings, move part: TimePart, ms: f64) {
+    let at = if h.places.find(part) is .Some(at) { h.places.rows[at] } else {
+        h.names.push(part.clone())
+        let _ = h.places.put(part, h.names.len() - 1)
+        h.names.len() - 1
+    }
+    h.costs.push(PartCost { at, ms })
+}
+
+/// Each field of an object, in the order of their names.
+priv fn in_name_order(value: std.json.Value, each: (str, std.json.Value) -> ()) {
+    let .Object { keys, values } = value else { return }
+    let order: Vec<u64> = [i for i in 0..keys.len()]
+    order.sort_by { a, b => keys.get(a).cmp(keys.get(b)) }
+    for i in order { each(keys.get(i), values.get(i)) }
+}
+
+/// The frame into what frames usually cost. A part it did not have cost it nothing.
+priv fn Happenings.follow(mut h: Happenings, now_ms: f64, is_timed: bool) {
+    let share = if h.last == 0.0 { 1.0 } else { 1.0 - std.f64.exp(-(now_ms - h.last).max(0.0) / USUAL_MS) }
+    h.last = now_ms
+    h.now.clear()
+    for _ in 0..h.names.len() { h.now.push(0.0) }
+    for one in h.costs { h.now[one.at] = one.ms }
+    let known = h.usual.len()
+    while h.usual.len() < h.names.len() { h.usual.push(0.0) }
+    for at in 0..h.now.len() {
+        let on_gpu = h.names[at].on_gpu()
+        if on_gpu && !is_timed { continue }
+        // The GPU's first timing comes some frames in: it is all there is to go by.
+        let share = if at >= known && on_gpu { 1.0 } else { share }
+        h.usual[at] += (h.now[at] - h.usual[at]) * share
+    }
+}
+
+/// What is over, or has gone on long enough, weighed.
+priv fn Happenings.weigh(mut h: Happenings, now_ms: f64) -> Vec<std.json.Value> {
+    let found: Vec<std.json.Value> = []
+    let at: u64 = 0
+    while at < h.going.len() {
+        let is_over = now_ms - h.going.rows[at].named >= LINGERS_MS
+        if !h.going.rows[at].is_said && (is_over || now_ms - h.going.rows[at].since >= LONGEST_MS) {
+            h.going.rows[at].is_said = true
+            let name = h.going.key(at)
+            let weight = h.going.rows[at].weight(h.names)
+            let every = if weight.is_heavy { HEAVY_EVERY_MS } else { LIGHT_EVERY_MS }
+            let is_due = if h.said.find(name) is .Some(last) { now_ms - h.said.rows[last] >= every } else { true }
+            if is_due {
+                found.push(h.going.rows[at].verdict(name, weight, h.names))
+                let _ = h.said.put(name, now_ms)
+            }
+        }
+        if is_over { let _ = h.going.remove_at(at) } else { at += 1 }
+    }
+    found
+}
+
+/// What a happening added to the frames it went on in: a mean frame's on the page's thread and on the GPU, and part
+/// by part, the most first.
+priv struct Weighed { cpu: f64, gpu: Option<f64>, added: Vec<PartCost>, is_heavy: bool }
+
+priv fn Ongoing.weight(g: Ongoing, names: [TimePart]) -> Weighed {
+    let added: Vec<PartCost> = []
+    let (cpu, gpu): (f64, Option<f64>) = (0.0, .None)
+    for at in 0..g.sums.len() {
+        let on_gpu = names[at].on_gpu()
+        let frames = if on_gpu { g.gpu_frames } else { g.frames }
+        // The GPU not timed before it began says nothing of what it added.
+        if frames == 0 || on_gpu && at >= g.before.len() { continue }
+        let ms = g.sums[at] / frames.to_f64() - (if at < g.before.len() { g.before[at] } else { 0.0 })
+        match names[at] {
+            .Cpu => cpu = ms,
+            .Gpu => gpu = .Some(ms),
+            .Of { name: _ } => added.push(PartCost { at, ms }),
+        }
+    }
+    added.sort_by { a, b => by_number(b.ms, a.ms) }
+    let gpu_heavy = if gpu is .Some(ms) { ms >= HEAVY_MS } else { false }
+    Weighed { cpu, gpu, added, is_heavy: cpu >= HEAVY_MS || gpu_heavy || g.spike >= SPIKE_MS }
+}
+
+/// What it weighed, as the event says it.
+priv fn Ongoing.verdict(g: Ongoing, name: str, weight: Weighed, names: [TimePart]) -> std.json.Value {
+    let parts = std.json.object()
+    let said: u64 = 0
+    for one in weight.added {
+        if said == PARTS_SAID || one.ms < LEAST_PART_MS { break }
+        if names[one.at] is .Of { name } { parts.push(name, number(round(one.ms, 2))) }
+        said += 1
+    }
+    let gpu: std.json.Value = if weight.gpu is .Some(ms) { number(round(ms, 2)) } else { .Null }
+    ig.kernel.json_object([
+        ("name", ig.kernel.json_str(name)), ("heavy", .Bool { value: weight.is_heavy })
+        ("seconds", number(round((g.named - g.since) / 1e3, 2))), ("cpu_ms", number(round(weight.cpu, 2)))
+        ("gpu_ms", gpu), ("spike_ms", number(round(g.spike, 1))), ("parts", parts.finish())
+        ("with", list_of([ig.kernel.json_str(one) for one in g.beside]))
+    ])
+}

@@ -1,6 +1,6 @@
 # ig.gpu
 
-The GPU behind one interface: what the `wgpu` crate is to the Rust renderer. A `Gpu` turns descriptors into
+The GPU behind one interface. A `Gpu` turns descriptors into
 handles and lists of commands into pictures, over wgpu-native on a computer and WebGPU in a browser.
 
 **Everything is recorded.** Making a buffer, writing to it, drawing and releasing only append words to a list, so
@@ -111,15 +111,14 @@ A backend is four functions, described in `driver.blood`, that carry out the str
 
 ## Not covered
 
-Of what the Rust renderer uses: the driver's pipeline cache (the Rust shares one in memory between the pipelines of a
-run, and writes no file; wgpu-native has no function to make one or to hand it over), a layout taken from a pipeline (one test),
-`LoadOp::DontCare` (clear instead: as cheap on a tiled GPU), and downlevel flags (`Baseline` and `format_caps` say
-it). Of the rest of WebGPU: stencil, immediates, indirect dispatch, occlusion queries, copies from a buffer to a
+The driver's pipeline cache (wgpu-native has no function to make one or to hand it over), a layout taken from a pipeline (one test),
+`LoadOp.DontCare` (clear instead: as cheap on a tiled GPU), and downlevel flags (`Baseline` and `format_caps` say
+it). Nor, of the rest of WebGPU: stencil, immediates, indirect dispatch, occlusion queries, copies from a buffer to a
 texture (`write_texture` does it).
 
 Native Windows is not written: the C functions are found with `dlopen`. On a computer wgpu-native ends the program
 where it takes a mistake for fatal: submitting work whose buffer or texture was destroyed meanwhile, a bundle that
 does not validate. A surface that cannot be what it is told is refused here before it gets there, and nothing but
 letting go reaches a device that is gone; but a loss that wgpu-native first meets while it submits, waits or asks for a
-frame is the end of the program too, where the Rust starts again. A window whose device goes between a frame's `acquire`
+frame is the end of the program too. A window whose device goes between a frame's `acquire`
 and its `present` keeps that surface.

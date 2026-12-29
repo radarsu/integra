@@ -1,14 +1,14 @@
 # UI as data
 
-UI documents (`crates/ui`, JSON): flexbox trees bound to per-frame values, laid out, animated and painted into quads.
+UI documents (`blood/ui`, JSON): flexbox trees bound to per-frame values, laid out, animated and painted into quads.
 
-The UI is written, like the characters. A document (`crates/ui`, JSON) is a tree of nodes with
+The UI is written, like the characters. A document (`blood/ui`, JSON) is a tree of nodes with
 CSS-like flexbox styles (laid out by taffy), in reference pixels of a 1080-line screen that scale
 with the real one; nodes are boxes, text, bars, rings, SVG icons and images the program draws (a
 minimap), and their visual properties
 bind to the frame's values with `"$name"` (text with `{name}`, a number in it written as a figure
 names: `{speed:1}`, `{left:clock}` "4:05", `{left:clock.1}`, `{left:countdown}` "2.7" or "24",
-`{price:compact}` "12k", `{coins:grouped}` "12,345"; the spellings are `integra_math::figures`,
+`{price:compact}` "12k", `{coins:grouped}` "12,345"; the spellings are `blood/math/figures.blood`,
 which a program writing the same words uses too). Templates make repeated parts (skill slots) one
 definition, and a node that says `repeat` is so many copies of itself, each told its index
 (`@{k}`), as many of them present as a `count` value says (a meter's pips). A condition
@@ -18,14 +18,14 @@ definition, and a node that says `repeat` is so many copies of itself, each told
 ```text
 document.json + fonts + SVG icons ─► Ui ─┐
 game state ─► values (written in place) ─┤
-game state ─► images (RGBA, when changed)┴► layout · animate · paint ─► quads + atlas ─► integra-render (after the scene)
+game state ─► images (RGBA, when changed)┴► layout · animate · paint ─► quads + atlas ─► ig.render (after the scene)
                                                                     └► Report: nodes, warnings, sounds
 ```
 
 - **The game says what, the document says how.** The game's presentation reads the world into the
   frame's values (in Shinobi Society `health_fraction`, `slot.lmb.cooldown`, …); everything about
   placement, colour and motion is in the UI document (its HUD's `hud.json`). Values are written in place, not built as a tree each
-  frame: `Values::write(prefix, &part)` walks any `serde::Serialize` value (a struct's fields and a
+  frame: `Values.write(prefix, part)` walks any `ig.ui.Written` value (a struct's fields and a
   map's entries by name, a list's items by index) and sets each dotted leaf where it is, and a
   write meeting the names the last one under its prefix met searches for none of them. A part
   whose hidden shape is its `Default` names the same names every frame, so a frame written over
@@ -33,7 +33,7 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   bound to it draws that many copies of a pip, and a numeric condition (`"$held > @{n}"`) lights
   them.
 - **Pictures are the game's, framing is the document's.** What values cannot say (the ground
-  around you) the game draws itself and hands over by name (`Ui::set_image`); an `image` node
+  around you) the game draws itself and hands over by name (`Ui.set_image`); an `image` node
   places it, clips it (`"radius": "full"`: a circle) and turns it (`rotate`, bound to a value),
   so turning the camera costs no redraw. Shinobi Society's minimap samples the
   world afresh, through the same `Ground` queries and `Block`s the rules collide with, at least
@@ -43,7 +43,7 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   kept on screen; `reset`, bound to whom it shows, makes it start over (bars snap, no trail,
   entrances under it play again) when that changes. Nameplates over figures in the world are fixed slots placed this way, so the
   document still says how they look. What every such label shares is the engine's
-  (`integra_ui::pin`): whether its point shows through the camera as drawn (`Eye`, `visible`,
+  (`blood/ui/pin.blood`): whether its point shows through the camera as drawn (`Eye`, `visible`,
   faded towards its range's end), which slot shows what (`Pool`: kept, lingering, a new `reset`
   id), labels rising from a point (`Risers`), labels kept apart on screen (`Stack`), a marker that
   must always show kept within a ring round the screen's middle and, out of view, an arrow on it
@@ -59,7 +59,7 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   (reported with opacity 0). It is measured at its laid-out size, so a name's real width keeps
   names apart, not a guess from its letters.
 - **Notices one at a time.** A place of the screen where notices are told (a banner across the
-  top, a slip in a corner) is `integra_ui::notices`: a catalogue (JSON) lists what may hang there
+  top, a slip in a corner) is `blood/ui/notices.blood`: a catalogue (JSON) lists what may hang there
   as takeovers (owning it while their source shows them), news (kept from the frame its source
   shows it, told once each in turn, for its `dwell`, or its `least` while more waits, dropped
   past `expires`) and ambient notices (shown while nothing else is), a `breath` between two,
@@ -81,7 +81,7 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   `"fade": false` has it there whole at once: a number struck into view), all from `dt`: no
   clock, no I/O,
   so a tool lays a frame out exactly as the browser does. A node's `sound` is reported, never
-  played: as its entrance starts showing it, or as its flash starts, the frame's `Report::sounds`
+  played: as its entrance starts showing it, or as its flash starts, the frame's `Report.sounds`
   names it, and the program plays it (or holds it, under a loading screen).
 - **Feedback is part of the format.** Each frame reports every node with an `id` and where it
   landed, and warns about values that are missing, text that overflows its box, glyphs the font
@@ -89,8 +89,8 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   promises to leave to the game, such as the middle of an action game's view) by a node that does
   not name the zone, or by an `image` node whose picture was never handed over. `integra ui
   render` draws it into a PNG on the CPU (it touches no GPU), with the values and pictures the
-  game itself gives tools (`Presenter::ui_values`, live or its scripted preview;
-  `Presenter::ui_images`).
+  game itself gives tools (`Presenter.ui_values`, live or its scripted preview;
+  `Presenter.ui_images`).
 - **One bundle, one frame.** The renderer draws the quads in a pass after the scene's post-processing
   (so UI colours are never lit, graded or tone mapped), on the same device and target, antialiased
   in the shader (rounded rectangles, rings and clock sweeps are distance fields); glyphs (ab_glyph)
@@ -98,11 +98,11 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   part that changed: a minimap redrawn in place uploads its own texels). Full, it lets go
   what was drawn least lately, and when what is on screen does not fit it grows (up to 4,096
   texels a side).
-  `integra_ui::raster` is
+  `ig.ui.raster` is
   that shader's CPU twin, for tools that must not touch a GPU: the same maths, blended the same
   way into an sRGB image, so the two change together.
 - **What stands still is not drawn again.** A document is painted in pieces of a couple of dozen
-  nodes (`ui/kept.rs`), and a piece whose values, places, pictures and animations are what they
+  nodes (`blood/web/ui.blood`), and a piece whose values, places, pictures and animations are what they
   were a frame ago stands as it was painted, in its row of the frame's quads. Only what changed is
   laid out and painted, and only the changed range of quads is written, so an eased value comes to
   rest exactly (within a ten-thousandth of where it is going it is there).
@@ -136,7 +136,7 @@ third of the size, every word of it. A document may have other forms for such sc
   does: however a window is resized, what is on it changes its arrangement at one size and never
   jumps in size. Drawn alike, the document as it is written is shown.
 - **What a screen looks, not how many pixels it has.** A `scale` is in CSS pixels to a reference
-  pixel. The program says how many of the screen's own pixels are in one (`Ui::set_density`: a
+  pixel. The program says how many of the screen's own pixels are in one (`Ui.set_density`: a
   browser's `devicePixelRatio`), so a phone's sharp screen is as small as it is, and a page zoomed
   in is read in larger letters.
 - **`on` is laid over the node** in that form, object by object (`style`, `args`), before it repeats
@@ -152,15 +152,15 @@ third of the size, every word of it. A document may have other forms for such sc
   another (a window resized, a phone turned) keeps what both have as it stood, by its `id`: no bar
   fills again, no entrance plays again.
 - **A program placing things among a document's own** asks the same question the interface does:
-  `integra_ui::screens::Screens` gives a screen's form and its scale, `pin::Eye` carries the screen
-  (`Eye::on`).
+  `ig.ui.Screens` gives a screen's form and its scale, `ig.ui.Eye` carries the screen
+  (`Eye.on`).
 - **Checking.** `integra ui render --size 844x390` draws a phone's (`--density 3` as sharp as one, to
-  look at) and reports the smallest text on it; `Ui::texts` gives a test every text shown, and
-  `Report::form` which form it was.
+  look at) and reports the smallest text on it; `Ui.texts` gives a test every text shown, and
+  `Report.form` which form it was.
 
 ## Attention
 
-A screen full of true things is in the way in a fight. `integra_ui::attention` is one policy for
+A screen full of true things is in the way in a fight. `blood/ui/attention.blood` is one policy for
 every element: the document tags what is on it, the program tells the moment each frame, and
 nothing else in the game has to know what is hidden, moved or dimmed.
 
@@ -172,17 +172,17 @@ nothing else in the game has to know what is hidden, moved or dimmed.
 { "id": "menu-key", "use": "sheet", "surface": true }
 ```
 
-```rust
-let clear = [eye.frame(foe.centre, foe.half).unwrap_or_default()];
-ui.attend(&Moment { tension: 0.8, light: scene_light, about: "parry", clear: &clear }, dt, &mut values);
-let paint = ui.frame(width, height, &values, dt);
+```blood
+let clear = [eye.frame(foe.centre, foe.half) ?? Sides {}]
+ui.attend(Moment { tension: 0.8, light: scene_light, about: "parry" }, clear, dt, mut values)
+let paint = ui.frame(width, height, values, dt)
 ```
 
-- **The moment** (`Moment`) is four things: how tense it is (0 to 1), how bright the picture
+- **The moment** (`Moment`, with what must stay clear) is four things: how tense it is (0 to 1), how bright the picture
   behind the interface is (0 to 1), what it is about (topics, a word each) and the rectangles of
-  the picture that must stay clear. `Ui::attend` writes them into the values (`attention.*`), so a
-  condition may ask them too, and a still is drawn in any moment. `Eye::frame` gives a box of the
-  world as such a rectangle; `Eye::outline` cuts the outline of a posed body's bones into several,
+  the picture that must stay clear. `Ui.attend` writes them into the values (`attention.*`), so a
+  condition may ask them too, and a still is drawn in any moment. `Eye.frame` gives a box of the
+  world as such a rectangle; `Eye.outline` cuts the outline of a posed body's bones into several,
   which leaves free what a box round a long creature only seems to cover.
 - **Tension.** Each `urgency` bears so much (`bears`): `background` leaves first, `useful` and
   `wanted` dim, `vital` stays. Whatever is `for` what the moment is about counts as wanted however

@@ -3,13 +3,13 @@
 Every millisecond and byte of a round trip given a named cause, and what each rule of the simulation costs.
 
 Every millisecond a round trip or a state's age is made of, and every byte a client is sent, has
-a named cause (`crates/server/src/telemetry.rs`):
+a named cause (`blood/server/telemetry.blood`):
 
 - **The tick**, as histograms (p50, p95, p99, max, since start and per window): the whole tick,
   the simulation (inputs, every partition's step, what the rules sent and moved, episodes,
   saves) and, on a state tick, the replication: the content owed, then the views as the
   simulation thread builds them with the worker threads (every partition's at once): prepared
-  once per partition (`Game::replication`, `prepare`), what their clients share worked out
+  once per partition (`ig.host.Pairing.replication`, `prepare`), what their clients share worked out
   (`shared`), every client's view and signals cut from them (`views`), each the wall-clock time
   of its step; and beside the tick, what cutting the views cost every worker together
   (`view_work`, what one thread would have taken), the longest a view waited for a worker
@@ -21,7 +21,7 @@ a named cause (`crates/server/src/telemetry.rs`):
   looked up, so those histograms and the bytes by component are up to a second behind the
   counters; what the simulation measures of the commands it keeps beside the session,
   `CommandTimes`, and no lock is taken on the tick): the
-  link's own round trip, from a WebSocket ping the writer sends every `telemetry::PROBE` (which
+  link's own round trip, from a WebSocket ping the writer sends every `ig.render.PROBE` (which
   doubles as the heartbeat: a browser answers it itself, off its page's thread, so no frame of
   the client's is in it); how long each command waited between coming off the socket and the tick
   that applied it, the worst of those per state (its margin), and what `Authority` made of them
@@ -30,11 +30,11 @@ a named cause (`crates/server/src/telemetry.rs`):
   the encoding and the socket write; wire and decoded bytes, full states, states coalesced (the
   writer keeping the newest of those due at once, or a newer one replacing a state in the slot
   before the writer took it), and the bytes the states' payloads took per component type
-  (`StateEncoder::encode_cut` and `Weights`: which mechanism the bytes are for, to a fraction of a
+  (`StateEncoder.encode_cut` and `Weights`: which mechanism the bytes are for, to a fraction of a
   byte; a component's share of the wire is estimated as its share of those). `GET /api/status` has each under its session's `network`; a recorded
-  session gets a line of every window (`telemetry::TELEMETRY_EVERY`) in `network.jsonl`, written
+  session gets a line of every window (`ig.server.TELEMETRY_EVERY`) in `network.jsonl`, written
   by the save writer, never on the tick.
-- **What the client is told**: every state says how it travelled (`StateMsg::travel`: how long the
+- **What the client is told**: every state says how it travelled (`StateMsg.travel`: how long the
   server held it, and the link's latest round trip), and every `Pong` how long the server held the
   ping (`held_ms`). A client's own ping is timed when its page's socket callback runs, which waits
   for the page's thread; with the link's round trip and the server's hold, what is left of it is
@@ -47,40 +47,40 @@ a clock, deterministic but for what it times, at several fight sizes and with ea
 ## What each rule costs
 
 The simulation's own time is told the same way, rule by rule, always on
-(`integra_host::costs`, `crates/server/src/game/costs.rs`):
+(`ig.host.costs`, `blood/server/costs.blood`):
 
 - **A system has a name.** Every system of a schedule is registered under one
-  (`Rules::system("recovery", …)`, `Schedule::add`), unique in its schedule (a second of the same
+  (`Rules.system("recovery", …)`, `Schedule.add`), unique in its schedule (a second of the same
   name is refused when the schedule is built) and the same in every build: the name is what the
   tables, the budgets and these docs call the rule.
-- **The kernel meters a step by its caller's clock.** `Partition::step_metered(input, clock,
-  costs)` (and `Schedule::run_metered`) is `step_reporting` with a reading of `clock` when the
+- **The kernel meters a step by its caller's clock.** `ig.host.Authority.step_metered(input, clock,
+  costs)` (and `Schedule.run_metered`) is `step_reporting` with a reading of `clock` when the
   step begins, one after the input's ops when it has any, and one after each system that ran (a
   guarded system skipped that tick is not timed: it cost a lookup). Every reading ends one part
   and begins the next, so `StepCosts` (`ops`, and a `SystemCost { system, spent }` per system, in
   the schedule's order) adds up to the step. The clock is a `FnMut() -> u64` in the caller's
-  unit: the kernel has none of its own (`std::time::Instant` panics on wasm32-unknown-unknown)
+  unit: the kernel has none of its own (a browser's is the page's)
   and nothing it computes reads what the clock said, so a metered step leaves exactly the world
-  the plain one does (`crates/kernel/tests/metering.rs`; a battle of Shinobi Society's, tick by tick, in its
+  the plain one does (`blood/kernel/schedule_tests.blood`; a battle of Shinobi Society's, tick by tick, in its
   rule-costs test). The plain step is its own loop: not metering costs nothing.
-- **The server meters every partition's tick, whole.** `Hosted::tick` reads one `Instant` the
-  same way around the step (`Authority::step_metered`), on the partition's thread: deciding the
+- **The server meters every partition's tick, whole.** `Hosted.tick` reads one `Instant` the
+  same way around the step (`Authority.step_metered`), on the partition's thread: deciding the
   input (`input`: the queues, and the bots think here), the step's ops and systems, the world's
   hash (`hash`, taken once for the recording and the journal), the recording's capture
   (`record`), the journal's tick (`journal`), the chronicler (`chronicle`), what is kept for
   screenings and the sessions' next states (`history`), and this telemetry's own keeping
   (`metering`, a tick behind: it ends the tick); a part that did not run that tick is not
   timed. The parts add up to the partition's tick. Every tick goes to its **level's** table
-  (every battle on one field together, every place of one map), an `integra_host::Costs`: per
+  (every battle on one field together, every place of one map), an `ig.host.Costs`: per
   system and per part a `Histogram` of what it cost on each tick it ran (ns), since the server
   started and of the current window, and the same of the partition's whole tick. A count in a
   histogram is a line of memory the step has since pushed out of the nearest cache, and one
   another thread wrote last where partitions share a table, so a partition does not put its
   ticks in one by one: as a tick ends it is kept, on the partition's thread, in a batch of the
-  partition's own (`costs::Batch`, a few words a tick, in `Tally`), and the batch goes into the
+  partition's own (`costs.Batch`, a few words a tick, in `Tally`), and the batch goes into the
   table when it is full (every twenty-odd ticks of a fight) or when the table is read, under
   the table's lock, for the few microseconds that takes. The simulation thread only hands a
-  newly hosted partition its tally (`Rules::begin`) and reads the tables when asked, so the
+  newly hosted partition its tally (`Rules.begin`) and reads the tables when asked, so the
   telemetry adds nothing serial to a tick however many partitions step.
 - **Where it is read.**
   - `GET /api/status`, under `rules`, since the server started: `partition_ticks`, `spent_ms`
@@ -129,12 +129,12 @@ The simulation's own time is told the same way, rule by rule, always on
   microseconds, a larger share of a far smaller step, and a partition nobody is in pays
   nothing (it does not step).
 
-**Player analytics** (`crates/analytics`, [*Player analytics*](analytics.md)) is
+**Player analytics** (`blood/analytics`, [*Player analytics*](analytics.md)) is
 telemetry of what players do rather than of the network, built so it can never touch play. The
-rules only emit facts (`integra_kernel::analytics::Fact`), which are *private* signals: tick
+rules only emit facts (`ig.kernel.Fact`), which are *private* signals: tick
 output, never world state, taken out before anything is sent to a client, so emitting one changes
 nothing a player sees and nothing a replay hashes. The server turns them, with its own session and
-travel events, into JSON lines handed to a sink (`integra_analytics::Sink::offer`): a `try_send`
+travel events, into JSON lines handed to a sink (`ig.analytics.Sink.offer`): a `try_send`
 into a bounded queue, which drops and counts the event when full and never blocks the simulation;
 one writer thread of the sink's own appends them, and stops analytics, not the game, if a write
 fails. Everything heavier (compaction into Parquet, mining the recordings by replaying them, the

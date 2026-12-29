@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Run a render on the GPU where this machine may, else on the CPU (scripts/soft.sh).
 #
-#   scripts/render.sh target/debug/integra terrain ... --view out.png
+#   scripts/render.sh target/integra terrain ... --view out.png
 #
 # On WSL (/dev/dxg: the owner's display GPU, shared with Windows) the GPU is used only when all of
 # these hold, and the reason it is not is printed otherwise:
@@ -10,12 +10,12 @@
 #   /opt/dozen/dzn_icd.x86_64.json. It sits outside the Vulkan loader's search directories, so only
 #   what names it here sees it.
 # Then scripts/render-gpu.sh runs the command under `gpu-run --timeout` ($INTEGRA_GPU_TIMEOUT,
-# default 20m) with INTEGRA_GPU=host (crates/render/src/adapter.rs) and Vulkan pointed at Dozen
+# default 20m) with INTEGRA_GPU=host (blood/render/adapter.blood) and Vulkan pointed at Dozen
 # alone; the sandbox's queue runs one such render at a time (.intentic/heavy.json, class
 # gpu-render), and the CPU fallback in soft.sh's class, soft-render.
 # Without /dev/dxg (a Linux or macOS machine of one's own) it runs the command as it is.
 #
-# Pixel tests calibrated on lavapipe (snapshot tests, crates/webgl's) stay on scripts/soft.sh.
+# Pixel tests calibrated on lavapipe (snapshot tests, blood/webgl's) stay on scripts/soft.sh.
 set -eu
 here="$(cd "$(dirname "$0")" && pwd)"
 if [ ! -e /dev/dxg ]; then

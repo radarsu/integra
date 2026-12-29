@@ -1,6 +1,6 @@
 # Set pieces as data
 
-Set pieces (`crates/setpieces`, JSON): small places composed along a road on generated land, each
+Set pieces (`blood/setpieces`, JSON): small places composed along a road on generated land, each
 where the land gives it a reason to be, and all of them one story.
 
 A generated land has a natural history and no human one. A **book** holds what may have happened
@@ -53,10 +53,10 @@ Composition { places, things, trails, clear, … }
   From each side the composer looks for the 24 m of road (two and a half seconds at a sprint) from which
   the land leaves the landmark's upper part in sight, large enough and ahead of where the walker looks (some
   way on along the road, so into a bend and not off its outer side), and where the fewest crowns stand in
-  the way: a `Sight`, kept in `Composition::sights`. Nothing the tale itself stands may be in it, before or
-  after: a later place that would hide a landmark's sight is laid elsewhere (`Miss::Hiding`), a thing with a
+  the way: a `Sight`, kept in `Composition.sights`. Nothing the tale itself stands may be in it, before or
+  after: a later place that would hide a landmark's sight is laid elsewhere (`Miss.Hiding`), a thing with a
   `crown` hiding as wide as that. The crowns in it are taken out of the wood once
-  that is scattered (`Composition::open`), 260 m² of them at the most: a window, not a clearing. How good
+  that is scattered (`Composition.open`), 260 m² of them at the most: a window, not a clearing. How good
   a view there is counts in how good a landmark's site is, and one that cannot be shown to who comes from
   either side is none: nothing calls from right behind a road's first bend, where only who leaves sees it.
 - **Parts laid out by relation.** A piece's parts are laid in its own frame (+z the way it faces, +x
@@ -75,11 +75,11 @@ Composition { places, things, trails, clear, … }
   winding as the going is hard or soft, and rounded as a foot rounds it. How far every place is from
   the road by such a way is found once per road, so a place no trail reaches is never asked.
 - **Deterministic.** Players collide with what is placed: the same scene, book and seed give the same
-  bits on every machine (`integra_terrain::num`'s math, no hash maps, no threads; a test holds the
+  bits on every machine (`blood/terrain/num.blood`'s math, no hash maps, no threads; a test holds the
   fingerprint). Every beat, piece, part and thing draws from a stream of its own, by name, and pieces
   win beats in an exponential race: one more piece in a book moves only the beats it wins and what
   has to make room for it.
-- **Refused as it is read.** `Book::from_json` says what and where: a thing whose size is not given,
+- **Refused as it is read.** `Book.from_json` says what and where: a thing whose size is not given,
   a trail of no known way, a band out of order, a part laid outside its piece or beside a later one, a
   landmark that need not be seen, a tale with fewer landmarks, waysides, hidden or natural places than
   the longest road wants of it.
@@ -89,19 +89,19 @@ Composition { places, things, trails, clear, … }
 Things are names in the game's words; the book says only their size. `compose` runs between shaping
 the land and scattering its props, once the game has chosen the ground it needs for itself:
 
-```rust
-let growth = land.scatter(&reserved);                     // where the woods are
-let what = compose(&Scene { land: &land, growth: &growth, road: &road, width, reserved: &reserved, words: &words }, &book, seed);
-let mut kept = Grid::new(frame.nx, frame.nz, false);      // or `clearings()`, as discs
-what.mark(frame, &mut kept);
-let mut props = land.scatter_avoiding(&reserved, &kept);  // the same scatter, but for the ground kept clear
-what.open(&mut props);                                    // and for what stands between the road and a landmark
+```blood
+let growth = land.scatter(reserved)                          // where the woods are
+let what = compose(Scene { land, growth, road, width, reserved, words }, book, seed)
+let kept = Grid.new(frame.nx, frame.nz, false)               // or `clearings()`, as discs
+what.mark(frame, mut kept)
+let props = land.scatter_avoiding(reserved, kept)            // the same scatter, but for the ground kept clear
+let felled = what.open(mut props)                            // and for what stands between the road and a landmark
 ```
 
 | A thing is | Stood by | From a `Thing` |
 |---|---|---|
-| a scatter prop (a stone, a stump, a lantern) | `Props::plant(recipe, layer, [[x, y, z, scale, turn]])` | `[at[0], at[1], at[2], scale, turn]`: any way it faces |
-| a settlement's building or furnishing | a landmark's `Place::Spot`, or `Furnish::spots` | `Spot { at: [at[0], at[2]], facing: quarter(), size: its body's width and depth }`, `loose` where it is set down without a foundation (a cart, a gate over a trail) |
+| a scatter prop (a stone, a stump, a lantern) | `Props.plant(recipe, layer, [[x, y, z, scale, turn]])` | `[at[0], at[1], at[2], scale, turn]`: any way it faces |
+| a settlement's building or furnishing | a landmark's `Place.Spot`, or `Furnish.spots` | `Spot { at: [at[0], at[2]], facing: quarter(), size: its body's width and depth }`, `loose` where it is set down without a foundation (a cart, a gate over a trail) |
 | a kit of the game's own | the game | its foot at `at`, turned `turn` of a full turn about +Y (+Z at 0, +X at a quarter) |
 
 - **What a settlement builds is `square`** in the book. Buildings stand on the quarters of the
@@ -113,7 +113,7 @@ what.open(&mut props);                                    // and for what stands
   settlement smooths, grades and levels as it builds, so plan it on the land first and read the
   ground's height again for what stands beside it.
 - **`at` is the lowest ground under a thing**, so no side of it hangs in the air; on a slope its other
-  side is let into the ground, by a quarter of its height at most (`Body::sinks` where that is too much:
+  side is let into the ground, by a quarter of its height at most (`Body.sinks` where that is too much:
   what people set down, they set down level).
 
 ## Seeing one
@@ -124,16 +124,16 @@ its beat's colour (landmarks red, waysides yellow, hidden places violet, nature'
 the order of the road, with its things and trail; the view stands each thing as a block of its size,
 its front pale, and names what is near when seen from the ground (`--camera ground --at X,Z`). The report
 gives each place its reasons and each piece left out what stopped it. `--words wood,stone` says what
-is said of the road (`Tale::on`).
+is said of the road (`Tale.on`).
 
 The engine's own book, for its tests and for looking at the composer, is
-`crates/setpieces/tests/book.json`, and its valley `valley.json` beside it.
+`blood/setpieces/testdata/book.json`, and its valley `valley.json` beside it.
 
 ## What it costs
 
 With the test book's sixteen pieces, 24 roads of 206 to 606 m cost 2.9 to 7.6 ms each (5.1 on average,
 where one scatter of the same lands takes 5.0); with twice the pieces 8.2 on average and 12.0 at most.
-Processor time, the least of sixty runs, dev profile, on a busy machine (a load of 35 on 24 threads).
+Processor time, the least of sixty runs, on a busy machine (a load of 35 on 24 threads).
 
 The land is read once into a 4 m grid (heights, the nearest of the road, crowns, water), each feature
 and each kind of way over it once and only if some piece asks, each piece's sites once for all its

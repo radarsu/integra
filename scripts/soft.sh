@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # Run a command on CPU rasterisers only: lavapipe for Vulkan, llvmpipe for OpenGL.
 #
-#   scripts/soft.sh cargo test -p integra-webgl --test programs
+#   scripts/soft.sh blood test blood/webgl
 #
 # For WSL sandboxes, where /dev/dxg shares the host's GPU and a GPU hang freezes the host. Renders that
 # may use the GPU go through scripts/render.sh, which falls back to this; what stays here is what must
@@ -9,7 +9,7 @@
 # motion-capture live clients).
 # LD_LIBRARY_PATH is unset (it puts the host's GPU libraries in reach and cannot be cleaned from
 # inside a running process); the Vulkan loader sees only lavapipe and Mesa only llvmpipe.
-# Headless renderers refuse any other adapter there anyway (crates/render/src/adapter.rs); this
+# Headless renderers refuse any other adapter there anyway (blood/render/adapter.blood); this
 # keeps the GPU drivers from even loading.
 set -eu
 LAVAPIPE=/usr/share/vulkan/icd.d/lvp_icd.json

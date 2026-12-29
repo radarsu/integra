@@ -14,6 +14,3 @@ chmod +x "$linker"
 cd "$here/.."
 BLOOD_WASM_LD="$linker" blood build webgl --release --target wasm32-unknown-unknown --emit cdylib -o "$out/webgl.wasm"
 cp "$here/web.js" "$out/"
-# Beside it, what the server sends a browser that takes it: `<file>.br`.
-node -e 'const { readFileSync: read, writeFileSync: write } = require("fs"), [file] = process.argv.slice(1)
-write(`${file}.br`, require("zlib").brotliCompressSync(read(file)))' "$out/webgl.wasm"

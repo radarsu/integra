@@ -4,7 +4,7 @@ namespace ig.terrain
 
 /// The ground's look at every sample: colour (linear RGB), material weights (rock, soil, grass, paving) and sky occlusion.
 /// Plain data, worked out where there is time for it and handed over.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, ig.kernel.Wire)
 pub struct Appearance {
     pub colors: Grid<ig.math.Vec3>
     pub materials: Grid<ig.math.Vec4>
@@ -78,38 +78,69 @@ priv fn Pair.of(colors: Vec<str>) -> Pair {
     Pair { a, b: if colors.len() > 1 { color_or_missing(colors[1]) } else { a } }
 }
 
+/// What a land's samples are coloured from: its zones' colours near and (where the ramp reaches 1) far, their own where
+/// they have no far ones; and the noises the two are mixed and varied in.
+priv struct Hues { near: Vec<Pair>, far: Vec<Pair>, patches: Fractal, grain: Fractal, scale: f32 }
+
+priv fn Hues.of(land: Land) -> Hues {
+    let zones = land.recipe.zones.rules
+    Hues {
+        near: zones.map({ z => Pair.of(z.colors) }),
+        far: zones.map({ z => if z.far is .Some(colors) { Pair.of(colors) } else { Pair.of(z.colors) } }),
+        patches: Fractal.fbm(derive(land.seed, salt("color patches")).to_u32(), 3),
+        grain: Fractal.fbm(derive(land.seed, salt("color grain")).to_u32(), 2),
+        scale: land.recipe.zones.patches,
+    }
+}
+
+/// The colour of sample `k` of `land` before it is softened, its noises being `patch` and `grain`.
+@inline
+priv fn Hues.at(h: Hues, land: Land, k: u64, patch: f32, grain: f32) -> ig.math.Vec3 {
+    let zone = land.zones.data[k].to_u64()
+    let pair = h.near[zone]
+    if land.ramp is .Some(ramp) {
+        pair = Pair { a: pair.a.lerp(h.far[zone].a, ramp.data[k]), b: pair.b.lerp(h.far[zone].b, ramp.data[k]) }
+    }
+    pair.a.lerp(pair.b, ig.math.smoothstep(-0.35, 0.35, patch)).scale(1.0 + 0.07 * grain)
+}
+
 /// The colour of every sample: its zone's colours mixed in patches, brightness varied a little, softened across zone
 /// borders.
 pub fn Land.colors(land: Land) -> Grid<ig.math.Vec3> {
     let frame = land.ground.frame
     let nx = frame.nx
-    let near = land.recipe.zones.rules.map({ z => Pair.of(z.colors) })
-    // Where the ramp reaches 1, each zone is drawn in its far colours (its own without them).
-    let far = land.recipe.zones.rules.map({ z => if z.far is .Some(colors) { Pair.of(colors) } else { Pair.of(z.colors) } })
-    let patches = Fractal.fbm(derive(land.seed, salt("color patches")).to_u32(), 3)
-    let grain = Fractal.fbm(derive(land.seed, salt("color grain")).to_u32(), 2)
-    let scale = land.recipe.zones.patches
+    let hues = Hues.of(land)
     let colors: Vec<ig.math.Vec3> = Vec.with_capacity(nx * frame.nz)
     let patch: Vec<f32> = Vec.filled(nx, 0.0)
     let grains: Vec<f32> = Vec.filled(nx, 0.0)
     // A row at a time, both noises sampled for the whole row at once.
-    let patch_xs = Vec.from_fn(nx, { i => frame.position(i, 0).x / scale })
+    let patch_xs = Vec.from_fn(nx, { i => frame.position(i, 0).x / hues.scale })
     let grain_xs = Vec.from_fn(nx, { i => frame.position(i, 0).x * 0.7 })
     for j in 0..frame.nz {
         let z = frame.position(0, j).y
-        patches.sample_many(patch_xs, Vec.filled(nx, z / scale), mut patch)
-        grain.sample_many(grain_xs, Vec.filled(nx, z * 0.7), mut grains)
-        for i in 0..nx {
-            let k = j * nx + i
-            let zone = land.zones.data[k].to_u64()
-            let pair = near[zone]
-            if land.ramp is .Some(ramp) {
-                pair = Pair { a: pair.a.lerp(far[zone].a, ramp.data[k]), b: pair.b.lerp(far[zone].b, ramp.data[k]) }
-            }
-            colors.push(pair.a.lerp(pair.b, ig.math.smoothstep(-0.35, 0.35, patch[i])).scale(1.0 + 0.07 * grains[i]))
-        }
+        hues.patches.sample_many(patch_xs, Vec.filled(nx, z / hues.scale), mut patch)
+        hues.grain.sample_many(grain_xs, Vec.filled(nx, z * 0.7), mut grains)
+        for i in 0..nx { colors.push(hues.at(land, j * nx + i, patch[i], grains[i])) }
     }
     softened(Grid { nx, nz: frame.nz, data: colors }) { v, n => v.over(n) }
+}
+
+/// The colour of one sample ([[Land.colors]]' at it), for whoever asks for a few of them: made from it and its neighbours
+/// alone.
+pub fn Land.color_at(land: Land, i: u64, j: u64) -> ig.math.Vec3 {
+    let frame = land.ground.frame
+    let hues = Hues.of(land)
+    let (west, north) = (i - std.num.min(i, 1), j - std.num.min(j, 1))
+    let (east, south) = (std.num.min(i + 2, frame.nx), std.num.min(j + 2, frame.nz))
+    let about: Vec<ig.math.Vec3> = []
+    for b in north..south {
+        for a in west..east {
+            let p = frame.position(a, b)
+            let patch = hues.patches.sample(p.x / hues.scale, p.y / hues.scale)
+            about.push(hues.at(land, b * frame.nx + a, patch, hues.grain.sample(p.x * 0.7, p.y * 0.7)))
+        }
+    }
+    softened(Grid { nx: east - west, nz: south - north, data: about }, { v, n => v.over(n) }).get(i - west, j - north)
 }
 
 /// The ground's appearance: zone colours and materials softened across borders, paler on ridges and darker in gullies
@@ -372,7 +403,7 @@ pub fn Land.ground_meshes(land: Land, props: Props, chunk: u64) -> Vec<Mesh> {
 /// The ground as drawn, kept so its chunks can be built one at a time and built again with holes (where something else
 /// draws the ground: dug matter), and so what is drawn over it can match it ([[GroundLook.at]]). Plain data, as
 /// [[Appearance]] is.
-@derive(Eq, Show, std.Json)
+@derive(Eq, Show, std.Json, ig.kernel.Wire)
 pub struct GroundLook {
     pub appearance: Appearance
     /// The heightfield's normal at every sample.

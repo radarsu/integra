@@ -22,6 +22,14 @@ const WOKEN = 0x70000000; // page.blood's
 const NUMBERS = 11; // of an event
 const ROOM = 256; // bytes of words an event brings without asking for memory
 
+// What a client can trap of, by its runtime's number, 1 first.
+const TRAPS = [
+  "integer overflow", "division by zero", "shift out of bounds", "bounds check", "requires", "ensures",
+  "arena out of memory", "step budget", "assertion", "utf8 boundary", "heap budget", "callback off its thread",
+  "host memory limit", "host depth limit", "copy budget", "host step limit", "empty read", "use after free",
+  "double free", "change under a view", "deadlock",
+];
+
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const steps = new Map(); // a path's names, each [name, whether it is called]
@@ -117,13 +125,22 @@ export class Page {
   #sayWhy(error) {
     if (!this.client.page_stopped || this.app === undefined) return;
     try {
-      const why = encoder.encode(String(error?.stack ?? error));
+      const why = encoder.encode(this.#trap() + String(error?.stack ?? error));
       const at = this.client.blood_alloc(why.length, 16) >>> 0;
       this.#bytes().set(why, at);
       this.client.page_stopped(this.app, at, why.length);
     } catch (again) {
       console.error(again);
     }
+  }
+
+  // What it trapped of and in which function, by its name in a build with symbols and by its number in one without.
+  #trap() {
+    const at = this.client.__blood_last_trap_ptr?.() >>> 0;
+    const [kind, place, name, size] = at ? new Uint32Array(this.client.memory.buffer, at, 4) : [0];
+    if (!kind) return "";
+    const within = size > 1 ? this.#words(name, size) : `function ${name}`;
+    return `${TRAPS[kind - 1] ?? `trap ${kind}`} in ${within}, expression ${place}: `;
   }
 
   // Tells the client that something it asked for elsewhere came.

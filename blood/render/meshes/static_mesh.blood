@@ -106,6 +106,9 @@ pub struct StaticMeshes {
     retained: Vec<Retained> = []
     /// Counts what changed the meshes or their sets: part of a cached shadow tile's key.
     revision: u64 = 0
+    /// Counts what changed what a mesh is shaded by and not its shape ([[StaticMeshes.write_built]]): the picture is
+    /// drawn again, the shadows cached of it are not.
+    shades: u64 = 0
     /// Culling on the GPU, at `High`.
     culling: Culling
     /// What the map's ground is drawn with as group 1 this frame, at `High` (the light's part sets it).
@@ -245,21 +248,93 @@ priv fn StaticMeshes.upload_plain(
     })
 }
 
+/// Whether a mesh drawn with `shading` is made of [[MeshVertex]]es alone (no maps, no layers).
+pub fn whole_vertices(shading: Shading) -> bool { shading is .Plain | .Ground | .Stone | .Bark | .Foliage }
+
 /// A building.
 pub fn StaticMeshes.upload_built(
     mut s: StaticMeshes, mut core: Core, vertices: [BuiltVertex], indices: [u32],
 ) -> MeshId requires are_triangles(indices, vertices.len()) {
-    let packed = core.switches.packed_vertices
-    let stride = if packed { PACKED_BUILT } else { ig.gpu.Packed.size<BuiltVertex>() }
-    let bytes: Vec<u8> = Vec.filled(vertices.len() * stride, 0u8)
-    if packed { pack_built(vertices, mut bytes) } else { let _ = ig.gpu.put_all(vertices, mut bytes, 0) }
+    let id = s.reserve_built(mut core, vertices, indices)
+    s.write_built(mut core, id, 0, vertices)
+    id
+}
+
+/// A building's mesh of `vertices` and `indices` ([[StaticMeshes.upload_built]]) whose vertices are still to be
+/// written, for one too large to go up in a frame: every one of them by [[StaticMeshes.write_built]], as few a frame as
+/// the frame can spare, before the mesh is drawn.
+pub fn StaticMeshes.reserve_built(
+    mut s: StaticMeshes, mut core: Core, vertices: [BuiltVertex], indices: [u32],
+) -> MeshId requires are_triangles(indices, vertices.len()) {
+    let bytes: Vec<u8> = Vec.filled(vertices.len() * s.built_stride(), 0u8)
     s.add(StaticMesh {
-        live: true, shading: .Built, geometry: Geometry.new(mut core, "built mesh", bytes, indices)
+        live: true, shading: .Built, geometry: Geometry.reserve(mut core, "built mesh", bytes.len(), indices)
         bounds: bounding_sphere(vertices, { v => v.position })
         near: vertices.any({ v => v.dressing & BUILT_NEAR != 0 })
         stand_in: vertices.any({ v => v.dressing & BUILT_STAND_IN != 0 })
         source: .Bytes { vertices: bytes, indices: [i for i in indices] }
     })
+}
+
+/// A mesh of `vertices` and `indices` ([[StaticMeshes.upload]]) whose vertices are still to be written, for one too
+/// large to go up in a frame: every one of them by [[StaticMeshes.write_mesh]] before the mesh is drawn. Never merged
+/// with others, however small. (Blades are told their partners whole before: [[with_blade_partners]].)
+pub fn StaticMeshes.reserve_mesh(
+    mut s: StaticMeshes, mut core: Core, vertices: [MeshVertex], indices: [u32], shading: Shading,
+) -> MeshId requires are_triangles(indices, vertices.len()) && whole_vertices(shading) {
+    let bytes: Vec<u8> = Vec.filled(vertices.len() * s.vertex_stride(), 0u8)
+    s.add(StaticMesh {
+        live: true, shading, geometry: Geometry.reserve(mut core, "reserved mesh", bytes.len(), indices)
+        bounds: bounding_sphere(vertices, { v => v.position }), sways: vertices.any({ v => v.sway > 0.0 })
+        source: .Bytes { vertices: bytes, indices: [i for i in indices] }
+    })
+}
+
+/// The bytes a vertex of a building's mesh, and of any other, takes on the GPU.
+priv fn StaticMeshes.built_stride(s: StaticMeshes) -> u64 {
+    if s.packed_vertices { PACKED_BUILT } else { ig.gpu.Packed.size<BuiltVertex>() }
+}
+priv fn StaticMeshes.vertex_stride(s: StaticMeshes) -> u64 {
+    if s.packed_vertices { PACKED_VERTEX } else { ig.gpu.Packed.size<MeshVertex>() }
+}
+
+/// Writes `vertices` over a building mesh's from `first` on: one reserved, or one drawn whose light or colour changed
+/// there. Each stands where it did when the mesh was made (so its bounds, and the shadows cached of it, stand) and is
+/// shaded anew: a few faces darkened cost those faces, not the mesh. Nothing for a mesh removed.
+pub fn StaticMeshes.write_built(
+    mut s: StaticMeshes, mut core: Core, id: MeshId, first: u64, vertices: [BuiltVertex],
+) {
+    let (packed, i) = (s.packed_vertices, id.index.to_u64())
+    let at = first * s.built_stride()
+    if i >= s.meshes.len() || !s.meshes[i].live || s.meshes[i].shading != .Built { return }
+    s.write_vertices(mut core, i, at, vertices.len() * s.built_stride()) { mut to =>
+        if packed { pack_built(vertices, mut to) } else { let _ = ig.gpu.put_all(vertices, mut to, 0) }
+    }
+}
+
+/// Writes `vertices` over a mesh's reserved by [[StaticMeshes.reserve_mesh]] from `first` on, as
+/// [[StaticMeshes.write_built]] writes a building's.
+pub fn StaticMeshes.write_mesh(mut s: StaticMeshes, mut core: Core, id: MeshId, first: u64, vertices: [MeshVertex]) {
+    let (packed, i) = (s.packed_vertices, id.index.to_u64())
+    let at = first * s.vertex_stride()
+    if i >= s.meshes.len() || !s.meshes[i].live || !whole_vertices(s.meshes[i].shading) { return }
+    s.write_vertices(mut core, i, at, vertices.len() * s.vertex_stride()) { mut to =>
+        if packed { pack_vertices(vertices, mut to) } else { let _ = ig.gpu.put_all(vertices, mut to, 0) }
+    }
+}
+
+/// Has `size` bytes of the vertices of mesh `i` written by `put` from the byte `at` on, where they are kept to be made
+/// again from and on the GPU.
+priv fn StaticMeshes.write_vertices(mut s: StaticMeshes, mut core: Core, i: u64, at: u64, size: u64, put: (mut [u8]) -> ()) {
+    if size == 0 { return }
+    let buffer = s.meshes[i].geometry.vertices
+    let source = std.mem.replace(mut s.meshes[i].source, .None)
+    if move source is .Bytes { vertices, indices } {
+        put(mut vertices[at..at + size])
+        core.write(buffer, at, vertices[at..at + size])
+        s.meshes[i].source = .Bytes { vertices, indices }
+        s.shades += 1
+    }
 }
 
 /// An impostor's card, drawn with `group` from its `atlas`, round `sphere`: a new mesh, or `at` made again.

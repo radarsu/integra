@@ -1,9 +1,9 @@
 # Reactions as data
 
-`integra-reactions`: surfaces, clouds and statuses that react with each other by one table of rules, so chain reactions emerge.
+`ig.reactions`: surfaces, clouds and statuses that react with each other by one table of rules, so chain reactions emerge.
 
 The environment is systemic: surfaces, clouds and the states bodies are in react with each other
-by one table of rules, so chain reactions are never scripted. `integra-reactions` is the
+by one table of rules, so chain reactions are never scripted. `ig.reactions` is the
 mechanism; the game's table is a data file of its own (`rules.json`).
 
 ```text
@@ -32,15 +32,15 @@ queries ─► influence (effects and tags on a body) · ground_at / air_at / bl
 - **Contact asks for the ground only where it could be something.** What a body stands in is the
   surface a cell holds under it, else the ground's own base there, asked of the game for every
   half-metre cell under every reactor every tick: nearly always to hear of a meadow or a floor. A
-  host says where its ground is *plain* for a whole rectangle (`Host::plain`: of no material or a
+  host says where its ground is *plain* for a whole rectangle (`Host.plain`: of no material or a
   bare one, in no region, at any height), exactly, from what it has at hand: the game from the
-  land's samples under the rectangle (`Land::over`: no lake's sample among those a point of it
-  reads, every zone they name of a bare kind or none), its pools (`Wet::reaches`) and its ponds;
+  land's samples under the rectangle (`Land.over`: no lake's sample among those a point of it
+  reads, every zone they name of a bare kind or none), its pools (`Wet.reaches`) and its ponds;
   blocks and the town are of nothing wherever they stand. There contact reads the field alone,
-  and a reactor over plain ground with no chunk of cells under it (`Field::holds`) is passed over
+  and a reactor over plain ground with no chunk of cells under it (`Field.holds`) is passed over
   whole. A stimulus reaching cells asks as little: a cell of plain ground is passed over when the
   stimulus has no rule for bare or empty ground, for empty air, or for what the cell holds
-  (`Index::leaves`), so the walls of a burning hall, each passing its fire to every cell round it, cost
+  (`Index.leaves`), so the walls of a burning hall, each passing its fire to every cell round it, cost
   nothing where there is only floor. Where the ground is not plain (a monster standing by a lake) the game remembers what it
   answered, point by point, while the terrain is the one it was asked of (the world's own outside
   its state: the blocks and the town as made, the map, the overlay's stamps,
@@ -50,7 +50,7 @@ queries ─► influence (effects and tags on a body) · ground_at / air_at / bl
   holds, and nothing where no timer is up and no material held emits or touches. It is the same answer sooner, never another: the engine's tests step a field with a host
   that says so and one that says nothing and compare every tick's hash, and the game's ask every
   level's ground at every height wherever it is called plain
-  (`matter::ground_the_elements_call_plain_is_bare_and_dry_wherever_it_is_asked`).
+  (`ground the elements call plain is bare and dry wherever it is asked`).
 - **What a tick costs is what the field holds.** The chunks as read are kept with the world outside its
   state, in coordinate order in one list, each with a bit for every cell that holds something, and a tick
   reads again only the chunks that changed: a look through the field goes from bit to bit. The rule for a
@@ -84,22 +84,22 @@ queries ─► influence (effects and tags on a body) · ground_at / air_at / bl
   electrifies all of it, and the puddles on its shore, and stops at dry ground and ice.
 - **Prediction.** What the elements do to your own movement is part of your world, so you predict
   it exactly; what someone else's element does to you (the puddle you stand in frozen under you)
-  changes `Game::disturbance` (in Shinobi Society, every tick the environment changes how you
+  changes `ig.kernel.Play.disturbance` (in Shinobi Society, every tick the environment changes how you
   move), so the correction counts as a hit, not a misprediction.
 - **Drawn, not simulated.** A game's client turns the field into renderer effects
-  (`integra_render::Effects`; Shinobi Society's, the example here): surfaces as patches draped over
+  (`ig.render.Effects`; Shinobi Society's, the example here): surfaces as patches draped over
   the ground with ragged outlines, fire, smoke, steam and current as procedurally shaded effect
   particles, up to eight point lights from what burns or crackles, a veil when the camera stands
   in a cloud, and grass burnt where the field burns. Everything is a function of the world and
   the clock (fading with each cell's time left), so nothing of it enters the simulation. What the
   field's cells are drawn as is kept from frame to frame:
   - It is worked out again when their chunks' stamp changes; only timers are re-read when nothing
-    else did, and corners are kept until `Floor::key` under them changes.
+    else did, and corners are kept until `Floor.key` under them changes.
   - Amounts are worked out again when the field's clock moves.
   - So a frame makes only its particles, and none out of the camera's sight (the
     engine's `ViewCone`) but their light.
-  - Patch neighbourhoods and edges are the engine's (`integra_render::Surfaces`), and sparse grids
-    are `integra_math::grid`.
+  - Patch neighbourhoods and edges are the engine's (`ig.render.Surfaces`), and sparse grids
+    are `blood/math/grid.blood`.
   - The picture is bit for bit the one made afresh (a test of the game's holds it), at about a
     quarter of the CPU.
 - **Bandwidth.** Surfaces travel in every snapshot like the rest of the environment (a chunk is

@@ -1,137 +1,57 @@
 # Performance guards
 
-How integra is held faster than Bevy, three.js and PlayCanvas on the same work: the guards, what the arenas measured, and the budgets.
+How integra is kept fast: the engine's bench, which holds every mechanism to its own past, and the budgets.
 
-integra has to stay faster than the engines a game could otherwise be built on: **Bevy** (Rust),
-**three.js** and **PlayCanvas** (the browser), on the work a real game does, or at worst on par
-where it knowingly spends time on quality they do not have.
-
-The arenas that timed this were Rust and went with it, on the way to an engine that is Blood alone. Their
-last version, runnable, is at engine commit `356683d50` (`git show 356683d50:bench/Cargo.toml`), and what they
-measured stands below and in `bench/optimizations/`. What stays is what holds the Blood engine to the same bar:
+A change must not make the engine slower without anyone deciding it should. That is checked, not assumed:
+`blood/scripts/bench.py` times every engine mechanism of this checkout against the same mechanism at another
+revision, natively and as WebAssembly.
 
 ```text
-bench/guards.json            per case and competitor: win | par (and why), floors
-bench/js/cases/<group>.mjs   three.js's and PlayCanvas's sides of each case (web); js/<kernel>.mjs of one kernel
-bench/frame/                 whole frames: three.js's side (web/www), Godot's and Unreal's (lit), their runners
-bench/fixtures/              the inputs the cases read, owned by the bench (SOURCES.md)
-bench/src/cases/<group>.rs   the cases in Rust: blood/bench/rust builds them, and they go with the Rust crates
-blood/bench/                 the same cases in Blood, timed against the Rust (blood/scripts/bench.py)
+blood/bench/work.blood    each case: its sizes, its check value, its workload
+blood/bench/cases.json    the cases: their ids, and what must be the same on both sides
+blood/bench/files.json    the inputs they read
+blood/bench/fixtures/     those inputs, owned by the bench (SOURCES.md)
+blood/bench/run.mjs       the WebAssembly side, in Node
+blood/scripts/bench.py    builds both revisions, runs them, judges: exit 1 on any case that got slower
 ```
 
-The rules a case and its guard keep:
-
-- **The same work.** Every engine's run returns a check value (a count, a sum of what it
-  computed); before anything is timed they must agree (`Agree::Exact` or within a stated
-  tolerance), or the case is refused. The engine's cases work on real content the bench owns
-  (`bench/fixtures/`, each file's source and terms in its `SOURCES.md`): a sculpted body, captured
-  motion with a gait and a held action, a valley's terrain recipe and its pine, a HUD's font, a
-  flipbook and its colour ramp. They are snapshots of the game's data, kept as they are when the
-  game's copy changes, so a case's workload only changes on purpose. Sizes are a village's (a few
-  thousand entities, 100 figures, 20k scattered props, a 257² map). What only integra's side can
-  produce (a skeleton and its keyframes, a map's heights) is handed to the others
-  (`cases::fixture_json`), so all of them work on the same data.
-- **Fair timing.** Warm up, calibrate runs per sample (≥ 20 ms), then 15 samples interleaved across
-  engines (A B C, B C A, …) so the machine's drift hits everyone alike; the score is the ratio of
-  medians (competitor ÷ integra: above 1, integra is faster). Run it on a quiet machine
-  (`quiet -- <command>` inside Intentic): other heavy work makes every number noisy.
-- **Guards are strict.** `win` needs at least 1.2×; `par` at least 0.95×, allowed only where
-  integra does more (foot IK, baked occlusion, hydrology) and the reason is written next to it.
-  Where integra does far more than any competitor's counterpart (the terrain's baked appearance, its
-  droplet erosion and hydrology), the shared mechanism is its own case, guarded `win`, and the
-  full pipeline beside it is held to a *budget*: at most N× integra's like-for-like case, in the
-  same run, so the extra quality cannot quietly grow expensive. A lead more than twice its target has a
-  floor at half of it, so a 100× lead cannot quietly shrink to 2×.
-- **Kernel optimizations are tracked** in [bench/OPTIMIZATIONS.md](../../bench/OPTIMIZATIONS.md). Its
-  *bar* governs that work: research the best algorithm known today (or design a better one). The
-  best of three.js, PlayCanvas and Bevy is the floor, and integra may not lose to it on any metric
-  in an apples-to-apples comparison. The file lists every
-  math or spatial kernel made faster (its bench, before/after, the best competitor, trade-offs),
-  those examined and kept, and those nobody has looked at yet. A change that optimizes a kernel, or
-  examines one and keeps it, updates that file in the same change.
-- **GPU frame cost** is measured by the renderer itself, not by the arenas: per pass, GPU time
+- **Like with like.** Both revisions are built as they ship, and each workload runs wholly inside its module: one
+  call per run, so no boundary is timed. *Native* is a shared library; *web* is the module a browser client is made
+  of, in V8 (Node).
+- **The same work.** Every run returns a check value (a count, a sum of what it computed); before anything is timed
+  both sides must agree, or the case is refused. The cases work on real content the bench owns
+  (`blood/bench/fixtures/`, each file's source and terms in its `SOURCES.md`): a sculpted body, captured motion with a
+  gait and a held action, a valley's terrain recipe and its pine, a HUD's font, a flipbook and its colour ramp. They
+  are kept as they are when a game's copy changes, so a case's workload only changes on purpose. Sizes are a village's
+  (a few thousand entities, 100 figures, 20k scattered props, a 257² map).
+- **Fair timing.** Both sides are timed in turn, sample by sample, a round of all cases at a time, so the machine's
+  drift hits both alike. Run it on a quiet machine: other heavy work makes every number noisy. Inside Intentic it runs
+  under `quiet --`, the sandbox's exclusive lane.
+- **What fails.** A case that takes more than a tenth longer than the base: its best time by the base's, timed again
+  twice before it counts.
+- **Standing practice.** A new engine mechanism lands with its case; a change that breaks a guard is fixed, or argued
+  in review.
+- **GPU frame cost** is measured by the renderer itself, not by the bench: per pass, GPU time
   from timestamp queries where the adapter has them, read back a few frames later without
-  stalling, and what each pass drew (draw calls, triangles, instances, lights): crate
-  `integra-render`'s `timing`, reported by the client's flight log and dev overlay and by the
+  stalling, and what each pass drew (draw calls, triangles, instances, lights): `ig.render`'s
+  profiler, reported by the client's flight log and dev overlay and by the
   headless tools (`integra terrain --frames`). Budgets need those numbers from a real GPU in a
-  real browser: a CPU rasteriser's timestamps measure its own emulation. The arenas above measure
+  real browser: a CPU rasteriser's timestamps measure its own emulation. The bench above measures
   the CPU side of everything, rendering preparation included (culling, particle ordering,
   skinning palettes). Effects are the exception that is guarded without a GPU: `integra vfx
   bench` measures every effect, every kind of primitive and a sweep of each counted unit on the
-  bench computer's GPUs (reports in `bench/gpu/vfx/`), those sweeps calibrate a model of what an
-  effect costs in milliseconds (`integra_vfx::GpuModel`). A game holds its own effects to it: each
+  bench computer's GPUs (reports in `blood/vfx/measured/`), those sweeps calibrate a model of what an
+  effect costs in milliseconds (`ig.vfx.GpuModel`). A game holds its own effects to it: each
   effect file gets a ceiling in those milliseconds at every quality, and the game's tests fail
   any effect over its ceiling (Shinobi Society's guide to them is its VFX budgets, in its
   presentation docs).
 
-**Whole frames (the frame arena).** The arenas above time mechanisms, not frames: they say nothing of a whole
-frame's mean or its p95. The frame arena drew one scene (cubes and icospheres in 8 colours on a jittered grid, each
-spinning and bobbing, a camera circling the field) whole, at 1920×1080 with 4× MSAA, on the bench computer's GPU:
-integra in WebAssembly against three.js's WebGPURenderer in Chrome (`three-instanced`, an InstancedMesh per shape, and
-`three-mesh`, a Mesh per object, how most three.js apps are written), and natively against Bevy.
-
-What they measured on radarsu-omen (RTX 3080 Laptop, i9-11900H, Chrome 159; 2026-12-16, nobody
-signed in there, so uncapped is the comparable pacing), at 16384 objects, frame interval mean /
-p95 in ms:
-
-| motion (lit) | integra (web) | three-instanced | three-mesh | integra (native) | Bevy 0.20 |
-|---|---|---|---|---|---|
-| orbit | 1.03 / 1.33 | 0.81 / 1.32 | 46 / 61 | 0.94 / 1.15 | 2.56 / 3.21 |
-| dynamic | 1.63 / 2.19 | 2.62 / 3.60 | 104 / 134 | 1.86 / 2.28 | 5.37 / 6.43 |
-| churn | 1.69 / 2.31 | 2.79 / 4.01 | 120 / 153 | 2.01 / 2.53 | 6.79 / 8.34 |
-
-In that run, native Integra was 2.4–6× as fast as Bevy across the measured cases, including p95.
-Bevy's render world took about 2.2 ms a frame at every count. Bevy used 3–5 cores and Integra
-used one. In the browser Integra ran at 45–93× the rate of three.js with a Mesh per object.
-Against instanced three.js the ratio ranged from 0.77× at 1,024 moving objects to 2.0× at
-65,536. Most of the lead in large moving scenes came from calculating poses in Rust instead of
-JavaScript. The two renderers spent about the same time on the main thread. With only the
-camera moving, both were GPU-bound and Integra ran at 0.79× the rate of three.js. Its sky and
-composite passes were significant costs. In `static`, Integra composites the saved image.
-
-The original browser build compiled 55 pipelines before drawing. The first frame took
-16–19 s against three.js's 3 s in the browser and 1.2 s against Bevy's 0.5 s natively.
-
-The [startup follow-up](../../bench/optimizations/frame-startup.md) compares both Integra
-builds on a different machine (RTX 5080 Laptop). At 16,384 moving objects, deferring unused
-pipelines and simplifying setup cut the median first native present from 1,484 to 625 ms
-with the original scene math. The browser now reports both first submission
-(`first_frame_ms`, 20,954 to 449 ms) and the queue completion callback
-(`first_done_ms`, 21,856 to 736 ms), measured from navigation. Neither measures scanout.
-For native Bevy the report keeps both first present and a separate estimate of the first
-complete picture, when its pipeline queue has drained.
-
-The [next WebGPU comparison](../../bench/optimizations/frame-web-followup.md) uses
-all six orders of the old renderer, the updated renderer and instanced three.js. With
-16,384 moving objects, deferring leaf baking and specializing plain meshes helped cut
-the median first queue callback from 1,050 to 762 ms. Three.js took 759 ms, with wide
-variation. Integra led on camera-only mean interval and on p95 for 1,024 moving objects.
-Three.js still led on camera-only p95.
-
-**A lit town against Unreal and Godot.** The arenas above measure kernels and a field of cubes. The
-[lit arena](lit-arena.md) drew one textured, shadowed, fogged town with up to 128 lamps in integra,
-Bevy, Godot and Unreal on the same laptop and camera path, and says what could not be matched and
-where integra loses.
-
-**Characters in a town.** `physics.character` (the game's case) walked 64
-walkers for 300 ticks through the wood city's town as the game plans and builds it, each on a
-fixed script of runs, turns and jumps with the game's walker and tuning. integra sweeps each
-through the hulls `pieces_in` gathers near it and over the graded land (`move_character`); three
-moves a `Capsule` through an `Octree` of the same hulls' triangles and the same ground, as
-`games_fps.html` does (five substeps a tick, move, then push out), but 8 levels deep rather than
-16: the town's touching hulls lay faces on one another, and three's Octree splits a node holding
-more than 8 triangles to its last level, which at 16 levels takes more than 3.5 GB of heap. Neither
-Bevy nor PlayCanvas ships a character controller. three's side is
-`shinobi-society/tools/bench/js/sides.mjs`. Each side also audits its own motion once,
-untimed (walker-ticks ending with the body's centre in a hull, and moves that pass through one),
-reported as the side's notes beside its timing; integra's side refuses to run if any walker ever
-ends a tick in a solid (`integra_physics::embedded`). At walking and jumping speeds three's
-substepped push-out stays clean too, so the guard is a plain `win` on cost (about 9× in V8 on the
-town as it stands); integra's zero holds at any speed by its sweep, where a push-out is clean only
-while a tick moves less than the capsule's radius.
+What a whole game costs is measured with one: Shinobi Society's benches are one program with a command for each,
+`integra-bench` (`sh scripts/build.sh integra-bench` in `shinobi-society/` builds it into `target/`; the README's
+*Benchmarks* there lists the commands). The paragraphs below say which one measures what.
 
 **Destructible matter at 20 players.** The figures below were measured on the hamlet
-Sasame Hollow; the bench (`matter_load`) runs on `walled-pass`. `sasame-hollow` (seed 5: its ground stamped with matter,
+Sasame Hollow; the bench (`integra-bench matter_load`) runs on `walled-pass`. `sasame-hollow` (seed 5: its ground stamped with matter,
 its ruined houses standing) is played by twenty bots for three simulated minutes while a blast
 goes off every half second (near a random bot, on a piece of a house, every fourth of those at
 the next house's foot). The figures below were measured when the run played a since-removed
@@ -140,9 +60,9 @@ fallen); the budgets it asserts are the same. The run drives the server's tick t
 does (bots, ops, the schedule with each system timed, content and a view for every client),
 encodes every client's states with the production codec and its content with
 `content_messages`, and times prediction as a client pays it (restore a view's state, fork,
-replay). `cargo bench -p shinobi-society --bench matter_load` (`-- --seconds N`, `--no-collect`)
-reproduces it and ends by asserting budgets (a tick under 6 ms on average and 10 ms at p95, a
-predicted tick under 1 ms, content under 64 KB/s, states under 4 KB, a late joiner under 1 MB).
+replay). `integra-bench matter_load` (`--seconds N`, `--no-collect`) reproduces it and ends by asserting
+budgets (a tick under 6 ms on average and 10 ms at p95, a predicted tick under 1 ms, content under
+64 KB/s, states under 4 KB, a late joiner under 1 MB).
 Measured natively in release on a shared 16-core machine (ranges over runs; the simulation is
 bit for bit the same before and after):
 
@@ -162,10 +82,10 @@ bit for bit the same before and after):
 
 The views were the cost: every sight line stepped through stamped and dug brick columns a
 lookup at a time and through dust (opaque, like smoke) a field cell at a time. Now a line looks
-each brick column up once, skips what lies above everything in it (`Base::ground_ceiling`), and
-opaque clouds are gathered once a tick (`integra_reactions::Veil`); both answer exactly as
+each brick column up once, skips what lies above everything in it (`Base.ground_ceiling`), and
+opaque clouds are gathered once a tick (`ig.reactions.Veil`); both answer exactly as
 before (tests compare them line by line). The world's blocks are gathered with an index over
-them once for what they are made of (`solids::blocks`, a process-wide `kernel::Memo` keyed by the
+them once for what they are made of (`solids.blocks`, a process-wide `kernel.Memo` keyed by the
 stamps of the columns they are made from, each world keeping its own last ones, rebuilt only when
 the hulls themselves change), shared by every
 view, monster and sentry; the index is a binned-SAH tree traversed without recursion, and opaque
@@ -173,9 +93,9 @@ clouds are cached the same way. A town's lines of sight ask its buckets with no 
 Measured per line of sight (CPU cycles, 2026-11-06), the land's heightfield and the matter stamped
 over it are two thirds of a line's cost and sight lines about 58% of making the views; blocks,
 town, features and smoke are the rest. Bricks carry a bit per cell of whether anything is in it
-(`integra_matter::occupancy`), and a line passes runs of samples in air in one stride, testing
+(`ig.matter.occupancy`), and a line passes runs of samples in air in one stride, testing
 exactly the same samples; on Akagiri Gorge, the onboarding's map then, that was level with stepping every sample. Player motion reads a column's bricks once per brick,
-not once per voxel; `matter::base` no longer hashes every stamp of the level each call. Restoring
+not once per voxel; `matter.base` no longer hashes every stamp of the level each call. Restoring
 and forking a state is 0.05–0.07 ms: prediction is the replay. The store keeps what nothing
 names for 240 collections (four minutes), so in three minutes collection drops nothing; a match
 holds about four minutes of edits. Your own movement is predicted exactly through all of it at
@@ -184,7 +104,7 @@ others' extrapolated positions, mispredict with or without matter: 113 unexplain
 in 10,679 states with the blasts, 162 in the same run without one (95 explained either way).
 
 **The ground under a point, a battle's tick.** Measured on a live server, the floor under a
-point (`Overlay::surface`, `height_under`, `ground::bare` → `Matter::floor_under`) was 29% of
+point (`Overlay.surface`, `height_under`, `ground.bare` → `Matter.floor_under`) was 29% of
 the rules' CPU in a battle, the monsters' steps 16% and the elements' contact 7%, nearly all of
 both the same question again. One battle on the Walled Pass (bots in all six seats, minions,
 towers, its seven jungle monsters awake; the rules' systems timed per tick over 3600 ticks, an
@@ -192,14 +112,14 @@ optimised build, 2026-11-10), before and after: the tick 1.90 → 0.54 ms; `mons
 `pvp_bots` 570 → 141 µs, `elements` 273 → 40 µs, `player_motion` 140 → 41 µs, `pvp_minions`
 97 → 44 µs. One floor query, from above the ground: 2.9 µs → 0.12 µs in the lane's middle (nine
 points in ten on stamped brick columns), 0.56 → 0.10 µs at a den, 0.35 → 0.10 µs on untouched
-land; `matter::base` 240 → 16 ns. Three things did it, each the same bytes as before (the world's
+land; `matter.base` 240 → 16 ns. Three things did it, each the same bytes as before (the world's
 hash at 63 checkpoints of battles and a lived-in territory, dug, flooded and filled, is the
-recorded one): what tops a changed column is kept (`integra_matter::tops`, above); a monster's
-step known to change nothing is not taken (`monsters::rest`, on `integra_physics::rest`: 88% of a
+recorded one): what tops a changed column is kept (`blood/matter/tops.blood`, above); a monster's
+step known to change nothing is not taken (`monsters.rest`, on `ig.physics.rest`: 88% of a
 jungle's steps); and
-contact asks for the ground only where it could be something (`Host::plain`: a meadow, rock and
+contact asks for the ground only where it could be something (`Host.plain`: a meadow, rock and
 floors are not). What is left of `monsters` is their minds and the scene made for them each
-tick, not their steps. What a world's steps are known from is the world's (`World::derived`),
+tick, not their steps. What a world's steps are known from is the world's (`World.derived`),
 so who steps it is no matter: nine such battles of different seeds over eight workers know the
 same 83% of their steps on one thread, each on a worker of its own, each on another worker
 every tick, and on threads made anew every tick (kept by the thread, as it first was: 83%, 83%,
@@ -208,70 +128,67 @@ every tick, and on threads made anew every tick (kept by the thread, as it first
 **What moves, asked near where it is.** Rules ask questions of bodies that move every tick: who a
 shot meets on its way, which props a prop's step can reach, whom a minion may fight and keeps
 clear of, whom a side's eyes may see, who stands in a trap's or a blast's reach. All of them go
-through one engine index, `integra_spatial::BodyIndex`. It keeps boxes in slots, updated as they
+through one engine index, `ig.spatial.BodyIndex`. It keeps boxes in slots, updated as they
 move, and answers every slot whose box meets a region (a radius's cube, a swept box) in ascending
 slot order. Up to 128 boxes it tests each in turn; past that it asks grid cells. Each pass builds
 it from the list it already gathers, in entity order, and tests each answer exactly in that
 order, so it meets what testing every body would. What stands still is bucketed once: a level's
-hazards (`hazards::Hazards`), and the blocks (`solids::blocks`, now also asked by the blasts,
-blows and strikes that take down what stands round a point: `solids::blocks_within`). A
+hazards (`hazards.Hazards`), and the blocks (`solids.blocks`, now also asked by the blasts,
+blows and strikes that take down what stands round a point: `solids.blocks_within`). A
 monster's step is given what lies within its reach, and taken again among every solid only when
-`Moved::looked` says it looked further (119 of 133,089 steps). Measured 2026-11-11, before and
+`Moved.looked` says it looked further (119 of 133,089 steps). Measured 2026-11-11, before and
 after run in pairs at once: the wrecked village's `monsters` 135 → 86 µs (predicted 84 → 49), the
 battle's `pvp_minions` 17.3 → 11.6 µs and `hazards` 0.8 → 0.3 µs, the wrecked village's tick
-0.67 → 0.62 ms. `tests/game/spatial_hashes.rs` (ignored; run before and after) gives the world's
+0.67 → 0.62 ms. `rules/tests/spatial_hashes_tests.blood` (ignored; run before and after) gives the world's
 hash, two views, a client's prediction and the camera at 814 checkpoints of 20 plays; they were
 the same file.
 
-**Finding ways, where it is hardest.** `cargo bench -p shinobi-society --bench navigation`
-(`-- --paths N`, `--no-guard`) walks a valley's village wrecked round its plaza (639 blocks) with a
+**Finding ways, where it is hardest.** `integra-bench navigation` (`--paths N`, `--no-guard`, the names of the
+cases wanted) walks a valley's village wrecked round its plaza (639 blocks) with a
 crag ape (the widest profile that climbs) and a wolf, 300 paths each between random points of the
 village within 40 m of each other, and asserts budgets (a warm path's mean and p95, a tick's
 planning spent to its budget, the tiles a dig rebuilds). Measured 2026-11-18 natively on a shared
-16-core machine with the `dev` profile (optimised, assertions on), the ape first and the wolf after:
+16-core machine, the ape first and the wolf after:
 a tile built cold 1.4–1.8 ms all told (its columns about 0.35 ms, a profile's layer about 0.26 ms,
 the rest the paths that asked); a warm path 429 / 343 µs mean (p95 1035 / 773 µs) expanding 54 /
 58 entrances on average, 259 / 251 of 300 whole (the rest lead as near as there is a way, at the
-search's 256 entrances); a straight walk (`Query::raycast`) 4 µs; a tick spent to its planning
-budget (`navigation::TICK_BUDGET`: 512 entrances, 48 more for every search) 2.6 / 2.0 ms mean,
+search's 256 entrances); a straight walk (`Mesh.raycast`) 4 µs; a tick spent to its planning
+budget (`navigation.TICK_BUDGET`: 512 entrances, 48 more for every search) 2.6 / 2.0 ms mean,
 4.0 ms at most; a pit dug at the plaza rebuilt 13 tiles. Making each layer's moves once (a packed
 word for every move of every floor of a tile's core and the ring round it), its entrances' costs
 only as a search reaches them, and fields that stop once every entrance is found took a warm path
 from 2–3 ms to these, and a tick at its budget from 33–45 ms. Most ways are cheaper still: a straight
 line walked is no search at all, and a monster plans again only every half second.
 
-**The client's frame** is held by ignored tests in `shinobi-society-web`, run under
-`scripts/soft.sh` where a renderer is needed. `town_frame_cost` runs a valley's town at the high
+**The client's frame.** Measured on a valley's town at the high
 preset from an eye on a run round its plaza. Moving the town's meshes and boxes onto retained
 sets took the game side from 845 to 400 µs a frame (about 72 µs without the environment's
 stall), the renderer's CPU from 2.74 to 1.77 ms, draws from 689 to 430 and uploads from 1.28 MB
-to 0.10 MB a frame; `town_draws_as_it_was_handed_over` holds the picture pixel-identical.
-`effect_layers_cost_per_frame` (a busy elements field on twin-islands): the elements layer
-1.31 ms → 0.33 ms a frame. `crowd_*`: 30 monsters 44.6 → 17.4 µs, 12 minions 15.6 → 5.8 µs a
-frame with the cadence. `shinobi-society/presentation/benches/hud_labels.rs`: the HUD's
-labels 148 → 10 µs a frame.
+to 0.10 MB a frame; `town draws as it was handed over` holds the picture pixel-identical.
+`effect layers cost per frame` (a busy elements field on twin-islands): the elements layer
+1.31 ms → 0.33 ms a frame. A crowd: 30 monsters 44.6 → 17.4 µs, 12 minions 15.6 → 5.8 µs a
+frame with the cadence. `integra-bench hud_labels`: the HUD's
+labels 148 → 10 µs a frame; `integra-bench hud_values` measures the values it shows.
 
-**What each mechanism costs, and what every level weighs.** `cargo bench -p shinobi-society
---bench mechanisms` (`-- --level ID`, `--bots N`, `--seconds N`, `--off a,b`, `--each-off`,
-`--lived-in`, `--no-guard`, `--wrecked`) plays every level of `level::ids` (each level file `level::SOURCES` lists, then a
-valley per biome) with 20 bots for a simulated minute each, then again lived in (below) every
-level whose ground can be dug or that has a town, times every system on the server and in a
-client's prediction, weighs the world's snapshot (`Partition::snapshot`, what a client joining
-is sent) at tick 0, at 5 s (every player in) and at a minute, and exits 1 on a broken budget.
-`--wrecked` plays the chosen valleys (wood-valley by default) lived in and wrecked round their
-plaza (`budgets::wreck`: hundreds of blocks, two monsters of every kind awake, a hundred props),
-every player shooting at whoever is nearest three times a second (`budgets::volley`), and
+**What each mechanism costs, and what every level weighs.** `integra-bench mechanisms` (`--level ID`,
+`--bots N`, `--seconds N`, `--off a,b`, `--each-off`, `--lived-in`, `--no-guard`, `--wrecked`) plays every
+level of `level.sources.ids` (each level file `level.sources.SOURCES` lists, then a valley per biome) with 20 bots
+for a simulated minute each, then again lived in (below) every level whose ground can be dug or that has a town,
+times every system on the server and in a client's prediction, weighs the world's snapshot
+(`ig.kernel.World.snapshot`, what a client joining is sent) at tick 0, at 5 s (every
+player in) and at a minute, and exits 1 on a broken budget. `--wrecked` plays the chosen valleys (wood-valley by
+default) lived in and wrecked round their plaza (`budgets.wreck`: hundreds of blocks, two monsters of every kind
+awake, a hundred props), every player shooting at whoever is nearest three times a second (`budgets.volley`), and
 asserts nothing.
-The budgets are one table, `benches/budgets/mod.rs` (`BUDGETS`, each number explained beside it),
-and every level must have its row there, fresh and lived in, or the bench and the test below fail:
-a new level lands with its budgets. Per level: the schedule's mean and p95 over the ticks after a
+The budgets are one table, `rules/tests/budgets/budgets.blood` (`budgets()`, each number explained beside it), and
+every level must have its row there, fresh and lived in, or the bench and the test below fail: a new level lands with
+its budgets. Per level: the schedule's mean and p95 over the ticks after a
 5 s warm-up (about twice what they cost now, the noise of a shared machine), the snapshot at tick
 0 and after a minute (about 10% above now: bytes are deterministic), and its growth from 5 s to a
 minute (what it grows now plus 6 KB; 20 players' state alone moves by a few KB). Besides: a
 predicted tick under 2 ms, and every system of a mechanism switched off under 5 µs a tick
-together. The bytes need no clock, so `tests/game/budgets.rs` asserts them in `cargo test` too (every
-level and lived-in play on a thread of its own, about 40 s in debug), which `scripts/check.py`
-runs for changes to the game or an engine crate. Time budgets are asserted by the bench. That test caught a level that, as it
+together. The bytes need no clock: `rules/tests/budgets/budgets_tests.blood` asserts them too, and `scripts/check.py`
+runs it for changes to the game or an engine package. Time budgets are asserted by the bench. That test caught a level that, as it
 first shipped, held 133 KB at tick 0 and 402 KB a minute later (the night rain's puddles never cleared),
 at 1.5 ms a tick. Measured 2026-10-31 natively in release on a shared 16-core machine, budgets in
 brackets, after the definition tables became content ([*Definitions are content too*](server-tick.md): about 38 KB
@@ -303,19 +220,19 @@ reach more of it) and the valleys by up to 7 KB (the pieces of town buildings da
 the world many questions a tick (every moving prop, body and shot asks for the solids and the
 ground near it), each of which a client asks again for every tick it predicts. So whatever a
 question costs that grows with what players left in the world is multiplied twice over, and a
-fresh level never shows it: one pool keyed by hashing the whole map (`Land::fingerprint`, every
+fresh level never shows it: one pool keyed by hashing the whole map (`Land.fingerprint`, every
 sample) on every question about the ground, or a damaged building's roofs cut into hulls again on
 every gathering of solids, took a village from 0.02 ms a tick to 16 ms (the pool) and to 2.7 ms
 in props alone (the building), and its clients to a few frames a second, while every fresh level
 stayed in budget. The bench (and the test) therefore also plays **lived in** every level whose
-ground can be dug or that has a town (`budgets::live_in`, `--lived-in` with `--level`): at tick 1
+ground can be dug or that has a town (`budgets.live_in`, `--lived-in` with `--level`): at tick 1
 four holes dug round its first camp and flooded where the ground is matter, and the four
 buildings nearest it damaged into world state where it has a town; it fails if they are not
 there. The rule it keeps: a view of the world (`Overlay`, `Solids`, `Ground`) costs what is near
 the question, not what is in the world. What follows from data that never changes (a map's
 fingerprint, a piece's hull) is computed once with that data, never per question; a pass over many
 entities gathers what none of them changes once, before the loop. The props pass is the pattern: every prop's
-move is given only the blocks and props its step can reach (`integra_physics::prop_reach`), in
+move is given only the blocks and props its step can reach (`ig.physics.prop_reach`), in
 the order the full list has them, so it moves exactly as through all of them, and the whole list
 only when it starts inside a solid. A prop that did not change is not written back, so the
 columns of props at rest keep their stamps and what views and restores made of them is reused.
@@ -327,22 +244,20 @@ matter off, players' motion over stamped and dug bricks, measured on a since-rem
 level), sentries and monsters on the arena 8–9 µs each, the
 rest a few µs at most (differences under 0.03 ms are bots playing another game, not cost). What a
 mechanism adds whatever happens is the client's download: `scripts/wasm-size.sh` builds the client
-as it ships (`scripts/web/bind-wasm.sh`: no name section, binaryen's `wasm-opt` where installed) and
+as it ships (`scripts/build-web.sh`) and
 holds its module to budgets a little above its weight now (raw, gzipped, code, embedded content:
 the numbers and when they were measured are in the script; it reports the brotli size beside
 them), so it never grows without someone
-deciding it should. `scripts/check.py` runs it when dependencies or features change (`--size`
-otherwise: it is a release build). What a browser downloads of the game's data is weighed per
-part and directory by the rules' tests (`shinobi-society/rules/tests/game/data_pack.rs`): a
-directory over its budget earns its weight or leaves the part. A mechanism compiled out takes
-its rules off the module (`src/mechanisms.rs`).
+deciding it should. `scripts/check.py --size` runs it (a release build). What a browser downloads of the game's data is weighed per
+part and directory by the rules' tests (`shinobi-society/rules/tests/data_pack_tests.blood`): a
+directory over its budget earns its weight or leaves the part.
 
-**What each rule costs in a fight.** The big-fight bench (`cargo bench -p shinobi-society --bench
-netcode`, `shinobi-society/docs/tooling/fight-netcode.md`) meters its server's step as a
+**What each rule costs in a fight.** The big-fight bench (`integra-bench netcode`,
+`shinobi-society/docs/tooling/fight-netcode.md`) meters its server's step as a
 live server meters its own ([*What each rule costs*](network-telemetry.md#what-each-rule-costs)) and prints the table of every fight size:
 each system, the input's ops and deciding the input, µs per tick and share of the step. The
 standard fight at 10 clients (the nearest a battle's own size) is held to budgets by name
-(`fight::STEP_US`, `RULE_BUDGETS`, `OTHER_RULE_US`): the step's mean, the mean of each system
+(`fight.STEP_US`, `RULE_BUDGETS`, `OTHER_RULE_US`): the step's mean, the mean of each system
 that costs about 1% of the step or more, and one number for every other system, each about
 twice what it costs now, as the other timed budgets. So a rule that doubles fails as itself,
 long before the tick's budget notices, and a budget for a system no longer in the schedule
@@ -350,24 +265,23 @@ fails too. Measured 2026-11-10 (211–212 µs a step, budgets in brackets): `pvp
 (83), `player_motion` 35 (69), `elements` 27 (54), `controls` 18 (37), `monsters` 16 (32),
 `pvp_towers` 6.6 (13), `weapons` 4.2 (8.4), `skills` 4.0 (8), `unstuck` 3.0 (6.1), `pools` 2.9
 (5.9), `laden` 2.4 (4.7), `hazards` 2.3 (4.7), every other system at most 2 µs (4); deciding
-the input (the queues read) is 9 µs of the step's. `-- --metering`
+the input (the queues read) is 9 µs of the step's. `--metering`
 measures what the metering itself costs there.
 
-What a battle's seat bots cost is measured on its own (`cargo bench -p shinobi-society --bench
-bots`: one person and five bots on the battlefield, the rule `pvp_bots` timed inside the game's
-schedule, the world's hash printed every half minute so a change meant to change nothing shows
-that it did, and what the bots made of the fight beside it): 12 µs a tick a battle, a tenth of
-that level's tick, where finding every bot's way from nothing every tick was 220–260 µs and a
+What a battle's seat bots cost is measured on its own (`integra-bench bots`: one person and five bots on the
+battlefield, the rule `pvp_bots` timed inside the game's schedule, the world's hash printed every half minute so a
+change meant to change nothing shows that it did, and what the bots made of the fight beside it): 12 µs a tick a
+battle, a tenth of that level's tick, where finding every bot's way from nothing every tick was 220–260 µs and a
 quarter of it. The bench hosts the battle as a server does and holds its standard play to
-budgets by name as the fight bench does (`TICK_US`, `BUDGETS`, `OTHER_US` in `benches/bots.rs`:
+budgets by name as the fight bench does (`TICK_US`, `BUDGETS`, `OTHER_US` in `shinobi-society/bench/bots.blood`:
 the tick, `pvp_bots` and every other line of about 1% or more, the parts `hash` and `chronicle`
 among them). What all a tick's bots ask alike is gathered once for the tick, not once a bot (the
-ground and the blocks under a step ahead: `npcs::bot::Footing`; the walk, and the minions on the
-lanes: `pvp::battle`'s `Seen`). Two more things hold it there. What the ways ask of the level that the level's edits
+ground and the blocks under a step ahead: `npcs.bot.Footing`; the walk, and the minions on the
+lanes: `pvp.battle`'s `Seen`). Two more things hold it there. What the ways ask of the level that the level's edits
 alone decide (which blocks and hazards stand near a line, whether the floor carries a walk between
 two of the ways' points) is asked once and kept outside the world, keyed by the stamps of the
-columns it read (`pvp::ways::Lasting`): exact memory of a pure question, so nothing but time
+columns it read (`pvp.ways.Lasting`): exact memory of a pure question, so nothing but time
 depends on whether it was kept. And a bot keeps the way it found in the world, in its `Wits`
-(`pvp::ways::Plan`), and walks it, finding it again every quarter of a second (each bot on ticks
-of its own) and at once when it no longer holds (`pvp::ways::Walk::follow`): that part is the
+(`pvp.ways.Plan`), and walks it, finding it again every quarter of a second (each bot on ticks
+of its own) and at once when it no longer holds (`pvp.ways.Walk.follow`): that part is the
 game's rule, in the hash like any other component.

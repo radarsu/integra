@@ -1,0 +1,329 @@
+/// A made thing as the game's model: glTF binary, as `ig.model` reads it. The rules are the ones the game's offline tools
+/// write by: metres, +y up; positions, normals and coordinates in 16 bits (floats where a skin moves them); maps at full
+/// chroma, a normal map's green up the image, occlusion in red beside roughness and metalness.
+namespace ig.craft
+
+/// How well a map is kept, of a hundred.
+priv const COLOUR: u32 = 90
+priv const DIRECTIONS: u32 = 95
+priv const FACTORS: u32 = 92
+
+/// A joint at rest: its name, where it is in the thing, and the one it hangs from.
+@derive(Eq, Show)
+pub struct Joint { pub name: str, pub at: ig.math.Vec3 = ig.math.Vec3 {}, pub parent: Option<str> = .None }
+
+/// What is written of a thing.
+pub struct Model {
+    pub name: str
+    /// What made it, for whoever finds the file.
+    pub generator: str
+    pub joints: Vec<Joint>
+    /// The names of its materials, and which each surface goes in.
+    pub materials: Vec<str>
+    pub of: Vec<u32>
+    /// Of the materials, those drawn from both sides.
+    pub two_sided: Vec<str>
+}
+
+/// The maps as files, in the order of [[MAPS]].
+pub fn pictures(maps: ig.model.Textures) -> Vec<Vec<u8>> needs { std.tasks.Tasks } fails { Unmade } {
+    if maps.width > 0xffff || maps.height > 0xffff {
+        fail Unmade { why: "a map of ${std.num.max(maps.width, maps.height)} texels a side is no JPEG" }
+    }
+    let which: Vec<u32> = [0, 1, 2]
+    std.tasks.par_map_dynamic(which, 1, { of =>
+        let (rgba, quality) = match of { 0 => (maps.base_color.view_of(), COLOUR), 1 => (maps.normal.view_of(), DIRECTIONS), _ => (maps.orm.view_of(), FACTORS) }
+        ig.model.encode_jpeg_fitted(maps.width, maps.height, rgba, quality)
+    })
+}
+
+// ---- the file's parts ----------------------------------------------------------------------------
+
+priv fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn real(x: f32) -> std.json.Value { std.json.Value.from_f64(x.to_f64()) }
+priv fn truth(value: bool) -> std.json.Value { .Bool { value } }
+priv fn place_of(p: ig.math.Vec3) -> std.json.Value { ig.kernel.json_list([real(p.x), real(p.y), real(p.z)]) }
+priv fn numbers(all: [u64]) -> std.json.Value { ig.kernel.json_list([number(n) for n in all]) }
+
+/// What a GLB holds, while it is put together: its bytes, and the views and the arrays of them.
+priv struct Holding { blob: Vec<u8> = [], views: Vec<std.json.Value> = [], accessors: Vec<std.json.Value> = [] }
+
+/// Nothing up to the next four bytes.
+priv fn pad(mut bytes: Vec<u8>, with: u8) { while bytes.len() % 4 != 0 { bytes.push(with) } }
+
+/// Keep `bytes`, and say which view of the whole they are.
+priv fn Holding.view(mut h: Holding, bytes: [u8], more: Vec<(str, std.json.Value)>) -> u64 {
+    pad(mut h.blob, 0)
+    let view: Vec<(str, std.json.Value)> = [
+        ("buffer", number(0)), ("byteOffset", number(h.blob.len())), ("byteLength", number(bytes.len())),
+    ]
+    for field in more { view.push(field.clone()) }
+    h.blob.push_bytes(bytes)
+    h.views.push(ig.kernel.json_object(view))
+    h.views.len() - 1
+}
+
+/// Keep `bytes` as the array `accessor` says: what they are for, 34962 of vertices and 34963 of indices.
+priv fn Holding.array(mut h: Holding, bytes: [u8], view: Vec<(str, std.json.Value)>, move accessor: Vec<(str, std.json.Value)>) -> u64 {
+    accessor.push(("bufferView", number(h.view(bytes, view))))
+    h.accessors.push(ig.kernel.json_object(accessor))
+    h.accessors.len() - 1
+}
+
+/// Three numbers of 16 bits.
+@derive(Copy, Eq, Hash)
+priv struct Short3 { x: i16, y: i16, z: i16 }
+
+/// `v`, of -1..1, in 16 bits.
+priv fn shortened(v: ig.math.Vec3) -> Short3 { Short3 { x: v.x.round().to_i16(), y: v.y.round().to_i16(), z: v.z.round().to_i16() } }
+
+/// 16-bit triples, padded to four.
+priv fn Holding.triples(mut h: Holding, of: [Short3], bounds: bool) -> u64 {
+    let bytes: Vec<u8> = Vec.with_capacity(of.len() * 8)
+    for v in of {
+        bytes.push_u16_le(v.x.to_u16())
+        bytes.push_u16_le(v.y.to_u16())
+        bytes.push_u16_le(v.z.to_u16())
+        bytes.push_u16_le(0)
+    }
+    let accessor: Vec<(str, std.json.Value)> = [
+        ("componentType", number(5122)), ("normalized", truth(true)), ("count", number(of.len())), ("type", ig.kernel.json_str("VEC3")),
+    ]
+    if bounds {
+        let (lo, hi) = (of[0], of[0])
+        for v in of {
+            lo = Short3 { x: std.num.min(lo.x, v.x), y: std.num.min(lo.y, v.y), z: std.num.min(lo.z, v.z) }
+            hi = Short3 { x: std.num.max(hi.x, v.x), y: std.num.max(hi.y, v.y), z: std.num.max(hi.z, v.z) }
+        }
+        accessor.push(("min", lo.said()))
+        accessor.push(("max", hi.said()))
+    }
+    h.array(bytes, [("target", number(34962)), ("byteStride", number(8))], move accessor)
+}
+
+priv fn Short3.said(v: Short3) -> std.json.Value {
+    ig.kernel.json_list([std.json.Value.from_i64(v.x.to_i64()), std.json.Value.from_i64(v.y.to_i64()), std.json.Value.from_i64(v.z.to_i64())])
+}
+
+/// A vertex: the skin's point, its facing and its coordinates.
+@derive(Copy)
+priv struct Drawn { point: u32, normal: Short3, u: u16, v: u16 }
+
+@derive(Copy, Eq, Hash)
+priv struct DrawnAt { at: Told3, normal: Short3, u: u16, v: u16 }
+
+/// The vertices of one material: a corner's place, facing and coordinates each once.
+priv struct Part { seen: Map<DrawnAt, u32> = [], points: Vec<Drawn> = [], triangles: Vec<u32> = [] }
+
+/// `skin` and its maps as a `.glb`'s bytes.
+pub fn write_glb(model: Model, skin: Skin, baked: Baked, pictures: [Vec<u8>]) -> Vec<u8> fails { Unmade } {
+    let parts: Vec<Part> = Vec.from_fn(model.materials.len(), { _ => Part {} })
+    for t in 0..skin.triangles.len() {
+        let m = model.of[skin.surface[t].to_u64()].to_u64()
+        for k in 0u64..3 {
+            let point = [skin.triangles[t].a, skin.triangles[t].b, skin.triangles[t].c][k]
+            let normal = shortened(skin.normals[t][k].scale(32767.0))
+            let uv = baked.laid.uv[t][k]
+            let (u, v) = ((uv.x.clamp(0.0, 1.0) * 65535.0).round().to_u16(), (uv.y.clamp(0.0, 1.0) * 65535.0).round().to_u16())
+            let next = parts[m].points.len().to_u32()
+            let at = parts[m].seen.get_or_insert_with(DrawnAt { at: exactly(skin.points[point.to_u64()]), normal, u, v }) { next }
+            if at == next { parts[m].points.push(Drawn { point, normal, u, v }) }
+            parts[m].triangles.push(at)
+        }
+    }
+    for name in model.two_sided {
+        if !model.materials.contains(name) { fail Unmade { why: "nothing is of the material `$name`, to be drawn from both sides" } }
+    }
+    let h = Holding {}
+    let joints: Vec<Joint> = if model.joints.is_empty() { [Joint { name: "root" }] } else { model.joints.clone() }
+    let parents: Vec<Option<u64>> = []
+    for joint in joints { parents.push(match joint.parent { .Some(name) => .Some(place_of_joint(joints, name)?), .None => .None }) }
+    let skinned = !skin.rides.is_empty()
+    let (lo, hi) = skin.size()
+    let middle = lo.add(hi).scale(0.5)
+    let half = most(hi.sub(lo).max_element(), 2e-6) * 0.5
+    let mesh = joints.len()
+    let roots: Vec<u64> = []
+    let nodes: Vec<std.json.Value> = []
+    for i in 0..joints.len() {
+        let under: Vec<u64> = [k for k in 0..joints.len() if parents[k] == .Some(i)]
+        if !skinned && i == 0 { under.push(mesh) }
+        let from = match parents[i] { .Some(parent) => joints[parent].at, .None => ig.math.Vec3.ZERO }
+        let node: Vec<(str, std.json.Value)> = [
+            ("name", ig.kernel.json_str(joints[i].name)), ("translation", place_of(joints[i].at.sub(from))),
+        ]
+        if !under.is_empty() { node.push(("children", numbers(under))) }
+        nodes.push(ig.kernel.json_object(node))
+        if parents[i] is .None { roots.push(i) }
+    }
+    if skinned {
+        roots.push(mesh)
+        nodes.push(ig.kernel.json_object([("name", ig.kernel.json_str(model.name)), ("mesh", number(0)), ("skin", number(0))]))
+    } else {
+        nodes.push(ig.kernel.json_object([
+            ("name", ig.kernel.json_str(model.name)), ("mesh", number(0)), ("translation", place_of(middle.sub(joints[0].at))),
+            ("scale", place_of(ig.math.Vec3.splat(half))),
+        ]))
+    }
+    let primitives: Vec<std.json.Value> = []
+    for m in 0..parts.len() {
+        if parts[m].points.is_empty() { fail Unmade { why: "nothing is of the material `${model.materials[m]}`" } }
+        primitives.push(h.primitive(parts[m], m, skin, skinned, middle, half))
+    }
+    let bound: Vec<(str, std.json.Value)> = [("joints", numbers([i for i in 0..joints.len()])), ("skeleton", number(0))]
+    if skinned {
+        let bytes: Vec<u8> = []
+        for j in joints {
+            for v in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -j.at.x, -j.at.y, -j.at.z, 1.0] { bytes.push_u32_le(v.to_bits()) }
+        }
+        let accessor: Vec<(str, std.json.Value)> = [("componentType", number(5126)), ("count", number(joints.len())), ("type", ig.kernel.json_str("MAT4"))]
+        bound.push(("inverseBindMatrices", number(h.array(bytes, [], accessor))))
+    }
+    let images: Vec<std.json.Value> = []
+    for i in 0..pictures.len() {
+        images.push(ig.kernel.json_object([
+            ("name", ig.kernel.json_str("${model.name}-${MAPS[i]}")), ("mimeType", ig.kernel.json_str("image/jpeg")),
+            ("bufferView", number(h.view(pictures[i], []))),
+        ]))
+    }
+    pad(mut h.blob, 0)
+    let sampler = ig.kernel.json_object([
+        ("magFilter", number(9729)), ("minFilter", number(9987)), ("wrapS", number(33071)), ("wrapT", number(33071)),
+    ])
+    let extensions = ig.kernel.json_list([ig.kernel.json_str("KHR_mesh_quantization")])
+    let doc = ig.kernel.json_object([
+        ("asset", ig.kernel.json_object([("version", ig.kernel.json_str("2.0")), ("generator", ig.kernel.json_str(model.generator))])),
+        ("scene", number(0)),
+        ("scenes", ig.kernel.json_list([ig.kernel.json_object([("nodes", numbers(roots))])])),
+        ("nodes", ig.kernel.json_list(nodes)),
+        ("meshes", ig.kernel.json_list([
+            ig.kernel.json_object([("name", ig.kernel.json_str(model.name)), ("primitives", ig.kernel.json_list(primitives))])
+        ])),
+        ("skins", ig.kernel.json_list([ig.kernel.json_object(bound)])),
+        ("materials", ig.kernel.json_list([material(name, model.two_sided.contains(name)) for name in model.materials])),
+        ("images", ig.kernel.json_list(images)),
+        ("textures", ig.kernel.json_list([texture(0), texture(1), texture(2)])),
+        ("samplers", ig.kernel.json_list([sampler])),
+        ("extensionsUsed", extensions.clone()),
+        ("extensionsRequired", extensions),
+        ("accessors", ig.kernel.json_list(h.accessors)),
+        ("bufferViews", ig.kernel.json_list(h.views)),
+        ("buffers", ig.kernel.json_list([ig.kernel.json_object([("byteLength", number(h.blob.len()))])])),
+    ])
+    let text: Vec<u8> = []
+    text.push_bytes(ig.kernel.json_text(doc))
+    pad(mut text, ' ')
+    let out: Vec<u8> = Vec.with_capacity(28 + text.len() + h.blob.len())
+    out.push_bytes("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le((28 + text.len() + h.blob.len()).to_u32())
+    out.push_u32_le(text.len().to_u32())
+    out.push_bytes("JSON")
+    out.push_bytes(text)
+    out.push_u32_le(h.blob.len().to_u32())
+    out.push_bytes("BIN\0")
+    out.push_bytes(h.blob)
+    out
+}
+
+priv fn place_of_joint(joints: [Joint], name: str) -> u64 fails { Unmade } {
+    for i in 0..joints.len() { if joints[i].name == name { return i } }
+    fail Unmade { why: "there is no joint `$name`" }
+}
+
+priv fn texture(source: u64) -> std.json.Value { ig.kernel.json_object([("source", number(source)), ("sampler", number(0))]) }
+
+priv fn material(name: str, two_sided: bool) -> std.json.Value {
+    let of: Vec<(str, std.json.Value)> = [
+        ("name", ig.kernel.json_str(name)),
+        ("pbrMetallicRoughness", ig.kernel.json_object([
+            ("baseColorTexture", ig.kernel.json_object([("index", number(0))])),
+            ("metallicRoughnessTexture", ig.kernel.json_object([("index", number(2))])),
+            ("metallicFactor", real(1.0)), ("roughnessFactor", real(1.0)),
+        ])),
+        ("normalTexture", ig.kernel.json_object([("index", number(1))])),
+        ("occlusionTexture", ig.kernel.json_object([("index", number(2))])),
+    ]
+    if two_sided { of.push(("doubleSided", truth(true))) }
+    ig.kernel.json_object(of)
+}
+
+/// The mesh of the `m`th material: placed in 16 bits about `middle`, `half` a side at most, or as it is where a skin
+/// moves it.
+priv fn Holding.primitive(mut h: Holding, part: Part, m: u64, skin: Skin, skinned: bool, middle: ig.math.Vec3, half: f32) -> std.json.Value {
+    let count = part.points.len()
+    let vertices: Vec<(str, std.json.Value)> = [("target", number(34962))]
+    let attributes: Vec<(str, std.json.Value)> = []
+    if skinned {
+        let bytes: Vec<u8> = Vec.with_capacity(count * 12)
+        let (lo, hi) = (skin.points[part.points[0].point.to_u64()], skin.points[part.points[0].point.to_u64()])
+        for v in part.points {
+            let p = skin.points[v.point.to_u64()]
+            for x in p.to_array() { bytes.push_u32_le(x.to_bits()) }
+            lo = least3(lo, p)
+            hi = most3(hi, p)
+        }
+        attributes.push(("POSITION", number(h.array(bytes, vertices, [
+            ("componentType", number(5126)), ("count", number(count)), ("type", ig.kernel.json_str("VEC3")), ("min", place_of(lo)), ("max", place_of(hi)),
+        ]))))
+    } else {
+        let at: Vec<Short3> = Vec.with_capacity(count)
+        for v in part.points {
+            let p = skin.points[v.point.to_u64()].sub(middle).scale(32767.0 / half)
+            at.push(shortened(ig.math.vec3(within_short(p.x), within_short(p.y), within_short(p.z))))
+        }
+        attributes.push(("POSITION", number(h.triples(at, true))))
+    }
+    attributes.push(("NORMAL", number(h.triples([v.normal for v in part.points], false))))
+    let uv: Vec<u8> = Vec.with_capacity(count * 4)
+    for v in part.points {
+        uv.push_u16_le(v.u)
+        uv.push_u16_le(v.v)
+    }
+    attributes.push(("TEXCOORD_0", number(h.array(uv, vertices, [
+        ("componentType", number(5123)), ("normalized", truth(true)), ("count", number(count)), ("type", ig.kernel.json_str("VEC2")),
+    ]))))
+    if skinned {
+        let on: Vec<u8> = Vec.with_capacity(count * 4)
+        let much: Vec<u8> = Vec.with_capacity(count * 4)
+        for v in part.points {
+            let (joints, shares) = shares_of(skin.rides[v.point.to_u64()])
+            on.push_bytes(joints)
+            much.push_bytes(shares)
+        }
+        attributes.push(("JOINTS_0", number(h.array(on, vertices, [
+            ("componentType", number(5121)), ("count", number(count)), ("type", ig.kernel.json_str("VEC4")),
+        ]))))
+        attributes.push(("WEIGHTS_0", number(h.array(much, vertices, [
+            ("componentType", number(5121)), ("normalized", truth(true)), ("count", number(count)), ("type", ig.kernel.json_str("VEC4")),
+        ]))))
+    }
+    let wide = count > 65_535
+    let bytes: Vec<u8> = Vec.with_capacity(part.triangles.len() * 4)
+    for i in part.triangles { if wide { bytes.push_u32_le(i) } else { bytes.push_u16_le(i.to_u16()) } }
+    let indices = h.array(bytes, [("target", number(34963))], [
+        ("componentType", number(if wide { 5125 } else { 5123 })), ("count", number(part.triangles.len())), ("type", ig.kernel.json_str("SCALAR")),
+    ])
+    ig.kernel.json_object([("attributes", ig.kernel.json_object(attributes)), ("material", number(m)), ("indices", number(indices))])
+}
+
+priv fn within_short(v: f32) -> f32 { v.round().clamp(-32767.0, 32767.0) }
+
+/// The four joints a point rides most, their shares as bytes that come to 255.
+priv fn shares_of(rides: [Ride]) -> ([u8; 4], [u8; 4]) {
+    let of = rides.to_vec()
+    of.sort_by({ a, b => b.share.cmp(a.share) })
+    of.truncate(4)
+    let all = 0.0f32
+    for ride in of { all += ride.share }
+    let on: [u8; 4] = [0; 4]
+    let much: [u8; 4] = [0; 4]
+    let left = 255i32
+    for k in 0..of.len() {
+        on[k] = of[k].joint.to_u8()
+        much[k] = (of[k].share / all * 255.0).round().to_u8()
+        left -= much[k].to_i32()
+    }
+    much[0] = (much[0].to_i32() + left).to_u8()
+    (on, much)
+}

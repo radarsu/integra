@@ -5,11 +5,11 @@ The client's own records (flight log, journal) that show what a player's screen 
 The server's recording replays the world bit for bit, but not a player's screen: where the
 prediction put you, where the timeline drew the others and the monsters, a state that came late,
 a correction that snapped you back, a stalled link, a pipeline the GPU refused. Those live on the
-client, so the client keeps a **flight log** (the engine's `crates/web/src/flight.rs`, with what
+client, so the client keeps a **flight log** (the engine's `blood/web/flight.blood`, with what
 any client writes in it: the frame's laps and its layers' costs, the netcode's summary, corrections
-and cues, what looks wrong, `flight::anomalies`, read through the client's own names for its
-events, `anomalies::Vocabulary`, when the log and the journal go to the server, `flight::Reports`,
-the pictures of the last moments, `flight::shots`, and the frames' pace; what each line holds of
+and cues, what looks wrong, `ig.web.Reports.anomalies`, read through the client's own names for its
+events, `anomalies.Vocabulary`, when the log and the journal go to the server, `ig.web.Reports`,
+the pictures of the last moments, `ig.web.Reports`, and the frames' pace; what each line holds of
 the game, and what it calls its kinds of thing, is the game's): a
 header (game, schema, commit, tick rate, who played where) and a line per frame with the ticks
 predicted and confirmed, the link (in flight, margin at the server, round trip, stalled), the
@@ -17,16 +17,16 @@ command sent, you as predicted, confirmed and drawn, everyone else and every mon
 as last confirmed, the camera, and the frame's events: each state's arrival (its bytes on the
 wire, its wait for the frame, how the server says it travelled, and what reconciling it took: the ticks replayed, their
 cost and why), corrections with their cause (`misprediction`, or a `disturbance` the game said no
-prediction could know), now and then a `net` summary of the link and the netcode (`flight::network`), on-screen jumps,
-sign-in and moves, ops and their answers, GPU errors (`Renderer::capture_errors`: on the web wgpu
-reports them to nobody, so a shader the browser refuses is otherwise only a black canvas). A browser
+prediction could know), now and then a `net` summary of the link and the netcode (`ig.web.Reports`), on-screen jumps,
+sign-in and moves, ops and their answers, GPU errors (`Core.take_errors`: a browser
+reports them to nobody else, so a shader the browser refuses is otherwise only a black canvas). A browser
 keeps the last minute and sends it on F8 (`POST /api/flight`, as the signed-in player; the server
 keeps it next to the session's recording); `integra trace` reads it like a recording.
 
 A game's client can also run **without a browser**, as Shinobi Society's does. Its `App` asks little of
 its page, and the modules that ask it (`input`, `net`, `assets`, `loading`, `platform`, `login`,
 `hud`, `chat`, `progress`, the creator's form) each have a native twin with the same interface
-(in a browser `net`, `loading` and `platform` are `integra_web`'s):
+(in a browser `net`, `loading` and `platform` are `ig.web`'s):
 controls a script holds, a WebSocket on a thread of its own (with added latency on demand), files
 read from the page's own folder, forms and panels as plain data the driver fills and reads. Everything
 else, prediction, timelines, animation, effects, the HUD and the renderer, is the code the browser
@@ -44,7 +44,7 @@ of those pictures also says what is on screen as data, for a tool that must read
 than look at it (a motion capture, say). The renderer is made with
 `Settings { tags: true, layers: true, .. }` (again after a `context_restored`): the tags image
 and the picture's layers ([*Tags*](tags.md)). The tags are `High` only: below it the
-replay fails before writing anything, with the renderer's error (`` `Settings::tags` is off:
+replay fails before writing anything, with the renderer's error (`` `Settings.tags` is off:
 nothing keeps what this reads ``).
 
 **Who is tagged.** Only while the renderer has its tags on (never in a browser: there no frame is
@@ -58,12 +58,12 @@ guides carrying that tag. `kind` and `name` are:
 - `prop`: per entity, a prop drawn as its model, named by its kind; a model the props drew
   without one is the one `props` (a prop drawn as a box or sphere while its model loads is not
   tagged).
-- `model`: a layer's models (`layers::Layers::draw`), per layer and per entity `Owners` marked
+- `model`: a layer's models (`layers.Layers.draw`), per layer and per entity `Owners` marked
   them with (the entity absent where none did), named as the frame's costs name the layer
-  (in Shinobi Society `kunai::Planted`, `laden::Gear`).
+  (in Shinobi Society `kunai.Planted`, `laden.Gear`).
 - `guide`: per source, its vertices: each layer's (named as above) and each the app draws itself
-  (in Shinobi Society `monsters::telegraph`, `crosshair::lock_mark`, `hitboxes::draw`,
-  `furnish::guides`, `aiming::draw`).
+  (in Shinobi Society `monsters.telegraph`, `crosshair.lock_mark`, `hitboxes.draw`,
+  `ig.settlement`, `aiming.draw`).
 
 A thing is followed from frame to frame by its kind and entity (a figure, a monster, a prop) or its
 kind and name (a guide, a layer's models with their entity if any), never by its tag
@@ -104,12 +104,12 @@ entries left out; the file writes each object's keys sorted, shares to 5 decimal
   "camera": {"eye": [-10.995,6.323,92.673], "fov_y": 1.2217, "target": [-11.69,5.141,88.915]},
   "size": [960,540],
   "visible": [
-    {"bounds": [0.27,0.57,0.749,0.776], "centroid": [0.509,0.671], "kind": "guide", "layer": "over", "name": "danger::Danger", "pixels": 19857, "region": "bottom", "share": 0.0383},
+    {"bounds": [0.27,0.57,0.749,0.776], "centroid": [0.509,0.671], "kind": "guide", "layer": "over", "name": "danger.Danger", "pixels": 19857, "region": "bottom", "share": 0.0383},
     {"bounds": [0.421,0.628,0.604,0.902], "centroid": [0.498,0.75], "distance_m": 3.48, "entity": 13, "kind": "figure", "layer": "stands", "name": "attacker", "own": true, "pixels": 8656, "region": "bottom", "share": 0.0167},
     {"bounds": [0.479,0.437,0.518,0.635], "centroid": [0.502,0.532], "distance_m": 5.86, "entity": 11, "kind": "figure", "layer": "stands", "name": "dummy", "own": false, "pixels": 1839, "region": "center", "share": 0.00355}
   ],
-  "events": [{"kind": "guide", "name": "danger::Danger", "region": "bottom", "type": "enters"}],
-  "caption": "guide danger::Danger bottom 4%; you bottom 2%; dummy center 0.4% 5.9 m; guide crosshair::lock_mark center 0.2%; Barrel center 0.10% 13.5 m",
+  "events": [{"kind": "guide", "name": "danger.Danger", "region": "bottom", "type": "enters"}],
+  "caption": "guide danger.Danger bottom 4%; you bottom 2%; dummy center 0.4% 5.9 m; guide crosshair.lock_mark center 0.2%; Barrel center 0.10% 13.5 m",
   "layers": {"full": "frame-000506.png", "tags": "tags/frame-000506.png", "ui": "ui/frame-000506.png", "world": "world/frame-000506.png"}
 }
 ```

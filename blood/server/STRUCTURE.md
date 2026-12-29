@@ -52,6 +52,6 @@ A new thread: a channel in `Desks`, a `fork` in `staffed`, and its place in the 
 ## What to know before changing it
 
 - A package that depends on this one says `allow_ffi: true`: the C library's `getpeername` is asked who a peer is.
-- `blood check` is not enough: build a program too (`../oracle/server/load/run.sh`). Two kinds of refusal only come then: a
+- `blood check` is not enough: build a program too. Two kinds of refusal only come then: a
   forked thread that reads the system's environment (`std.sys.Env.Snapshot` stands for it), and a value consumed after a
   closure had it (`on_air` and `keep_on` are functions of their own for that).

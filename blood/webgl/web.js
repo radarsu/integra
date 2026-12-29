@@ -40,7 +40,7 @@ export async function openWebGl(
   const gl = home.getContext("webgl2", { antialias: false, depth: false, stencil: false, powerPreference });
   if (!gl) return null;
   const driver = new Driver();
-  const context = contextOf(gl, driver, names, names.map((name) => canvases[name]), check);
+  const context = contextOf(gl, driver, names, canvases, check);
   const { instance } = await WebAssembly.instantiateStreaming(fetch(wasm), { env: context });
   driver.start(instance.exports);
   return driver;
@@ -172,8 +172,9 @@ function contextOf(gl, driver, names, canvases, check) {
     }
   };
 
-  // The other canvases, which show copies of what is drawn on the first.
-  const insets = canvases.map((canvas, i) => i === 0 ? null : canvas.getContext("2d"));
+  // The other canvases, which show copies of what is drawn on the first: each as the page had it when a surface was last
+  // made on it.
+  const insets = [];
 
   return {
     gl_is_free: () => !isTaken && !gl.isContextLost(),
@@ -374,11 +375,13 @@ function contextOf(gl, driver, names, canvases, check) {
     gl_finish: () => gl.finish(),
 
     gl_canvas(at, size) {
-      const i = names.indexOf(texts(at, size));
-      return i > 0 && !insets[i] ? NOWHERE : i;
+      const name = texts(at, size), i = names.indexOf(name);
+      if (i <= 0) return i;
+      insets[i] = canvases[name]?.getContext("2d");
+      return insets[i] ? i : NOWHERE;
     },
     gl_resize_canvas(i, width, height) {
-      const canvas = i === 0 ? gl.canvas : canvases[i];
+      const canvas = i === 0 ? gl.canvas : insets[i].canvas;
       // Setting a side clears the canvas, even to what it was.
       if (canvas.width !== width) canvas.width = width;
       if (canvas.height !== height) canvas.height = height;

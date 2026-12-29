@@ -52,9 +52,6 @@ Shared: `files.blood` (`read_text`, `write_text`, `absolute`, `file_bytes` for `
 a picture, frames timed), `numbers.blood` (`2.5,0.8` read, lengths and enums told), `image/raster.blood` and
 `image/font.blood` (lines, boxes and words drawn on a picture).
 
-**Building.** `blood build ig.cli.main -o integra`, then `sh cli/stamp.sh integra` writes the commit it was built from
-at the program's end, where `commit()` reads it: recordings name it and replays are checked against it.
-`../oracle/cli/compare.sh PROGRAM` plays the commands in `fixtures/golden.cases` on it and on the Rust program and
-compares what they print; without a program it writes the hashes `golden_tests.blood` holds the port to.
-`../oracle/cli/pictures.sh PROGRAM [WORDS]` does the same for the tools that make and draw art
-(`fixtures/pictures.cases`): what they answer, and how far apart the pictures are.
+**Building.** `blood build ig.cli.main -o integra`, then `sh host/stamp.sh integra` writes the commit it was built from
+at the program's end, where `ig.host.built_from` reads it: recordings name it and replays are checked against it.
+`golden_tests.blood` plays the commands in `fixtures/golden.cases` and holds what they print to its hashes.

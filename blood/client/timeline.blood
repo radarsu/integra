@@ -24,7 +24,12 @@
 /// **What a state costs.** Each is restored in place (only what differs is loaded) into the storage of a state the
 /// clock has passed, or with none spare (the delay stretches, a stall's states come in together) into a copy of the
 /// newest. One the caller holds as a world already, the predictor's confirmed one, is copied instead
-/// ([[Timeline.push_copy]]): only the columns whose stamps are not the storage's.
+/// ([[Timeline.push_copy]]): only the columns whose stamps are not the storage's. A state is large, so a stall's many
+/// states leave no storage behind: what has not been needed for [[STORAGE_KEPT]] is let go.
+///
+/// **Only what is drawn is made ready.** A state waits as bare columns. What the worlds of a game carry
+/// ([[ig.kernel.Columns.carry]]: tables, perhaps many megabytes) is here twice, for the two states around the clock,
+/// and handed on as the clock moves; what they keep is made as they come to be drawn ([[ig.kernel.Rules.shows]]).
 ///
 /// Arrival times should be when a message came off the network, not when a frame got round to it, so that a slow frame
 /// does not make the network look late. Times are in seconds.
@@ -32,6 +37,8 @@ namespace ig.client
 
 /// How many states to keep at most (two seconds of them at 60 a second), with the storage of those let go.
 priv const MAX_STATES: u64 = 128
+/// How long storage no state needs is kept, in seconds, and at most twice that.
+priv const STORAGE_KEPT: f64 = 10.0
 /// How long the timeline remembers how late states arrived.
 priv const LATENESS_WINDOW: f64 = 1.5
 /// The most lateness, beyond the earliest arrival in the window, the delay is stretched to cover. Covering a stall
@@ -66,10 +73,18 @@ pub fn jitter_buffer(spread: f64) -> f64 {
 
 pub struct Timeline<S> {
     priv hz: u32
-    /// The oldest first.
-    priv states: std.VecDeque<ig.kernel.World<S>>
-    /// The storage of states let go, the most recently let go last.
-    priv spare: Vec<ig.kernel.World<S>>
+    /// The states and the storage of those let go. None is moved while it is here (a world is large, and the oldest
+    /// goes as each new one comes), but where a stall's storage goes ([[Timeline.let_storage_go]]).
+    priv stored: Vec<ig.kernel.World<S>>
+    /// Where the states are in `stored`, the oldest first.
+    priv order: Vec<u64>
+    /// Where in `stored` those let go were, the most recently let go last.
+    priv spare: Vec<u64>
+    /// The most states there were at once in this span of [[STORAGE_KEPT]] and in the one before, and when this one
+    /// ends.
+    priv most: u64
+    priv most_before: u64
+    priv span_ends: f64
     /// The tick being drawn, fractional: it advances with local time, steered gently toward its target.
     priv clock: Option<f64>
     priv arrivals: Vec<Arrived>
@@ -84,7 +99,12 @@ pub struct Timeline<S> {
     priv catching: bool
     /// The ticks between states the server says it sends.
     priv declared: Option<u64>
+    /// What the two states around the clock carry.
+    priv shown: Vec<Lit<S>>
 }
+
+/// What a state carries while it is around the clock: the state of `tick` has it, or none and it is `carried` here.
+priv struct Lit<S> { tick: Option<u64>, carried: S }
 
 /// When a state arrived, how late that was, and how many ticks after the state before it is (0: it is the first).
 @derive(Copy)
@@ -93,13 +113,33 @@ priv struct Arrived { at: f64, offset: f64, gap: u64 }
 /// Two states and how far between them the clock is.
 pub struct Sample<S> { from: view ig.kernel.World<S>, to: view ig.kernel.World<S>, alpha: f32 }
 
-/// A timeline of a game of `hz` ticks a second.
-pub fn Timeline.new<S>(hz: u32) -> Timeline<S> {
-    Timeline<S> {
-        hz, states: std.VecDeque.new(), spare: [], clock: .None, arrivals: [], offset: .None, now: 0.0, waits: 0,
-        rate: 1.0,
-        catching: false, declared: .None,
+/// A timeline of `game`'s states.
+pub fn Timeline.new<S: ig.kernel.Columns + std.Storable, C: std.Storable>(game: ig.kernel.Game<S, C>) -> Timeline<S> {
+    let shown: Vec<Lit<S>> = []
+    for _ in 0..2 {
+        let carried: S = ig.kernel.Columns.fresh()
+        ig.kernel.Columns.carry(mut carried, game.rules.atlas.state)
+        shown.push(Lit<S> { tick: .None, carried })
     }
+    Timeline<S> {
+        hz: game.tick_hz, stored: [], order: [], spare: [], most: 0, most_before: 0, span_ends: 0.0, clock: .None
+        arrivals: [], offset: .None, now: 0.0, waits: 0, rate: 1.0,
+        catching: false, declared: .None,
+        shown,
+    }
+}
+
+/// Start over: every state let go (their storage is kept), nothing known of the link.
+pub fn Timeline.restart<S: ig.kernel.Columns + std.Storable>(mut t: Timeline<S>) {
+    while t.order.len() > 0 { t.let_go() }
+    t.clock = .None
+    t.arrivals.clear()
+    t.offset = .None
+    t.now = 0.0
+    t.waits = 0
+    t.rate = 1.0
+    t.catching = false
+    t.declared = .None
 }
 
 priv fn Timeline.period<S>(t: Timeline<S>) -> f64 { 1.0 / t.hz.to_f64() }
@@ -109,65 +149,162 @@ priv fn Timeline.period<S>(t: Timeline<S>) -> f64 { 1.0 / t.hz.to_f64() }
 pub fn Timeline.push_snapshot<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
     mut t: Timeline<S>, game: ig.kernel.Game<S, C>, snapshot: [u8], nodes: ig.kernel.Nodes, now: f64,
 ) fails { ig.kernel.SnapshotError } {
-    let state = match move t.spare.try_pop() {
+    let at = match t.spare.try_pop() {
         .Some(spare) => spare,
-        .None => match t.states.back() { .Some(newest) => newest.replica(), .None => game.empty() },
+        .None => {
+            let copy = match t.newest() { .Some(newest) => bare(newest, game), .None => game.bare() }
+            t.store(copy)
+        },
     }
-    let read: Result<(), ig.kernel.SnapshotError> = try state.restore(snapshot, nodes)
+    let read: Result<(), ig.kernel.SnapshotError> = try t.stored[at].restore(snapshot, nodes)
     if read is .Err(e) {
-        t.recycle(state)
+        t.spare.push(at)
         fail e.clone()
     }
-    t.push(state, now)
+    t.put(game, at, now)
+}
+
+/// A copy of `w` that carries nothing.
+priv fn bare<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    w: ig.kernel.World<S>, game: ig.kernel.Game<S, C>
+) -> ig.kernel.World<S> {
+    let copy = game.bare()
+    copy.become_bare(w)
+    copy
 }
 
 /// Take in a copy of `state`, a world the caller keeps, which arrived at `now`. One no newer than the newest is not
 /// copied at all.
-pub fn Timeline.push_copy<S: ig.kernel.Columns + std.Storable>(
-    mut t: Timeline<S>, state: ig.kernel.World<S>, now: f64
+pub fn Timeline.push_copy<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut t: Timeline<S>, game: ig.kernel.Game<S, C>, state: ig.kernel.World<S>, now: f64
 ) {
     if !t.is_newer(state.tick) { return }
-    let copy = match move t.spare.try_pop() {
-        .Some(spare) => {
-            spare.become(state)
-            spare
-        },
-        .None => state.replica(),
-    }
-    t.push(copy, now)
+    let at = match t.spare.try_pop() { .Some(spare) => spare, .None => t.store(game.bare()) }
+    t.stored[at].become_bare(state)
+    t.put(game, at, now)
 }
 
 /// Whether a state of `tick` is newer than any here.
 priv fn Timeline.is_newer<S>(t: Timeline<S>, tick: u64) -> bool {
-    match t.states.back() { .Some(newest) => tick > newest.tick, .None => true }
+    match t.newest() { .Some(newest) => tick > newest.tick, .None => true }
 }
 
-/// Keep the storage of a state let go, if there is room.
-priv fn Timeline.recycle<S>(mut t: Timeline<S>, move state: ig.kernel.World<S>) {
-    if t.states.len() + t.spare.len() < MAX_STATES { t.spare.push(state) }
+/// Where `state` is stored from now on.
+priv fn Timeline.store<S>(mut t: Timeline<S>, move state: ig.kernel.World<S>) -> u64 {
+    t.stored.push(state)
+    t.stored.len() - 1
 }
 
 /// Take in `state`, which arrived at `now`. One no newer than the newest is ignored.
-pub fn Timeline.push<S>(mut t: Timeline<S>, move state: ig.kernel.World<S>, now: f64) {
-    if !t.is_newer(state.tick) {
-        t.recycle(state)
+pub fn Timeline.push<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut t: Timeline<S>, game: ig.kernel.Game<S, C>, move state: ig.kernel.World<S>, now: f64
+) {
+    if t.is_newer(state.tick) { t.put(game, t.store(state), now) }
+}
+
+/// Take in the state stored `at`, one no newer than the newest let go.
+priv fn Timeline.put<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut t: Timeline<S>, game: ig.kernel.Game<S, C>, at: u64, now: f64
+) {
+    let tick = t.stored[at].tick
+    if !t.is_newer(tick) {
+        t.spare.push(at)
         return
     }
-    let gap = match t.states.back() { .Some(newest) => state.tick - newest.tick, .None => 0 }
-    t.arrivals.push(Arrived { at: now, offset: now - state.tick.to_f64() * t.period(), gap })
+    let gap = match t.newest() { .Some(newest) => tick - newest.tick, .None => 0 }
+    t.arrivals.push(Arrived { at: now, offset: now - tick.to_f64() * t.period(), gap })
     t.arrivals.retain { a => a.at >= now - LATENESS_WINDOW }
     t.offset = .None
-    t.states.push_back(state)
-    while t.states.len() > MAX_STATES { t.let_go() }
+    t.order.push(at)
+    while t.order.len() > MAX_STATES { t.let_go() }
+    t.most = std.num.max(t.most, t.order.len())
+    t.show(game)
 }
 
 /// Let the oldest state go.
-priv fn Timeline.let_go<S>(mut t: Timeline<S>) { if move t.states.pop_front() is .Some(oldest) { t.recycle(oldest) } }
+priv fn Timeline.let_go<S: ig.kernel.Columns + std.Storable>(mut t: Timeline<S>) {
+    let at = t.order.remove(0) catch { std.NotFound => return }
+    let tick = t.stored[at].tick
+    for k in 0..t.shown.len() {
+        let .Some(lit) = t.shown[k].tick else { continue }
+        if lit == tick { t.shown[k].take(mut t.stored[at]) }
+    }
+    t.spare.push(at)
+}
+
+/// Once every [[STORAGE_KEPT]]: let go of the storage that even the most states at once in the last two spans did not
+/// need.
+priv fn Timeline.let_storage_go<S: std.Storable>(mut t: Timeline<S>) {
+    if t.now < t.span_ends { return }
+    let needed = std.num.max(t.most, t.most_before)
+    t.most_before = t.most
+    t.most = t.order.len()
+    t.span_ends = t.now + STORAGE_KEPT
+    let had = t.stored.len()
+    while t.stored.len() > needed && t.spare.try_pop() is .Some(at) {
+        // The last takes its place.
+        let last = t.stored.len() - 1
+        let _ = t.stored.swap_remove(at) catch { std.NotFound => return }
+        for i in 0..t.order.len() { if t.order[i] == last { t.order[i] = at } }
+        for i in 0..t.spare.len() { if t.spare[i] == last { t.spare[i] = at } }
+    }
+    if t.stored.len() == had { return }
+    // (The list itself had the room for them all.)
+    let fitting: Vec<ig.kernel.World<S>> = Vec.with_capacity(t.stored.len())
+    for state in move std.mem.take(mut t.stored) { fitting.push(move state) }
+    t.stored = move fitting
+}
+
+/// Have what `state` carried here again.
+priv fn Lit.take<S: ig.kernel.Columns>(mut shown: Lit<S>, mut state: ig.kernel.World<S>) {
+    ig.kernel.Columns.lend(mut state.state, mut shown.carried)
+    shown.tick = .None
+}
+
+/// Have the two states around the clock carry what a world shown does, and what they keep made: handed on from those
+/// the clock has passed. What they keep is made once, as nothing changes a state here.
+priv fn Timeline.show<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut t: Timeline<S>, game: ig.kernel.Game<S, C>
+) {
+    let .Some(clock) = t.clock else { return }
+    let (from, to) = t.around(clock)
+    let ticks = [t.tick_of(from), t.tick_of(to)]
+    for k in 0..t.shown.len() {
+        let .Some(tick) = t.shown[k].tick else { continue }
+        if tick == ticks[0] || tick == ticks[1] { continue }
+        for i in 0..t.order.len() { if t.tick_of(i) == tick { t.shown[k].take(mut t.stored[t.order[i]]) } }
+    }
+    for i in [from, to] {
+        let tick = t.tick_of(i)
+        if t.is_lit(tick) { continue }
+        for k in 0..t.shown.len() {
+            if t.shown[k].tick is .Some(_) { continue }
+            let at = t.order[i]
+            ig.kernel.Columns.lend(mut t.shown[k].carried, mut t.stored[at].state)
+            t.shown[k].tick = .Some(tick)
+            game.rules.freshen_shown(mut t.stored[at])
+            break
+        }
+    }
+}
+
+/// Whether the state of `tick` carries what a world shown does.
+priv fn Timeline.is_lit<S>(t: Timeline<S>, tick: u64) -> bool {
+    for k in 0..t.shown.len() { if t.shown[k].tick == .Some(tick) { return true } }
+    false
+}
+
+priv fn Timeline.tick_of<S>(t: Timeline<S>, i: u64) -> u64 { t.stored[t.order[i]].tick }
+
+/// The state `i` after the oldest.
+priv fn Timeline.state<S>(t: Timeline<S>, i: u64) -> Option<view ig.kernel.World<S>> from { t } {
+    if i < t.order.len() { .Some(t.stored[t.order[i]]) } else { .None }
+}
 
 /// The roots of the content every state here names.
 pub fn Timeline.content<S: ig.kernel.Columns + std.Storable>(t: Timeline<S>) -> Vec<ig.kernel.ContentHash> {
     let out: Vec<ig.kernel.ContentHash> = []
-    for i in 0..t.states.len() { if t.states.get(i) is .Some(state) { out.append_copy(state.roots()) } }
+    for i in 0..t.order.len() { if t.state(i) is .Some(state) { out.append_copy(state.roots()) } }
     out
 }
 
@@ -217,9 +354,11 @@ pub fn Timeline.delay_ticks<S>(t: Timeline<S>) -> f64 {
 /// Advance the clock by `dt` of local time, to `now`. It never runs past the newest state: when states are late it
 /// waits (others pause briefly) and then catches up, instead of jumping: gently after jitter, within a fraction of a
 /// second after a stall.
-pub fn Timeline.advance<S>(mut t: Timeline<S>, dt: f64, now: f64) {
+pub fn Timeline.advance<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut t: Timeline<S>, game: ig.kernel.Game<S, C>, dt: f64, now: f64
+) {
     t.now = now
-    let (.Some(oldest), .Some(newest)) = (t.states.front(), t.states.back()) else { return }
+    let (.Some(oldest), .Some(newest)) = (t.state(0), t.newest()) else { return }
     // Before there are enough states the oldest is held, and that is the time told to lag compensation, rather than one
     // older than anything received.
     let (from, to) = (oldest.tick.to_f64(), newest.tick.to_f64())
@@ -232,7 +371,9 @@ pub fn Timeline.advance<S>(mut t: Timeline<S>, dt: f64, now: f64) {
     let clock = clock.clamp(from, to)
     if t.clock is .Some(before) && dt > 0.0 { t.rate = (clock - before) / (dt * hz) }
     t.clock = .Some(clock)
-    while t.states.len() > 2 && t.states.get(1) is .Some(second) && second.tick.to_f64() <= clock { t.let_go() }
+    while t.order.len() > 2 && t.state(1) is .Some(second) && second.tick.to_f64() <= clock { t.let_go() }
+    t.show(game)
+    t.let_storage_go()
 }
 
 /// `clock`, `dt` on, brought toward `target`.
@@ -260,18 +401,20 @@ pub fn Timeline.rate<S>(t: Timeline<S>) -> f64 { t.rate }
 pub fn Timeline.clock<S>(t: Timeline<S>) -> Option<f64> { t.clock }
 
 /// The newest state, and the one before it.
-pub fn Timeline.newest<S>(t: Timeline<S>) -> Option<view ig.kernel.World<S>> from { t } { t.states.back() }
+pub fn Timeline.newest<S>(t: Timeline<S>) -> Option<view ig.kernel.World<S>> from { t } {
+    if t.order.len() == 0 { .None } else { t.state(t.order.len() - 1) }
+}
 
 pub fn Timeline.before_newest<S>(t: Timeline<S>) -> Option<view ig.kernel.World<S>> from { t } {
-    if t.states.len() < 2 { .None } else { t.states.get(t.states.len() - 2) }
+    if t.order.len() < 2 { .None } else { t.state(t.order.len() - 2) }
 }
 
 /// Which two states are around the clock: the last it has passed and the one after, or the only one there is on its
 /// side.
 priv fn Timeline.around<S>(t: Timeline<S>, clock: f64) -> (u64, u64) {
     let i: u64 = 0
-    while t.states.get(i + 1) is .Some(next) && next.tick.to_f64() <= clock { i += 1 }
-    let is_between = i + 1 < t.states.len() && t.states.get(i) is .Some(from) && from.tick.to_f64() <= clock
+    while t.state(i + 1) is .Some(next) && next.tick.to_f64() <= clock { i += 1 }
+    let is_between = i + 1 < t.order.len() && t.state(i) is .Some(from) && from.tick.to_f64() <= clock
     (i, if is_between { i + 1 } else { i })
 }
 
@@ -279,14 +422,14 @@ priv fn Timeline.around<S>(t: Timeline<S>, clock: f64) -> (u64, u64) {
 pub fn Timeline.drawn<S>(t: Timeline<S>) -> Option<view ig.kernel.World<S>> from { t } {
     let .Some(clock) = t.clock else { return .None }
     let (_, to) = t.around(clock)
-    t.states.get(to)
+    t.state(to)
 }
 
 /// The two states around the clock. Past the newest it holds the newest: a guess would have to be taken back.
 pub fn Timeline.sample<S>(t: Timeline<S>) -> Option<Sample<S>> from { t } {
     let .Some(clock) = t.clock else { return .None }
     let (i, k) = t.around(clock)
-    let (.Some(from), .Some(to)) = (t.states.get(i), t.states.get(k)) else { return .None }
+    let (.Some(from), .Some(to)) = (t.state(i), t.state(k)) else { return .None }
     let alpha = if i == k { 0.0 } else { (clock - from.tick.to_f64()) / (to.tick - from.tick).to_f64() }
     .Some(Sample<S> { from, to, alpha: alpha.clamp(0.0, 1.0).to_f32() })
 }
@@ -297,9 +440,14 @@ pub fn Sample.clock<S>(s: Sample<S>) -> f64 {
     from + (to - from) * s.alpha.to_f64()
 }
 
-/// The position between those `read` finds in the two states. Teleports are not smeared.
+/// The position between those `read` finds in the two states ([[Sample.between]]).
 pub fn Sample.position<S>(s: Sample<S>, read: ig.kernel.World<S> -> Option<ig.math.Vec3>) -> Option<ig.math.Vec3> {
-    match (read(s.from), read(s.to)) {
+    s.between(read(s.from), read(s.to))
+}
+
+/// The position between `from` in the older state and `to` in the newer. Teleports are not smeared.
+pub fn Sample.between<S>(s: Sample<S>, from: Option<ig.math.Vec3>, to: Option<ig.math.Vec3>) -> Option<ig.math.Vec3> {
+    match (from, to) {
         (.Some(a), .Some(b)) => {
             let far = ig.math.TELEPORT_DISTANCE * ig.math.TELEPORT_DISTANCE
             .Some(if s.alpha > 0.0 && b.sub(a).length_squared() > far { b } else { a.lerp(b, s.alpha) })

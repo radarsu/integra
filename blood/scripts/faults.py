@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""Does a test catch each planted fault? (docs/architecture/faults.md, for Blood)
+"""Does a test catch each planted fault? (docs/architecture/faults.md)
 
   scripts/faults.py [PACKAGE | FAULT]... [--jobs N] [--timeout S] [--remember]
 
@@ -105,8 +105,6 @@ class Bench:
             os.makedirs(first)
             pkgs = os.path.join(ROOT, ".blood", "pkgs")  # the packages of others, as `blood pkg` fetched them
             shutil.copytree(pkgs, os.path.join(first, ".blood", "pkgs"))
-            os.symlink(os.path.join(ROOT, "oracle"), os.path.join(first, "oracle"))
-            os.symlink(os.path.join(ROOT, "..", "crates"), os.path.join(first, "..", "crates"))
             needed = sorted(closure(self.package), key=lambda p: p.dir)
             for p in needed:
                 shutil.copytree(os.path.join(SOURCE, p.dir), os.path.join(first, p.dir), dirs_exist_ok=True)

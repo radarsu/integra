@@ -52,11 +52,28 @@ priv struct PackPart { name: str, fingerprint: Option<u64> }
 /// No files.
 pub fn Pack.new() -> Pack { Pack { files: [], parts: [], blobs: [], root: .None } }
 
+/// None of any.
+impl std.Default for Pack { fn default() -> Pack { Pack.new() } }
+
 // ---- From a data directory ----
 
 /// The index of every file `root`'s spec names (all its parts): each file read once to stamp it (on every core),
 /// none kept.
 pub fn Pack.read(root: str) -> Pack needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, BadData } {
+    let pack = Pack.list(root)?
+    let stamps = std.tasks.par_map_dynamic(pack.files, 1, { file => try stamp_file(root, file.path) })
+    for i in 0..stamps.len() {
+        match stamps[i] { .Ok(stamp) => pack.files[i].stamp = stamp, .Err(why) => fail why.clone() }
+    }
+    for i in 0..pack.parts.len() {
+        if pack.parts[i].name != LAZY { pack.parts[i].fingerprint = .Some(ig.codec.xxh3_64(pack.index(i))) }
+    }
+    pack
+}
+
+/// The files `root`'s spec names, none read: for a tool or a test, which serves them to nobody. They have no stamps
+/// ([[Pack.url]], [[Pack.fingerprint]] and [[Pack.encode]] want those [[Pack.read]] takes), so a file is taken as it is.
+pub fn Pack.list(root: str) -> Pack needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
     let text = std.sys.Fs.read_text(std.path.join(root, SPEC)) catch {
         std.Malformed { .. } => fail BadData { why: "$SPEC is not text" },
         why => fail why,
@@ -71,17 +88,13 @@ pub fn Pack.read(root: str) -> Pack needs { std.sys.Fs, std.tasks.Tasks } fails 
     for path in found {
         let .Some(part) = spec.part_of(path) else { continue }
         let part = pack.part_number(part)
-        pack.files.push(File { path: path.clone(), part, stamp: Stamp { size: 0, hash: 0 }, held: .No })
-    }
-    let stamps = std.tasks.par_map_dynamic(pack.files, 1, { file => try stamp_file(root, file.path) })
-    for i in 0..stamps.len() {
-        match stamps[i] { .Ok(stamp) => pack.files[i].stamp = stamp, .Err(why) => fail why.clone() }
-    }
-    for i in 0..pack.parts.len() {
-        if pack.parts[i].name != LAZY { pack.parts[i].fingerprint = .Some(ig.codec.xxh3_64(pack.index(i))) }
+        pack.files.push(File { path: path.clone(), part, stamp: NO_STAMP, held: .No })
     }
     pack
 }
+
+/// The stamp of a file nobody has read (that of no bytes at all has another hash).
+priv const NO_STAMP: Stamp = Stamp { size: 0, hash: 0 }
 
 priv fn stamp_file(root: str, path: str) -> Stamp needs { std.sys.Fs } fails { std.sys.IoError } {
     Stamp.of(std.sys.Fs.read(std.path.join(root, path))?)
@@ -127,13 +140,28 @@ pub fn Pack.hold(mut p: Pack, dir: str) needs { std.sys.Fs } fails { std.sys.IoE
     }
 }
 
+/// The same files, with only those under `dirs` here (those of them that are), and no directory to read the others
+/// from: what a world is given of its game's data.
+pub fn Pack.holding(p: Pack, dirs: [str]) -> Pack {
+    let out = Pack { files: [], parts: [part.clone() for part in p.parts], blobs: [], root: .None }
+    for i in 0..p.files.len() {
+        let of = p.files[i]
+        let wanted = dirs.any { dir => under(dir, of.path) is .Some(_) }
+        let held: Held = .No
+        if wanted && pack_here_at(p, i) is .Some(bytes) { held = .Own(bytes.to_vec()) }
+        out.files.push(File { path: of.path.clone(), part: of.part, stamp: of.stamp, held })
+    }
+    out
+}
+
 /// File `path` read from the data directory now and checked against its stamp, not kept: what a server sends of a
 /// file nothing in it reads.
 pub fn Pack.load(p: Pack, path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, BadData } {
     let .Some(at) = pack_place(p, path) else { fail BadData { why: "$path: not in the data" } }
     let .Some(root) = p.root else { fail BadData { why: "$path: no data directory to read it from" } }
     let bytes = std.sys.Fs.read(std.path.join(root, path))?
-    if Stamp.of(bytes) != p.files[at].stamp && !ig.math.fault("data.load_accepts_changed_file") {
+    let stamp = p.files[at].stamp
+    if stamp != NO_STAMP && Stamp.of(bytes) != stamp && !ig.math.fault("data.load_accepts_changed_file") {
         fail BadData { why: "$root/$path: changed since the data was read (restart on the new data)" }
     }
     bytes
@@ -432,6 +460,23 @@ pub fn Pack.served(p: Pack, served: str) -> Option<view str> from { p } {
 pub fn Pack.arrive(mut p: Pack, path: str, move bytes: Vec<u8>) fails { BadData } {
     let at = pack_fetched(p, path, bytes)?
     pack_keep(mut p, at, bytes)
+}
+
+/// Have what of the files under `dirs` is here in `from`, a pack of the same data: whether that brought any. What the
+/// tables made of a pack ([[Pack.holding]]) do once more of it has come.
+pub fn Pack.catch_up(mut p: Pack, from: Pack, dirs: [str]) -> bool {
+    let (more, at) = (false, 0u64)
+    for i in 0..p.files.len() {
+        if !(p.files[i].held is .No) { continue }
+        while at < from.files.len() && std.text.cmp(from.files[at].path, p.files[i].path) is .Less { at += 1 }
+        if at == from.files.len() { return more }
+        if from.files[at].path != p.files[i].path { continue }
+        let .Some(bytes) = pack_here_at(from, at) else { continue }
+        if !dirs.any({ dir => under(dir, p.files[i].path) is .Some(_) }) { continue }
+        p.files[i].held = .Own(bytes.to_vec())
+        more = true
+    }
+    more
 }
 
 /// Where file `path` is, `bytes` fetched for it: refused as [[Pack.arrive]] says.

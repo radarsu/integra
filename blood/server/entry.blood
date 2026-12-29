@@ -17,20 +17,24 @@ namespace ig.server
 @derive(Eq, Show)
 pub struct Terms { pub game: str, pub schema: u64, pub data: u64, pub max_characters: u32 }
 
-/// What the game says of what characters look like: whether each needs a look, and which it takes.
-pub struct Looks { is_required: bool = false, check: Option<fn(ig.kernel.Profile) -> Result<(), str>> = .None }
+/// What the game says of what characters look like: whether each needs a look, and which it takes, asked with the
+/// game's atlas (`ig.kernel.Rules.atlas`).
+pub struct Looks<S> {
+    is_required: bool = false
+    check: Option<fn(ig.kernel.World<S>, ig.kernel.Profile) -> Result<(), str>> = .None
+}
 
-pub fn Looks.of<S>(hosting: ig.kernel.Hosting<S>) -> Looks {
-    Looks { is_required: hosting.profile_required, check: hosting.check_profile }
+pub fn Looks.of<S>(hosting: ig.kernel.Hosting<S>) -> Looks<S> {
+    Looks<S> { is_required: hosting.profile_required, check: hosting.check_profile }
 }
 
 /// Why it does not take `profile`.
-priv fn Looks.refuses(l: Looks, profile: ig.kernel.Profile) -> Option<str> {
+priv fn Looks.refuses<S>(l: Looks<S>, atlas: ig.kernel.World<S>, profile: ig.kernel.Profile) -> Option<str> {
     if profile.is_none() {
         return if l.is_required { .Some("a character needs a look: pick one first") } else { .None }
     }
     let .Some(check) = l.check else { return .None }
-    match check(profile) { .Ok(_) => .None, .Err(why) => .Some(why.clone()) }
+    match check(atlas, profile) { .Ok(_) => .None, .Err(why) => .Some(why.clone()) }
 }
 
 /// Why a client is turned away, for it to know.
@@ -153,8 +157,10 @@ pub fn Entry.begin(mut e: Entry, here: Option<Here>, address: std.sys.IpAddr) ->
     .Ask(.Authenticate { auth, address: ig.cluster.Address { of: address } })
 }
 
-/// What came of the last step.
-pub fn Entry.answered(mut e: Entry, move answer: Answer, looks: Looks, terms: Terms) -> Step {
+/// What came of the last step. The game is asked what characters may look like by `looks`, over its `atlas`.
+pub fn Entry.answered<S>(
+    mut e: Entry, move answer: Answer, looks: Looks<S>, atlas: ig.kernel.World<S>, terms: Terms
+) -> Step {
     match move answer {
         .Redeemed(found) => match move found {
             .Some((traveller, partition)) => {
@@ -165,19 +171,19 @@ pub fn Entry.answered(mut e: Entry, move answer: Answer, looks: Looks, terms: Te
             .None => turned(.Unauthorized, USED_TICKET),
         },
         .Admission(how) => e.admitted(how),
-        .Control(.Ok(reply)) => e.told(reply, looks, terms),
+        .Control(.Ok(reply)) => e.told(reply, looks, atlas, terms),
         // Nobody to ask is as good as an answer that nothing can be done with.
-        .Control(.Err(why)) => e.told(.Error(why), looks, terms),
+        .Control(.Err(why)) => e.told(.Error(why), looks, atlas, terms),
         .Json { .. } => turned(.Full, STRANGE),
     }
 }
 
 /// Nobody answered the last step in time.
-pub fn Entry.unanswered(mut e: Entry, looks: Looks, terms: Terms) -> Step {
+pub fn Entry.unanswered<S>(mut e: Entry, looks: Looks<S>, atlas: ig.kernel.World<S>, terms: Terms) -> Step {
     match e.at {
         .Admission(_) => e.admitted(.Err("it took too long to answer")),
         .Placed => turned(.Unauthorized, USED_TICKET),
-        _ => e.told(.Error(TOO_LONG), looks, terms),
+        _ => e.told(.Error(TOO_LONG), looks, atlas, terms),
     }
 }
 
@@ -211,7 +217,9 @@ pub fn Entry.welcome(e: Entry, actor: ig.kernel.ActorId, partition: str, tick_hz
 
 // ---- what the control plane said ----
 
-priv fn Entry.told(mut e: Entry, move reply: ig.cluster.ControlReply, looks: Looks, terms: Terms) -> Step {
+priv fn Entry.told<S>(
+    mut e: Entry, move reply: ig.cluster.ControlReply, looks: Looks<S>, atlas: ig.kernel.World<S>, terms: Terms
+) -> Step {
     match std.mem.replace(mut e.at, .Placed) {
         .Greeted(_) => match move reply {
             .SignedIn(who) => {
@@ -222,7 +230,7 @@ priv fn Entry.told(mut e: Entry, move reply: ig.cluster.ControlReply, looks: Loo
                 e.who.admin = admin
                 e.who.provisional = provisional
                 e.kept = characters
-                e.choose_character(looks)
+                e.choose_character(looks, atlas)
             },
             .Refused { kind, reason } => turned(kind, reason),
             other => turned(.Unauthorized, said(other)),
@@ -236,7 +244,7 @@ priv fn Entry.told(mut e: Entry, move reply: ig.cluster.ControlReply, looks: Loo
             } else if e.kept.len() == 1 {
                 e.route(e.kept[0].clone())
             } else if e.kept.len() == 0 && !looks.is_required {
-                e.make(e.who.account.clone(), ig.kernel.Profile {}, looks)
+                e.make(e.who.account.clone(), ig.kernel.Profile {}, looks, atlas)
             } else {
                 e.list("")
             }
@@ -289,10 +297,10 @@ priv fn said(move reply: ig.cluster.ControlReply) -> str { match move reply { .E
 
 /// Which character it plays: the one its `Hello` names, one it makes, or the one the server picks; else its account's
 /// characters, to choose from.
-priv fn Entry.choose_character(mut e: Entry, looks: Looks) -> Step {
+priv fn Entry.choose_character<S>(mut e: Entry, looks: Looks<S>, atlas: ig.kernel.World<S>) -> Step {
     match std.mem.replace(mut e.play, .List) {
         .Character(id) => match e.ours(id) { .Some(kept) => e.route(kept), .None => e.list(NO_SUCH) },
-        .New { name, profile } => e.make(name, profile, looks),
+        .New { name, profile } => e.make(name, profile, looks, atlas),
         .Delete(id) => if e.ours(id) is .Some(_) {
             e.at = .Deleting
             .Ask(.DeleteCharacter { account: e.who.account.clone(), character: id })
@@ -327,8 +335,10 @@ priv fn listed(one: ig.cluster.Kept) -> ig.protocol.Character {
 
 /// Make a character called `name` that looks as `profile` says, with an empty record: the game checks the look, the
 /// control plane the name and how many there are.
-priv fn Entry.make(mut e: Entry, move name: str, profile: ig.kernel.Profile, looks: Looks) -> Step {
-    if looks.refuses(profile) is .Some(why) { return e.list(why) }
+priv fn Entry.make<S>(
+    mut e: Entry, move name: str, profile: ig.kernel.Profile, looks: Looks<S>, atlas: ig.kernel.World<S>
+) -> Step {
+    if looks.refuses(atlas, profile) is .Some(why) { return e.list(why) }
     e.at = .Making
     .Ask(.CreateCharacter { account: e.who.account.clone(), name, profile, record: ig.kernel.Record {} })
 }

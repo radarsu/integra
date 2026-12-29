@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Compile WGSL the way a browser does: in headless Chromium's WebGPU (Tint, on the SwiftShader
-// adapter), with `createShaderModule` and `getCompilationInfo()`. naga, which compiles our
-// shaders natively and in every test, does not enforce all of WGSL's rules (uniformity in
+// adapter), with `createShaderModule` and `getCompilationInfo()`. The native driver, which compiles our
+// shaders in every test, does not enforce all of WGSL's rules (uniformity in
 // fragment shaders above all: `fwidth` or `textureSample` under a branch on a varying), so a
 // shader can pass every native test and still leave the browser with a black screen.
 //
@@ -10,8 +10,8 @@
 //   node scripts/check-wgsl.mjs --self-test     # proves it catches the bug class (a fixture)
 //   scripts/soft.sh node scripts/check-wgsl.mjs --dawn DIR    # without a browser (below)
 //
-// With no paths it writes the renderer's modules exactly as `crates/render/src/tier.rs`
-// assembles them (`cargo run -p integra-render --example wgsl`) and checks those. Prints one
+// With no paths it writes the renderer's modules exactly as `blood/render/shaders/tier.blood`
+// assembles them (`blood run render -- DIR`) and checks those. Prints one
 // JSON object: {"ok", "adapter", "checked", "errors": [{"file", "line", "column", "message"}],
 // "warnings": [...]}; exits 1 when any shader has an error, 2 when it could not check at all.
 // Chromium: $CHROME, else Playwright's under ~/.cache/ms-playwright, else chromium or
@@ -70,15 +70,15 @@ function collect(paths) {
     return files;
 }
 
-/** The renderer's modules, written by the render crate's own assembly into a fresh directory. */
+/** The renderer's modules, written by its own assembly into a fresh directory. */
 function dumpRenderer() {
     const dir = mkdtempSync(join(tmpdir(), 'integra-wgsl-'));
-    const built = spawnSync('cargo', ['run', '-q', '-p', 'integra-render', '--example', 'wgsl', '--', dir], {
-        cwd: root,
+    const built = spawnSync('blood', ['run', 'render', '--', dir], {
+        cwd: join(root, 'blood'),
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'inherit'],
+        stdio: ['ignore', 'ignore', 'inherit'],
     });
-    if (built.status !== 0) fail(`cannot dump the renderer's shaders (cargo run -p integra-render --example wgsl): exit ${built.status}`);
+    if (built.status !== 0) fail(`cannot dump the renderer's shaders (blood run render): exit ${built.status}`);
     return dir;
 }
 

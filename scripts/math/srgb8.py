@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print the exact sRGB8 thresholds in crates/math/src/color/srgb8.rs (stdlib only)."""
+"""Print the exact sRGB8 thresholds in blood/math/color.blood (stdlib only)."""
 
 from decimal import Decimal, localcontext
 import struct

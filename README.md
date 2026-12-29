@@ -1,16 +1,16 @@
 <p align="center">
-  <img src=".github/assets/banner.svg" alt="integra: a deterministic, AI-first game engine in Rust. world(t+1) = step(world(t), input(t))" width="100%">
+  <img src=".github/assets/banner.svg" alt="integra: a deterministic, AI-first game engine in Blood. world(t+1) = step(world(t), input(t))" width="100%">
 </p>
 
 <p align="center">
-  <img alt="Rust 2024" src="https://img.shields.io/badge/Rust-2024_edition-e6edf3?logo=rust&logoColor=white&labelColor=0d1117">
+  <img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6edf3?labelColor=0d1117">
   <img alt="Targets" src="https://img.shields.io/badge/targets-x86--64_%7C_wasm32-e6edf3?labelColor=0d1117">
-  <img alt="Renderer" src="https://img.shields.io/badge/renderer-wgpu_(WebGPU_%7C_WebGL2)-0ea5e9?labelColor=0d1117">
+  <img alt="Renderer" src="https://img.shields.io/badge/renderer-WebGPU_%7C_WebGL2-0ea5e9?labelColor=0d1117">
   <img alt="Netcode" src="https://img.shields.io/badge/netcode-server--authoritative-8b5cf6?labelColor=0d1117">
   <img alt="Status" src="https://img.shields.io/badge/status-private_preview-fbbf24?labelColor=0d1117">
 </p>
 
-**integra** is a game engine written from scratch in Rust around one idea: a game is a
+**integra** is a game engine written from scratch in [Blood](https://blood-lang.org) around one idea: a game is a
 deterministic function.
 
 ```text
@@ -20,7 +20,7 @@ world(t+1) = step(world(t), input(t))
 Hold that line everywhere and the rest follows. Every session replays bit for bit. Any moment can
 be inspected, forked and played differently. Clients predict with the server's own code, compiled
 to WebAssembly, and land on the same bits. AI agents drive all of it headlessly, in JSON. integra
-is a **generic** engine: nothing under `crates/` knows which game it runs. It is built alongside
+is a **generic** engine: nothing under `blood/` knows which game it runs. It is built alongside
 its first game, *Shinobi Society*, a browser MMORPG of shinobi villages with destructible
 environments and action combat, and each capability that game needs is added in a form any game
 could use.
@@ -74,15 +74,15 @@ time: edit a file and nothing recompiles. A running server can follow its data f
 
 ### 🎨 Its own renderer
 Physically based skinned models with HDR, shadows, ambient occlusion and bloom; a physical
-atmosphere; data-driven VFX; flexbox UI drawn in the same frame. Built on wgpu, with a custom
-backend straight over WebGL2 for browsers without WebGPU.
+atmosphere; data-driven VFX; flexbox UI drawn in the same frame. On WebGPU, natively and in the browser, with a
+backend of its own straight over WebGL2 for browsers without it.
 
 </td>
 <td valign="top">
 
 ### ⚡ Performance guarded
-Kernels are timed against Bevy natively and against three.js and PlayCanvas in WebAssembly.
-Guards in the bench fail a change that gives back a lead, and budgets hold every frame and tick.
+Kernels are timed against themselves at any earlier revision, natively and in WebAssembly, on the
+same work to the bit. A change that makes one slower fails, and budgets hold every frame and tick.
 
 </td>
 </tr>
@@ -137,7 +137,7 @@ tools agents use.</sub>
 ## Architecture
 
 <p align="center">
-  <img src=".github/assets/architecture.svg" alt="integra's crates in four layers: presentation, hosting and network, world modules and core, with a game supplying rules, data and presentation" width="100%">
+  <img src=".github/assets/architecture.svg" alt="integra's packages in four layers: presentation, hosting and network, world modules and core, with a game supplying rules, data and presentation" width="100%">
 </p>
 
 The kernel knows nothing of networks, files, clocks or pixels; the renderer knows nothing of the
@@ -145,142 +145,133 @@ simulation; a game's rules know nothing of either. The server links a game's rul
 browser client adds its presentation. [ARCHITECTURE.md](ARCHITECTURE.md) is the full picture.
 
 <details>
-<summary><b>All 42 crates</b></summary>
+<summary><b>All 49 packages</b></summary>
 
-| Layer | Crate | What it is |
+| Layer | Package | What it is |
 |---|---|---|
-| Core | [`kernel`](crates/kernel) | The deterministic world core: plain-data components, ordered systems, snapshots, hashes, `Partition`, plugins and the `Game` traits. |
-| | [`math`](crates/math) | The numeric vocabulary every crate shares: deterministic elementary functions, colour transfer, easing and springs, hashes, seeded random draws, vectors and projection. |
-| | [`data`](crates/data) | A game's data files read at run time instead of compiled in, in named parts, each with a fingerprint a client and its server compare. |
-| World | [`terrain`](crates/terrain) | Procedural terrain from JSON recipes: heightfields, lakes, zones and scattered props, bit-identical on every target. |
-| | [`settlement`](crates/settlement) | Towns planned on generated land: roads that follow the ground, districts, lots, foundations, buildings in a style the game supplies. |
-| | [`setpieces`](crates/setpieces) | Small places composed along a road on generated land: a tale told in beats, each piece where the land gives it a reason, its parts laid out by relation. |
-| | [`survey`](crates/survey) | A land judged without anybody looking: a line walked at eye height, what comes into view and when, how bare the ground is, what cannot be. |
-| | [`structures`](crates/structures) | Destructible structures as data: materials, blueprints, support collapse, rubble and repair. |
-| | [`matter`](crates/matter) | Destructible volumetric matter: voxel bricks over the land, dug and filled by the rules, stored content-addressed. |
-| | [`fracture`](crates/fracture) | Voronoi pre-fracture of convex hulls and closed meshes into convex cells. |
-| | [`props`](crates/props) | Plants and rocks generated from recipes and a seed into meshes, at four levels of detail. |
-| | [`reactions`](crates/reactions) | Systemic reactions as data: surfaces, clouds and statuses, and one rule table so chain reactions emerge. |
-| | [`spatial`](crates/spatial) | Deterministic spatial queries: convex hulls, sweeps, occlusion trees, sightlines and hit queries over a body's recent past. |
-| | [`physics`](crates/physics) | Deterministic swept motion through convex solids: characters that slide, step and climb, prop contacts and ballistics; rigid bodies that tip over, stack and sleep. |
-| | [`navigation`](crates/navigation) | A tiled layered grid of floors rebuilt only where it changed, hierarchical search, routes and flow fields. |
-| | [`abilities`](crates/abilities) | Moves as data: phases, hit windows, cancels, buffers, charges, root motion and combo graphs, and the timeline that plays them. |
-| Hosting | [`server`](crates/server) | The authoritative server: hosts partitions, speaks WebSocket and WebTransport, serves the browser client. |
-| | [`client`](crates/client) | Client-side prediction and reconciliation. Pure: no I/O, no clock. |
-| | [`host`](crates/host) | Runs partitions for real: input arbitration, recording, replay, forks and a worker pool. |
-| | [`protocol`](crates/protocol) | The wire protocol between clients and servers. |
-| | [`cluster`](crates/cluster) | A fleet of servers: who hosts which partition where, and the sealed links between them. |
-| | [`control`](crates/control) | The fleet's control plane: accounts, characters, leases and placement, in SQLite. |
-| | [`objects`](crates/objects) | Stored worlds in object storage (AWS S3, Cloudflare R2, MinIO). |
-| | [`analytics`](crates/analytics) | Player analytics written beside the play and never in its way. |
-| Presentation | [`render`](crates/render) | The renderer on wgpu: PBR skinned models, instancing, HDR, shadows, ambient occlusion, bloom, tone mapping, UI on top. |
-| | [`webgl`](crates/webgl) | A wgpu backend straight over WebGL2, for browsers without WebGPU. |
-| | [`ui`](crates/ui) | UI as data: JSON documents with flexbox layout, text, icons, bars and rings, bound to live values. |
-| | [`vfx`](crates/vfx) | Effects as data: flipbook, procedural and mesh emitters, trails, ribbons, arcs, lights, fog and volumes. |
-| | [`audio`](crates/audio) | Spatial sound, a director that picks which voices are mixed, procedural sounds and a real-time mixer. |
-| | [`camera`](crates/camera) | A third-person spring-arm camera that fits itself into the room around its figure. |
-| | [`feel`](crates/feel) | Game feel: camera trauma and kicks, animation pace dips and impact profiles as data. |
-| | [`model`](crates/model) | Models as data: SDF parts, materials and SVG decals baked into skinned meshes; poses; BVH import and retargeting. |
-| | [`mesh`](crates/mesh) | Mesh algorithms every producer shares, such as vertex-cache ordering. |
-| | [`detail`](crates/detail) | Procedural detail meshes: lathes, sweeps, tiled roofs, lattices, rope, stonework, arches and stairs. |
-| | [`surface`](crates/surface) | The vocabulary of surface dressings (paving, masonry, planks, thatch, …) content picks and the renderer draws. |
-| | [`web`](crates/web) | A client's page in the browser: connection, staged loading, worker threads, records. |
-| Tools | [`cli`](crates/cli) | Headless tools for agents and humans: simulate, replay, inspect, trace, fork, test netcode, bake and render. JSON in, JSON out. |
-| | [`assets`](crates/assets) | Offline baking: model assets, FLAC recordings, precompressed web roots. |
-| | [`review`](crates/review) | A scene reviewed without anybody looking: the faults a player would complain of in one that was played and drawn, when, how badly and what to do. |
-| | [`craft`](crates/craft) | Man-made things as recipes: shapes and layered surfaces by expression, traced and baked into a model (`integra-craft`). |
-| | [`toy`](crates/toy) | The smallest complete integra game, with a data directory of its own: the game the engine's tests play. |
-| | [`stamp`](crates/stamp) | Stamps a program with the git commit it was built from. |
-| | [`unify`](crates/unify) | Pins third-party features so each crate compiles once per checkout. |
+| Core | [`kernel`](blood/kernel) | The deterministic world core: plain-data components, ordered systems, snapshots, hashes, `Game` and the features it is put together from. |
+| | [`math`](blood/math) | The numeric vocabulary every package shares: deterministic elementary functions, colour transfer, easing and springs, hashes, seeded random draws, vectors and projection. |
+| | [`data`](blood/data) | A game's data files read at run time instead of compiled in, in named parts, each with a fingerprint a client and its server compare. |
+| | [`codec`](blood/codec) | Hashes and compression: XXH3, LZ4, a Brotli encoder, and the textures a GPU reads (BC7, BC5, ASTC). |
+| | [`seq`](blood/seq) | Small helpers over lists, options, numbers and text. |
+| World | [`terrain`](blood/terrain) | Procedural terrain from JSON recipes: heightfields, lakes, zones and scattered props, bit-identical on every target. |
+| | [`settlement`](blood/settlement) | Towns planned on generated land: roads that follow the ground, districts, lots, foundations, buildings in a style the game supplies. |
+| | [`setpieces`](blood/setpieces) | Small places composed along a road on generated land: a tale told in beats, each piece where the land gives it a reason, its parts laid out by relation. |
+| | [`survey`](blood/survey) | A land judged without anybody looking: a line walked at eye height, what comes into view and when, how bare the ground is, what cannot be. |
+| | [`structures`](blood/structures) | Destructible structures as data: materials, blueprints, support collapse, rubble and repair. |
+| | [`matter`](blood/matter) | Destructible volumetric matter: voxel bricks over the land, dug and filled by the rules, stored content-addressed. |
+| | [`fracture`](blood/fracture) | Voronoi pre-fracture of convex hulls and closed meshes into convex cells. |
+| | [`props`](blood/props) | Plants and rocks generated from recipes and a seed into meshes, at four levels of detail. |
+| | [`reactions`](blood/reactions) | Systemic reactions as data: surfaces, clouds and statuses, and one rule table so chain reactions emerge. |
+| | [`spatial`](blood/spatial) | Deterministic spatial queries: convex hulls, sweeps, occlusion trees, sightlines and hit queries over a body's recent past. |
+| | [`physics`](blood/physics) | Deterministic swept motion through convex solids: characters that slide, step and climb, prop contacts and ballistics; rigid bodies that tip over, stack and sleep. |
+| | [`navigation`](blood/navigation) | A tiled layered grid of floors rebuilt only where it changed, hierarchical search, routes and flow fields. |
+| | [`abilities`](blood/abilities) | Moves as data: phases, hit windows, cancels, buffers, charges, root motion and combo graphs, and the timeline that plays them. |
+| | [`ground`](blood/ground) | What stands still in a world (a land, what grows on it and what is built on it), as physics, navigation and fire ask of it. |
+| Hosting | [`server`](blood/server) | The authoritative server: hosts partitions, speaks WebSocket and WebTransport, serves the browser client. |
+| | [`client`](blood/client) | Client-side prediction and reconciliation. Pure: no I/O, no clock. |
+| | [`host`](blood/host) | Runs partitions for real: input arbitration, recording, replay, forks and a worker pool. |
+| | [`protocol`](blood/protocol) | The wire protocol between clients and servers. |
+| | [`cluster`](blood/cluster) | A fleet of servers: who hosts which partition where, and the sealed links between them. |
+| | [`control`](blood/control) | The fleet's control plane: accounts, characters, leases and placement, in SQLite. |
+| | [`objects`](blood/objects) | Stored worlds in object storage (AWS S3, Cloudflare R2, MinIO). |
+| | [`analytics`](blood/analytics) | Player analytics written beside the play and never in its way. |
+| | [`net`](blood/net) | The network: the Noise link cipher, WebSocket, QUIC and WebTransport, and the S3 client. |
+| Presentation | [`render`](blood/render) | The renderer: PBR skinned models, instancing, HDR, shadows, ambient occlusion, bloom, tone mapping, UI on top. |
+| | [`webgl`](blood/webgl) | The GPU's interface straight over WebGL2, for browsers without WebGPU, with a WGSL compiler of its own. |
+| | [`gpu`](blood/gpu) | The GPU behind one interface: wgpu-native on a computer, WebGPU in a browser. |
+| | [`font`](blood/font) | Fonts, shaping, line breaking and glyph rasters. |
+| | [`scenery`](blood/scenery) | A land, its props and a town as the renderer's meshes. |
+| | [`ui`](blood/ui) | UI as data: JSON documents with flexbox layout, text, icons, bars and rings, bound to live values. |
+| | [`vfx`](blood/vfx) | Effects as data: flipbook, procedural and mesh emitters, trails, ribbons, arcs, lights, fog and volumes. |
+| | [`audio`](blood/audio) | Spatial sound, a director that picks which voices are mixed, procedural sounds and a real-time mixer. |
+| | [`camera`](blood/camera) | A third-person spring-arm camera that fits itself into the room around its figure. |
+| | [`feel`](blood/feel) | Game feel: camera trauma and kicks, animation pace dips and impact profiles as data. |
+| | [`model`](blood/model) | Models as data: SDF parts, materials and SVG decals baked into skinned meshes; poses; BVH import and retargeting. |
+| | [`mesh`](blood/mesh) | Mesh algorithms every producer shares, such as vertex-cache ordering. |
+| | [`detail`](blood/detail) | Procedural detail meshes: lathes, sweeps, tiled roofs, lattices, rope, stonework, arches and stairs. |
+| | [`surface`](blood/surface) | The vocabulary of surface dressings (paving, masonry, planks, thatch, …) content picks and the renderer draws. |
+| | [`web`](blood/web) | A client's page in the browser: connection, staged loading, worker threads, records. |
+| Tools | [`cli`](blood/cli) | Headless tools for agents and humans: simulate, replay, inspect, trace, fork, test netcode, bake and render. JSON in, JSON out. |
+| | [`assets`](blood/assets) | Offline baking: model assets, FLAC recordings, precompressed web roots. |
+| | [`review`](blood/review) | A scene reviewed without anybody looking: the faults a player would complain of in one that was played and drawn, when, how badly and what to do. |
+| | [`craft`](blood/craft) | Man-made things as recipes: shapes and layered surfaces by expression, traced and baked into a model (`integra-craft`). |
+| | [`toy`](blood/toy) | The smallest complete integra game, with a data directory of its own: the game the engine's tests play. |
+| | [`demo`](blood/demo) | A small whole game made of every package, from its server to its page (`blood/demo/play.sh`). |
+| | [`bench`](blood/bench) | The kernels timed against themselves at another revision. |
 
 </details>
 
 ## A game, in sketch
 
-A game implements `integra_kernel::Game`: its components, its schedule of systems, and how tick 0
-is built from a seed. The engine does the rest.
+A game is a value, `ig.kernel.Game`: its state, a struct of columns; its systems and the order they run
+in; and how tick 0 is made from a seed. The engine does the rest.
 
-```rust
-use integra_kernel::{ActorCommand, Game, Partition, Schedule, Schema, View, World};
+```blood
+@derive(ig.kernel.Columns)
+struct Arena { bodies: ig.kernel.Column<Body> }
 
-struct Arena;
+@derive(Copy, Eq, std.Json, ig.kernel.Pod, ig.kernel.Component)
+@ig.kernel.Component(name: "arena.Body", view: "always")
+struct Body { actor: ig.kernel.ActorId, at: ig.math.Vec3 }
 
-impl Game for Arena {
-    type Command = Move; // what a player sends each tick: plain data
-    const NAME: &'static str = "arena";
-    const TICK_HZ: u32 = 60;
+/// What a player sends each tick: plain data.
+@derive(Copy, Eq, std.Json, ig.kernel.Pod)
+struct Move { by: ig.math.Vec3 }
 
-    fn schema() -> Schema {
-        Schema::builder().component::<Body>(View::Always).build()
-    }
-    fn schedule() -> Schedule<Move> {
-        Schedule::new().add("movement", movement) // fn(&mut World, &TickInput<Move>)
-    }
-    fn init(world: &mut World, seed: u64) {
-        // tick 0, built from the seed (and the game's data) alone
-    }
-    fn last_commands(world: &World) -> Vec<ActorCommand<Move>> {
-        Vec::new()
-    }
+fn walk(mut w: ig.kernel.World<Arena>, input: ig.kernel.TickInput<Move>) {
+    w.state.bodies.each_mut() { _, mut b => if input.command(b.actor) is .Some(c) { b.at = b.at.add(c.by) } }
 }
 
-let mut world = Partition::<Arena>::new(seed);
-world.step(&input);         // world(t+1) = step(world(t), input(t))
-let what_if = world.fork(); // a branch, bit for bit
-let hash = world.hash();    // what a replay must reproduce
+fn arena() -> ig.kernel.Game<Arena, Move> fails { ig.kernel.Unordered } {
+    let r: ig.kernel.Rules<Arena, Move> = ig.kernel.Rules.new()
+    r.system("walk", walk)
+    r.game("arena", 60, play())?    // `Play`: tick 0 from a seed, what a bot does, ...
+}
+
+let w = game.start(.None, seed)?
+game.step(mut w, input)     // world(t+1) = step(world(t), input(t))
+let what_if = w.replica()   // a branch, bit for bit
+let hash = w.hash()         // what a replay must reproduce
 ```
 
-Larger games are put together from plugins: each feature registers its components, systems,
-operator tools, data definitions and settings, and the kernel resolves the systems into one total
-order, the same in every build.
+`blood/kernel/game_tests.blood` is a whole small game. Larger ones are put together from features: each
+registers its systems, signals, operator tools, data definitions and settings, and the kernel resolves the
+systems into one total order, the same in every build.
 
 ## Performance
 
-<p align="center">
-  <img src=".github/assets/performance.svg" alt="Bar chart: integra kernels against Bevy, times faster natively. linear to sRGB8 encode 13.6x, octahedral normal encode 8.9x, random unit direction 5.2x, sin_cos 3.8x, welded vertex normals 3.4x, Quat::angle 2.4x, Mat4::look_at 2.2x, rigid transform apply 2.2x, Quat::rotate 2.1x, atan2 1.8x" width="100%">
-</p>
+Every kernel is timed against itself at another revision, on the same work and the same inputs, natively and
+as WebAssembly: what it makes must be the same to the bit, and a speedup may not loosen accuracy, determinism
+or edge cases. [Performance guards](docs/architecture/performance-guards.md) explains the bench and the frame
+and tick budgets. The bench is in [`blood/bench/`](blood/bench), with fixtures of its own, and runs here:
 
-Competitors are the floor, not the target. Every kernel is measured apples to apples (same work,
-same inputs, same accuracy and guarantees) against Bevy natively and against three.js and
-PlayCanvas in WebAssembly, and a speedup may not loosen accuracy, determinism or edge cases.
-[Performance guards](docs/architecture/performance-guards.md) explains the guards, what was measured
-and the frame budgets; [`bench/`](bench) holds the guards, the competitors' sides and the fixtures.
+```sh
+cd blood
+scripts/bench.py --quick       # every case once: do both revisions make the same?
+scripts/bench.py               # the full run against HEAD; exits non-zero where this checkout is slower
+```
 
 ## Getting started
 
-The toolchain is pinned by `rust-toolchain.toml` (stable, with the `wasm32-unknown-unknown`
-target), so `rustup` installs what is needed on first use.
+Blood is built by `scripts/blood-compiler/build.sh <dir>` (its release with two patches,
+[why](scripts/blood-compiler/README.md)); put `<dir>/blood` on the PATH. It links with clang and lld.
 
 ```sh
-cargo check --workspace          # every crate, native
-cargo test --workspace           # the engine's tests; a game-level test plays crates/toy
-cargo doc --workspace --open     # API docs
+cd blood
+blood check                    # types and ownership, every package
+blood test kernel --release    # a package's tests
+blood lint
 ```
 
-The `dev` profile is optimised (`opt-level = 3`, incremental), because tests simulate thousands
-of ticks; `--release` is for benchmarks and shipping. On WSL, where `/dev/dxg` shares the host's
-GPU, run anything that renders through `scripts/soft.sh`, which keeps it on CPU rasterisers.
-
-### Parallel worktrees: Kache pilot
-
-For builds in parallel checkouts, install the measured Kache version and run Cargo through the
-opt-in wrapper:
-
-```sh
-cargo install kache --locked --version 2.5.1
-scripts/cargo-kache.sh build --locked --workspace
-kache stats --full --last-build --root "$PWD"
-```
-
-The wrapper selects Kache for that command and keeps Cargo's `target/` inside this checkout, so
-worktrees share Kache's per-user store without sharing Cargo's writable build state. Plain Cargo
-commands stay unchanged. The first compiler build fills a fresh Kache store. Ephemeral CI runners
-need a persistent or remote Kache store before they can reuse outputs across jobs.
+A program is always built with `--release`: a tick takes milliseconds without it. On WSL, where `/dev/dxg`
+shares the host's GPU, run anything that renders through `scripts/soft.sh`, which keeps it on CPU
+rasterisers. More on working in it: [blood/README.md](blood/README.md).
 
 ### The headless toolkit
 
-`integra-cli` is generic over the game: a game's own binary calls
-`integra_cli::main::<MyGame, MyPresenter>()` and gets the whole toolkit. Every command prints JSON.
+`ig.cli` is generic over the game: a game's own program opens an `ig.cli.Program` and calls the commands it
+wants (`blood/cli/README.md`). Every command prints JSON.
 
 ```sh
 integra sim --bots 6 --ticks 7200 --record runs/m1     # two minutes of play, in milliseconds
@@ -321,13 +312,6 @@ under [docs/architecture/](docs/architecture/):
 
 [Performance guards](docs/architecture/performance-guards.md) and
 [what the engine leaves out for now](docs/architecture/not-yet.md) hold the line.
-
-## In Blood
-
-[`blood/`](blood) holds the whole engine again, written in [Blood](https://blood-lang.org): every mechanism of the crates
-above, proven against them hash by hash, from the kernel to the renderer, the server and the page, with a small game
-(`blood/demo/play.sh`) that runs on nothing else. Shinobi Society runs on the Rust crates. What differs, what is not
-there yet and how the two are kept alike: [blood/README.md](blood/README.md).
 
 ## Status
 

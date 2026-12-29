@@ -166,12 +166,58 @@ priv fn to_ycc(r: i32, g: i32, b: i32) -> (i32, i32, i32) {
     )
 }
 
-/// The colours of `width`×`height` RGBA8 pixels (their alpha left out) as a JPEG of `quality` (1..100).
-pub fn encode_jpeg(width: u32, height: u32, rgba: [u8], quality: u32) -> Vec<u8> {
-    assert width > 0 && height > 0 && width <= 0xffff && height <= 0xffff
-    let quanta = [Quanta.of(LUMA_QUANTA, quality), Quanta.of(CHROMA_QUANTA, quality)]
-    let dc = [coded_symbols(LUMA_DC_LENGTHS, DC_VALUES), coded_symbols(CHROMA_DC_LENGTHS, DC_VALUES)]
-    let ac = [coded_symbols(LUMA_AC_LENGTHS, LUMA_AC_VALUES), coded_symbols(CHROMA_AC_LENGTHS, CHROMA_AC_VALUES)]
+/// The block `bx` across and `by` down of each component, transformed and quantised, its coefficients in the order they
+/// are stored.
+@inline(always)
+priv fn block_levels(width: u32, height: u32, rgba: [u8], quanta: [Quanta; 2], bx: u32, by: u32) -> [[i32; 64]; 3] {
+    let blocks: [[i32; 64]; 3] = [[0; 64]; 3]
+    for i in 0u32..64 {
+        // Past the picture's edge its last column and row go on.
+        let x = std.num.min(bx * 8 + i % 8, width - 1)
+        let y = std.num.min(by * 8 + i / 8, height - 1)
+        let at = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
+        let (luma, cb, cr) = to_ycc(rgba[at].to_i32(), rgba[at + 1].to_i32(), rgba[at + 2].to_i32())
+        blocks[0][i.to_u64()] = luma
+        blocks[1][i.to_u64()] = cb
+        blocks[2][i.to_u64()] = cr
+    }
+    let out: [[i32; 64]; 3] = [[0; 64]; 3]
+    for c in 0u64..3 {
+        let t = std.num.min(c, 1)
+        for row in 0u64..8 { forward_pass(mut blocks[c], row * 8, 1, 2, 0, 11) }
+        for column in 0u64..8 { forward_pass(mut blocks[c], column, 8, 0, 2, 15) }
+        for i in 0u64..64 {
+            let n = NATURAL[i].to_u64()
+            let x = blocks[c][n]
+            let size = (x.abs() + quanta[t].correction[n]) * quanta[t].reciprocal[n] >> 15
+            out[c][i] = if x < 0 { -size } else { size }
+        }
+    }
+    out
+}
+
+/// A block's coefficients, the first as what it differs by from `before`.
+@inline(always)
+priv fn BitWriter.put_block(mut w: BitWriter, block: [i32; 64], before: i32, dc: [Coded; 256], ac: [Coded; 256]) {
+    w.put_value(dc, 0, block[0] - before)
+    let run = 0u32
+    for i in 1u64..64 {
+        if block[i] == 0 {
+            run += 1
+            continue
+        }
+        while run > 15 {
+            w.put(ac[0xf0].code, ac[0xf0].length)
+            run -= 16
+        }
+        w.put_value(ac, run, block[i])
+        run = 0
+    }
+    if run > 0 { w.put(ac[0].code, ac[0].length) }
+}
+
+/// A JPEG's beginning: what it is, its size and components, and how they are quantised.
+priv fn jpeg_head(width: u32, height: u32, quanta: [Quanta; 2]) -> Vec<u8> {
     let out: Vec<u8> = [0xff, 0xd8]
     put_segment(mut out, 0xe0, [0x4a, 0x46, 0x49, 0x46, 0, 1, 2, 0, 0, 1, 0, 1, 0, 0])
     let frame: Vec<u8> = [8]
@@ -184,6 +230,16 @@ pub fn encode_jpeg(width: u32, height: u32, rgba: [u8], quality: u32) -> Vec<u8>
         for n in NATURAL { table.push(quanta[t].table[n.to_u64()]) }
         put_segment(mut out, 0xdb, table.view_of())
     }
+    out
+}
+
+/// The colours of `width`×`height` RGBA8 pixels (their alpha left out) as a JPEG of `quality` (1..100).
+pub fn encode_jpeg(width: u32, height: u32, rgba: [u8], quality: u32) -> Vec<u8> {
+    assert width > 0 && height > 0 && width <= 0xffff && height <= 0xffff
+    let quanta = [Quanta.of(LUMA_QUANTA, quality), Quanta.of(CHROMA_QUANTA, quality)]
+    let dc = [coded_symbols(LUMA_DC_LENGTHS, DC_VALUES), coded_symbols(CHROMA_DC_LENGTHS, DC_VALUES)]
+    let ac = [coded_symbols(LUMA_AC_LENGTHS, LUMA_AC_VALUES), coded_symbols(CHROMA_AC_LENGTHS, CHROMA_AC_VALUES)]
+    let out = jpeg_head(width, height, quanta)
     put_huffman(mut out, 0, LUMA_DC_LENGTHS, DC_VALUES)
     put_huffman(mut out, 0x10, LUMA_AC_LENGTHS, LUMA_AC_VALUES)
     put_huffman(mut out, 1, CHROMA_DC_LENGTHS, DC_VALUES)
@@ -193,42 +249,11 @@ pub fn encode_jpeg(width: u32, height: u32, rgba: [u8], quality: u32) -> Vec<u8>
     let before: [i32; 3] = [0, 0, 0]
     for by in 0..(height + 7) / 8 {
         for bx in 0..(width + 7) / 8 {
-            let blocks: [[i32; 64]; 3] = [[0; 64]; 3]
-            for i in 0u32..64 {
-                // Past the picture's edge its last column and row go on.
-                let x = std.num.min(bx * 8 + i % 8, width - 1)
-                let y = std.num.min(by * 8 + i / 8, height - 1)
-                let at = (y.to_u64() * width.to_u64() + x.to_u64()) * 4
-                let (luma, cb, cr) = to_ycc(rgba[at].to_i32(), rgba[at + 1].to_i32(), rgba[at + 2].to_i32())
-                blocks[0][i.to_u64()] = luma
-                blocks[1][i.to_u64()] = cb
-                blocks[2][i.to_u64()] = cr
-            }
+            let blocks = block_levels(width, height, rgba, quanta, bx, by)
             for c in 0u64..3 {
                 let t = std.num.min(c, 1)
-                for row in 0u64..8 { forward_pass(mut blocks[c], row * 8, 1, 2, 0, 11) }
-                for column in 0u64..8 { forward_pass(mut blocks[c], column, 8, 0, 2, 15) }
-                let run = 0u32
-                for i in 0u64..64 {
-                    let n = NATURAL[i].to_u64()
-                    let x = blocks[c][n]
-                    let size = (x.abs() + quanta[t].correction[n]) * quanta[t].reciprocal[n] >> 15
-                    let level = if x < 0 { -size } else { size }
-                    if i == 0 {
-                        w.put_value(dc[t], 0, level - before[c])
-                        before[c] = level
-                    } else if level == 0 {
-                        run += 1
-                    } else {
-                        while run > 15 {
-                            w.put(ac[t][0xf0].code, ac[t][0xf0].length)
-                            run -= 16
-                        }
-                        w.put_value(ac[t], run, level)
-                        run = 0
-                    }
-                }
-                if run > 0 { w.put(ac[t][0].code, ac[t][0].length) }
+                w.put_block(blocks[c], before[c], dc[t], ac[t])
+                before[c] = blocks[c][0]
             }
         }
     }
@@ -236,6 +261,142 @@ pub fn encode_jpeg(width: u32, height: u32, rgba: [u8], quality: u32) -> Vec<u8>
     w.put(0x7f, 7)
     w.out.push_bytes([0xff, 0xd9])
     w.out
+}
+
+/// [[encode_jpeg]]'s picture in fewer bytes: codes fitted to how often it says what (at the price of going over it
+/// twice), and each component in a scan of its own.
+pub fn encode_jpeg_fitted(width: u32, height: u32, rgba: [u8], quality: u32) -> Vec<u8> {
+    assert width > 0 && height > 0 && width <= 0xffff && height <= 0xffff
+    let quanta = [Quanta.of(LUMA_QUANTA, quality), Quanta.of(CHROMA_QUANTA, quality)]
+    let (across, down) = ((width + 7) / 8, (height + 7) / 8)
+    let count = across.to_u64() * down.to_u64()
+    // Every block of every component, one component after another.
+    let levels: Vec<[i16; 64]> = Vec.filled(count * 3, [0i16; 64])
+    let dc_said: [[u32; 257]; 2] = [[0; 257]; 2]
+    let ac_said: [[u32; 257]; 2] = [[0; 257]; 2]
+    let before: [i32; 3] = [0, 0, 0]
+    for i in 0..count {
+        let blocks = block_levels(width, height, rgba, quanta, (i % across.to_u64()).to_u32(), (i / across.to_u64()).to_u32())
+        for c in 0u64..3 {
+            let t = std.num.min(c, 1)
+            count_block(blocks[c], before[c], mut dc_said[t], mut ac_said[t])
+            before[c] = blocks[c][0]
+            for k in 0u64..64 { levels[c * count + i][k] = blocks[c][k].to_i16() }
+        }
+    }
+    let out = jpeg_head(width, height, quanta)
+    let dc: [[Coded; 256]; 2] = [[Coded {}; 256]; 2]
+    let ac: [[Coded; 256]; 2] = [[Coded {}; 256]; 2]
+    for t in 0u64..2 {
+        let (lengths, values) = fitted_codes(dc_said[t])
+        put_huffman(mut out, t.to_u8(), lengths, values)
+        dc[t] = coded_symbols(lengths, values)
+        let (ac_lengths, ac_values) = fitted_codes(ac_said[t])
+        put_huffman(mut out, 0x10 + t.to_u8(), ac_lengths, ac_values)
+        ac[t] = coded_symbols(ac_lengths, ac_values)
+    }
+    for c in 0u64..3 {
+        let t = std.num.min(c, 1)
+        put_segment(mut out, 0xda, [1, c.to_u8(), (t * 0x11).to_u8(), 0, 63, 0])
+        let w = BitWriter { out: move out }
+        let last = 0i32
+        for i in 0..count {
+            let block: [i32; 64] = [0; 64]
+            for k in 0u64..64 { block[k] = levels[c * count + i][k].to_i32() }
+            w.put_block(block, last, dc[t], ac[t])
+            last = block[0]
+        }
+        // Ones fill the last byte.
+        w.put(0x7f, 7)
+        out = move w.out
+    }
+    out.push_bytes([0xff, 0xd9])
+    out
+}
+
+/// How many bits `v` is told in.
+@inline(always) priv fn bits_told(v: i32) -> u64 { (32 - v.abs().cast_unsigned().leading_zeros()).to_u64() }
+
+/// Count the symbols [[BitWriter.put_block]] says a block in.
+@inline(always)
+priv fn count_block(block: [i32; 64], before: i32, mut dc: [u32; 257], mut ac: [u32; 257]) {
+    dc[bits_told(block[0] - before)] += 1
+    let run = 0u64
+    for i in 1u64..64 {
+        if block[i] == 0 {
+            run += 1
+            continue
+        }
+        ac[0xf0] += (run / 16).to_u32()
+        ac[(run % 16) << 4 | bits_told(block[i])] += 1
+        run = 0
+    }
+    if run > 0 { ac[0] += 1 }
+}
+
+/// The last of the symbols said the fewest times, `but` one: none (-1) where no other is said.
+priv fn rarest(often: [u32; 257], but: i32) -> i32 {
+    let found = -1i32
+    for i in 0u64..257 {
+        if often[i] == 0 || i.to_i32() == but { continue }
+        if found < 0 || often[i] <= often[found.to_u64()] { found = i.to_i32() }
+    }
+    found
+}
+
+/// The codes that say what was said `often` in the fewest bits: how many there are of each length to 16, and what
+/// they stand for, the shortest first (the standard's annex K.2).
+priv fn fitted_codes(often: [u32; 257]) -> ([u8; 16], Vec<u8>) {
+    let often = often
+    // One that nothing is said in, so that no code is ones alone.
+    often[256] = 1
+    // How long each symbol's code is, and which next has its code begin the same.
+    let length: [u32; 257] = [0; 257]
+    let next: [i32; 257] = [-1; 257]
+    while true {
+        let first = rarest(often, -1)
+        let second = rarest(often, first)
+        if second < 0 { break }
+        often[first.to_u64()] += often[second.to_u64()]
+        often[second.to_u64()] = 0
+        // Both are a bit longer, with all that begin as they do.
+        let at = first.to_u64()
+        length[at] += 1
+        while next[at] >= 0 {
+            at = next[at].to_u64()
+            length[at] += 1
+        }
+        next[at] = second
+        at = second.to_u64()
+        length[at] += 1
+        while next[at] >= 0 {
+            at = next[at].to_u64()
+            length[at] += 1
+        }
+    }
+    let count: [u32; 33] = [0; 33]
+    for l in length { if l > 0 { count[l.to_u64()] += 1 } }
+    // None is longer than sixteen bits: two too long become one a bit shorter, and one shorter makes room for them.
+    let l = 32u64
+    while l > 16 {
+        while count[l] > 0 {
+            let shorter = l - 2
+            while count[shorter] == 0 { shorter -= 1 }
+            count[l] -= 2
+            count[l - 1] += 1
+            count[shorter + 1] += 2
+            count[shorter] -= 1
+        }
+        l -= 1
+    }
+    // The one nothing is said in is the longest.
+    while count[l] == 0 { l -= 1 }
+    count[l] -= 1
+    let values: Vec<u8> = Vec.new()
+    for l in 1u32..=32 { for i in 0u64..256 { if length[i] == l { values.push(i.to_u8()) } } }
+    let counts: [u8; 16] = [0; 16]
+    for i in 0u64..16 { counts[i] = count[i + 1].to_u8() }
+    (counts, values)
 }
 
 priv fn put_huffman(mut out: Vec<u8>, place: u8, lengths: [u8], values: [u8]) {

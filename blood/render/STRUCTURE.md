@@ -75,40 +75,6 @@ particles stepped (4).
    focus (3)
 7. composite, upscale, sharpen (5) · interface (4) · glance, snap, readback (base)
 
-## Where each file of the Rust is
-
-| Rust | here |
-|---|---|
-| `lib` `frame` `prepare` `encode` | `whole/{renderer,view,picture,prepare,encode,present}`; the frame's data `data/frame` |
-| `keep` `inset` `memory` (the sum) | `whole/{keep,inset,footprint}`, `effects/inset` (an inset's own overlays) |
-| `settings` `lighting` `motion` `bursts` `fill`, the data of `volume` `vfx*` `shatter` `tags` | `data/*` |
-| `packed` `sort` `frustum` `view_cone` `math*` | `math/*`; the matrix is `ig.math.Mat4` (`../math/matrix.blood`) |
-| `tier` | `shaders/{tier,library,sources}` |
-| `pipelines*` `startup` | `pipelines/*`; `Core.change`, `advance` and `Pipelines.step` compile beside the frames |
-| `gpu` `uploads` `shared` `bound` `baked` `targets` `textures` `mipmaps` `timing` `memory` `readback` `glance` `snap` `soft_order` `weathering` | `base/*` |
-| `adapter` | `adapter.blood` (which GPU a program opens, for a window and without one) |
-| `static_mesh*` `cull` `visibility` `indirect` `mesh` `leaf_cards` `impostor` `scenery` `placements` | `meshes/{static_mesh,retained,merged,chunks,lods,mesh_prepare,mesh_draw,gpu_cull,visibility,view_cull,impostor,scenery,surfaces,placements,weld,leaving}` |
-| `models` `skinning` `strands` `hair` | `meshes/{models,model_maps,model_source,skinning}` |
-| `box_sets` `blades` | `meshes/{box_sets,shape_lists,blade_fields}` |
-| `lights` `shadow` `shadow_cache` | `light/{lights,clusters,local,steady,heroes,cascades,shadows,shadow_cache,receivers}` |
-| `air` `atmosphere` `clouds` `storm` `weather` `water` `ground_cache` `panorama` | `light/*` of those names; `ground`; the wind they all drift on `base/wind` |
-| `balance`, what of `feedback` a game gives (`Hit`, `Accent`) | `data/balance`; what a frame makes of it `light/balance` |
-| `post` `temporal` | `light/{lens,temporal}` |
-| `environment` `screen_light` `motion_blur` | `light/*` of those names |
-| `indirect` (probes) | `light/probes` |
-| `vfx*` `particles` `effects` `volume*` `soft_half` `distortion` | `effects/{overlays,vfx_draw,vfx_library,vfx_slots,vfx_emit_gpu,vfx_sim_gpu,volumes,volume_noise,soft_targets}` |
-| `vfx_mesh` | `effects/pieces`, uploaded by `whole/debris` |
-| `vfx_body` | `effects/body` |
-| `decals` `shatter*` `guides` `tags` `ui` `layers` `bake` | `effects/{decals,drape,surfaces,shatter,shatter_gpu,guide_mesh,guides,tags,interface,bake}` |
-| `guides/strokes` `guides/marks` | `effects/{strokes,marks}`; what a game says of a guide `data/guides` |
-| `trails*` | `data/trails`; `effects/trails` (a frame's cross sections, on the CPU), `effects/trails_drawn` |
-| `regression*` `feedback` `vfx_render` `crowd` (tests) | `whole/*_tests`, `golden/scenes`; the parts' own `*_tests` |
-| `steady` | `whole/steadiness` (what flicker is measured by: `sweep`, `Steadiness`) |
-| `examples/wgsl`, `benches` | `main.blood`, `bench.blood`, `base/upload_bench`, `meshes/{mesh_bench,gpu_bench}`, `light/bench` |
-
-Left out on purpose: the sort's path for keys that repeat often (no list the renderer sorts has them), the names of
-builder functions (`with_…`: a literal says it), what only `wgpu` needed (`create_buffer_init`, layouts as values).
-
 ## The whole renderer
 
 `Renderer` (`whole/renderer.blood`) is a struct whose parts are public: what is given to it goes to the part that
@@ -129,26 +95,21 @@ the plan of passes: `FramePlan`) and uploads, `encode` writes the passes down in
 
 ### Golden scenes
 
-`golden/scenes/<name>.scene` is a scene recorded from the Rust: every call that gave its renderer something, and every
-frame. `<name>.bin` is what the Rust's last picture was at High, Fallback and Flat. `whole/scenes_tests` plays them.
+`golden/scenes/<name>.scene` is a recorded scene: every call that gave a renderer something, and every frame.
+`<name>.bin` is what its last picture is at High, Fallback and Flat. `whole/scenes_tests` plays them.
 
-- `scripts/record-scenes.sh <copy of integra>` turns a copy of the Rust into one that records: its tests, or a game built
-  against it, write their scenes to `$INTEGRA_SCENE`.
-- `scripts/oracle.sh render whole <scene> high|vertex|unpacked|fallback|flat <out>` draws one with the Rust, `blood run render --
-  whole ..` with this; `whole-compare` measures and lays them side by side, `whole-golden` writes the `.bin`,
-  `whole-trim` keeps the last frames, `whole-cost` times prepare, encode and submit in either: `crowd` is there
-  for that, the frame the Rust times itself (`crowd.rs`).
-- `scripts/gpu-web/build.sh` makes `scene.html`, which plays one in a browser beside the Rust's picture.
+- `blood run render -- whole <scene> high|fallback|flat <out>` draws one; `whole-cost` times prepare, encode and submit:
+  `crowd` is there for that (`crowd.blood`).
+- `scripts/gpu-web/build.sh` makes `scene.html`, which plays one in a browser beside its golden picture.
 
 ## Working in it
 
 - One package, one namespace: test names and `priv fn` helpers, those in tests too, are unique across it: put your
   part in the name. `test_core(options)`, `close_core(core)`, `plain_settings()` (`base/triangle_tests.blood`) open
   and close the software renderer; `gpu-run --cpu -- blood test render/light/x_tests.blood`.
-- Shaders are the Rust's (`shaders/shaders.c` embeds them by relative path). A new pipeline is a `Pipe` with its recipe
+- Shaders are WGSL in `shaders/wgsl`, which `shaders/shaders.c` embeds. A new pipeline is a `Pipe` with its recipe
   (`pipelines/recipes.blood`) and its groups (`groups.blood`); `library_tests` holds every bind group to the WGSL.
-- Golden values: add `oracle/render/src/probe/<part>.rs`, a module of the whole Rust renderer, so it sees private
-  things; `lcg.blood` draws the same inputs. `oracle-render bench` and `blood run render --release -- bench` time both;
+- Golden values are drawn from the inputs of `lcg.blood`. `blood run render --release -- bench` times the parts;
   `mesh-bench`, `upload-bench` and `mesh-gpu-bench` (what only a real GPU tells) are the others.
 - An upload ring is not needed: `ig.gpu` stages writes itself, in the order they are made.
 - Build releases with `--lto thin`: it takes 5 to 15 % off packing, lights and emitters and a quarter off fitting

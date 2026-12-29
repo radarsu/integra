@@ -1,35 +1,21 @@
-// The WebAssembly host: times the Rust engine's module against the Blood port's in Node, on every case. The twin of
-// `rust/src/main.rs`, which does it natively: the same steps, samples and output.
-//
-//   node run.mjs --rust <blood_bench.wasm> --blood <ig_bench.wasm> --integra <dir> --out <json>
-//                [--case <id or glob>]... [--quick]
+// The WebAssembly host of `../scripts/bench.py`: times the engine's module against another revision's in Node, case by case.
+// `measured` there does it natively: the same steps, samples and output. What to do comes as one JSON object on the
+// standard input: the cases, the two modules, the files the cases read, and where the result goes.
 
-import { readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { duration, median } from '../../bench/js/harness.mjs';
+import { readFileSync, writeFileSync } from 'node:fs';
 
-// As `FULL` and `QUICK` of the native host.
-const FULL = { sampleMs: 10, samples: 31, fewest: 9, mostMs: 2500, warmupMs: 100 };
-const QUICK = { sampleMs: 3, samples: 7, fewest: 3, mostMs: 400, warmupMs: 10 };
-const CHECKED = 3;
+const { cases, options, checked, files, sides: modules, out } = JSON.parse(readFileSync(0, 'utf8'));
 
-const wanted = [];
-const given = {};
-let options = FULL;
-const args = process.argv.slice(2);
-while (args.length) {
-    const arg = args.shift();
-    if (arg === '--quick') options = QUICK;
-    else if (arg === '--case') wanted.push(args.shift());
-    else if (['--rust', '--blood', '--integra', '--out'].includes(arg)) given[arg.slice(2)] = args.shift();
-    else throw new Error(`unknown argument ${arg}`);
-}
-const globs = wanted.map((w) => new RegExp(`^${w.split('*').map((s) => s.replace(/[.\\+?^${}()|[\]]/g, '\\$&')).join('.*')}$`));
+const median = (samples) => {
+    const s = samples.toSorted((a, b) => a - b);
+    return (s[(s.length - 1) >> 1] + s[s.length >> 1]) / 2;
+};
+const duration = (ns) => (ns >= 1e6 ? `${(ns / 1e6).toFixed(2)} ms` : ns >= 1e3 ? `${(ns / 1e3).toFixed(2)} µs` : `${ns.toFixed(0)} ns`);
 
-/** One side's module: `alloc` and `free` are the only functions the two name differently. */
-async function side(path, alloc, free) {
+/** One side's module. */
+async function side(path) {
     const module = await WebAssembly.compile(readFileSync(path));
-    // Neither engine calls out in these cases; what a dependency declares is there to link, and says so if called.
+    // Neither side calls out in these cases; what a dependency declares is there to link, and says so if called.
     const imports = {};
     for (const { module: from, name, kind } of WebAssembly.Module.imports(module)) {
         if (kind !== 'function') throw new Error(`${path} imports the ${kind} ${from}.${name}`);
@@ -42,12 +28,12 @@ async function side(path, alloc, free) {
     /** Calls `f` with the place and length of each of `buffers`, copied in. */
     const lend = (buffers, f) => {
         const places = buffers.map((bytes) => {
-            const at = alloc(exports, bytes.length);
+            const at = exports.blood_alloc(bytes.length, 16);
             new Uint8Array(exports.memory.buffer).set(bytes, at);
             return at;
         });
         const answer = f(...buffers.flatMap((bytes, i) => [places[i], bytes.length]));
-        buffers.forEach((bytes, i) => free(exports, places[i], bytes.length));
+        buffers.forEach((bytes, i) => exports.blood_free(places[i], bytes.length));
         return answer;
     };
     const files = exports.bench_files();
@@ -63,33 +49,19 @@ async function side(path, alloc, free) {
     };
 }
 
-/** Every file `files.json` lists: `[name, bytes]`. */
-function files() {
-    const out = [];
-    const walk = (name, path) => {
-        if (!statSync(path).isDirectory()) return out.push([name, readFileSync(path)]);
-        for (const own of readdirSync(path)) walk(name ? `${name}/${own}` : own, join(path, own));
-    };
-    const listed = JSON.parse(readFileSync(join(given.integra, 'blood/bench/files.json'), 'utf8'));
-    for (const [name, path] of Object.entries(listed)) walk(name, join(given.integra, path));
-    return out;
-}
-
 function measure(kase, sides) {
     const works = sides.map((s) => s.open(kase.id, JSON.stringify(kase.params)));
-    if (works[1] === 0n) throw new Error('Blood has no such case, or could not open it');
-    const checks = [];
-    for (let turn = 0; turn < CHECKED; turn++) {
-        const [rust, blood] = sides.map((s, i) => {
+    if (works.includes(0n)) throw new Error(`${works[0] === 0n ? 'base' : 'now'} has no such case, or could not open it`);
+    for (let turn = 0; turn < checked; turn++) {
+        const [base, now] = sides.map((s, i) => {
             s.prepare(works[i], 1);
             return s.run(works[i], 1);
         });
-        if (!Object.is(rust, blood)) throw new Error(`run ${turn}: Blood checks ${blood} where the Rust has ${rust}`);
-        checks.push(rust);
+        if (!Object.is(base, now)) throw new Error(`run ${turn}: checks ${now} where the base has ${base}`);
     }
-    const [state, bloodState] = sides.map((s, i) => s.state(works[i]));
+    const [before, state] = sides.map((s, i) => s.state(works[i]));
     const hex = (x) => x.toString(16).padStart(16, '0');
-    if (state !== bloodState) throw new Error(`Blood leaves ${hex(bloodState)} where the Rust leaves ${hex(state)}`);
+    if (state !== before) throw new Error(`leaves ${hex(state)} where the base leaves ${hex(before)}`);
     /** Nanoseconds. */
     const time = (i, runs) => {
         sides[i].prepare(works[i], runs);
@@ -99,49 +71,37 @@ function measure(kase, sides) {
     };
     const runs = sides.map((_, i) => {
         let spent = 0, done = 0;
-        while (done < 2 || spent < options.warmupMs * 1e6) {
+        while (done < 2 || spent < options.warmup_ms * 1e6) {
             const more = Math.min(Math.max(done, 1), 1000);
             spent += time(i, more);
             done += more;
         }
-        return Math.max(1, Math.ceil((options.sampleMs * 1e6 * done) / spent));
+        return Math.max(1, Math.ceil((options.sample_ms * 1e6 * done) / spent));
     });
     const samples = [[], []];
     const began = performance.now();
     for (let turn = 0; turn < options.samples; turn++) {
-        if (turn >= options.fewest && performance.now() - began > options.mostMs) break;
+        if (turn >= options.fewest && performance.now() - began > options.most_ms) break;
         for (const i of [turn % 2, 1 - (turn % 2)]) samples[i].push(time(i, runs[i]) / runs[i]);
     }
     sides.forEach((s, i) => s.close(works[i]));
-    const [rust, blood] = samples.map((s, i) => ({
-        best_ns: Math.min(...s), median_ns: median(s), runs_per_sample: runs[i], samples: s.length,
-    }));
-    return { id: kase.id, title: kase.title, params: kase.params, checks, state: state ? hex(state) : null, rust, blood, ratio: blood.best_ns / rust.best_ns };
+    const [base, now] = samples.map((s) => ({ best_ns: Math.min(...s), median_ns: median(s) }));
+    return { id: kase.id, base, now };
 }
 
-const sides = [
-    await side(given.rust, (e, n) => e.bench_alloc(n), (e, at, n) => e.bench_free(at, n)),
-    await side(given.blood, (e, n) => e.blood_alloc(n, 16), (e, at, n) => e.blood_free(at, n)),
-];
-for (const [name, bytes] of files()) for (const s of sides) s.give(name, bytes);
-
-const { bench_cases, memory } = sides[0].exports;
-const at = bench_cases();
-const length = new DataView(memory.buffer).getUint32(at, true);
-const cases = JSON.parse(new TextDecoder().decode(new Uint8Array(memory.buffer, at + 4, length)));
+const sides = [await side(modules[0]), await side(modules[1])];
+for (const [name, path] of Object.entries(files)) for (const s of sides) s.give(name, readFileSync(path));
 
 const results = [];
 for (const kase of cases) {
-    if (globs.length && !globs.some((g) => g.test(kase.id))) continue;
     let result;
     try {
         result = measure(kase, sides);
-        console.error(`${kase.id.padEnd(32)}rust ${duration(result.rust.best_ns).padStart(10)}  blood ${duration(result.blood.best_ns).padStart(10)}  ${result.ratio.toFixed(2)}`);
+        console.error(`${kase.id.padEnd(32)}base ${duration(result.base.best_ns).padStart(10)}  now ${duration(result.now.best_ns).padStart(10)}`);
     } catch (error) {
         result = { id: kase.id, error: error.message };
         console.error(`${kase.id.padEnd(32)}${error.message}`);
     }
     results.push(result);
 }
-writeFileSync(given.out, JSON.stringify({ cases: results }, null, 2));
-if (results.some((r) => r.error)) process.exitCode = 1;
+writeFileSync(out, JSON.stringify(results, null, 2));

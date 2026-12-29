@@ -66,6 +66,7 @@ export class Browser {
   #came = new Map();
   #stores = new Map();
   #workers = new Map();
+  #hired = 0;
   #shots = null;
   #said = []; // of the pictures
   #touched = null;
@@ -103,7 +104,10 @@ export class Browser {
         this.#came.delete(ticket);
         return this.#hand(came, head);
       },
-      ig_browser_hire: (worker) => this.#attempt(() => this.#hire(worker)),
+      ig_browser_hire: (number) =>
+        this.#attempt(() => {
+          this.#memory.numbers(number, 1)[0] = this.#hire();
+        }),
       ig_browser_post: (worker, what, whatSize, input, inputSize, start, startSize) =>
         this.#attempt(() => {
           const { kind, url } = JSON.parse(text(what, whatSize));
@@ -227,10 +231,12 @@ export class Browser {
 
   // Workers ---------------------------------------------------------------------------------------------------------
 
-  #hire(id) {
+  // Every pool's workers are numbered here, so that no two of them share a number.
+  #hire() {
     if (!this.module) throw new Error("the page has no module to start one with");
     const worker = new Worker(new URL("worker.js", this.scripts), { type: "module" });
     const said = [];
+    const id = ++this.#hired;
     this.#workers.set(id, { worker, said });
     const hear = (head, chunks = []) => {
       said.push({ head: [...head, 0, 0, 0].slice(0, 4), chunks });
@@ -242,6 +248,7 @@ export class Browser {
       hear([DIED], [encoder.encode(event.message ?? "it failed")]);
     };
     worker.postMessage({ hello: { module: this.module, data: this.data } });
+    return id;
   }
 
   // Pictures of play: encoded and kept on a worker of their own, made with the first ---------------------------------

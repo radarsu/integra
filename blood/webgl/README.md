@@ -1,7 +1,7 @@
 # ig.webgl
 
 `ig.gpu` in browsers without WebGPU: the same command streams, carried out over WebGL2. The renderer and its WGSL
-stay as they are; `docs/architecture/rendering-tiers.md` says why the engine does not leave this to `wgpu`.
+stay as they are; `docs/architecture/rendering-tiers.md` says why the engine has a driver of its own for this.
 
 Two parts. `shader/` reads WGSL and writes GLSL ES 3.00 (`webgl.blood` has its interface). The driver, all that is
 beside it here, makes WebGL2 do what a stream says.
@@ -72,9 +72,9 @@ having no name for their order. An inset larger than the first canvas is cut to 
 ## Tests
 
 `blood test webgl` checks the translation, and the driver call by call. What it draws is checked in a browser, by
-`oracle/webgl/browser/run.mjs` (its first lines list the commands):
+`scripts/webgl/run.mjs` (its first lines list the commands):
 
 - `pictures`: 23 pictures, among them those of `ig.gpu`'s own browser test, against what WebGPU drew.
 - `programs`: every stage the renderer has for WebGL2, compiled and linked.
 - `lost`: the context taken away and given back.
-- `bench`: a thousand draws a frame, against the Rust's `integra-webgl` in the same browser.
+- `bench`: a thousand draws a frame, timed.

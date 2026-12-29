@@ -5,7 +5,7 @@ A weather over a whole map's sky, as a game builds it on the engine (the reactio
 In Shinobi Society a weather jutsu (a skill anyone may call) turns the whole map's sky
 for most of a minute: a `Weather` in the world (who called it, which kind, when it began and how
 long it lasts, the wind it blows, a seed, when it calls its next bolt), one at a time, everyone
-sent it. A kind is named in world state by the stable id of its file's name (`Kind::def`, a
+sent it. A kind is named in world state by the stable id of its file's name (`Kind.def`, a
 `DefId`), never by its place among the files, so adding a weather file leaves a stored world's
 sky (and a bolt, a monster's act's sky, a weather jutsu) what it was. Each kind is a file of the
 game's weather data (how far anyone sees under it, its wind and how hard bodies feel it, how it rises and
@@ -29,7 +29,7 @@ sight · winds ─► views and monsters see no further; controls steer towards 
   (the renderer's `Weather`), not simulated.
 - **Deterministic like the field.** Spots, chances and strikes are hashes of the weather's seed, its
   age and a counter, never the world's generator, so clients predict the puddle under their feet
-  and the wind on their own body exactly; someone else's weather starting is a `Game::disturbance`.
+  and the wind on their own body exactly; someone else's weather starting is a `ig.kernel.Play.disturbance`.
 - **Counters are rules, not code.** What one weather left is the next one's to deal with through the
   table: rain washes snow into slush, snow freezes puddles and the wet, a gale dries puddles and
   blows fog away, a flame melts drifts and burns fog off, lightning runs through what rain left.
@@ -38,5 +38,5 @@ sight · winds ─► views and monsters see no further; controls steer towards 
   was: [*Turning back time*](time.md)), and nothing of it is counted down: a tick that neither drifts its clouds nor calls a bolt
   writes nothing of it. The system is skipped while there is neither a sky nor a bolt. A stored
   place drops its weather and bolts when it loads.
-- **A mechanism.** It can be switched off per level and compiled out (the `weather` feature);
+- **A mechanism.** It can be switched off per level or at run time;
   everything else reaches it through its module's functions alone ([*Mechanisms*](mechanisms.md)).

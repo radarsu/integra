@@ -7,21 +7,21 @@ local commands). Each frame it first applies whatever states arrived, then runs 
 owes, sending each command the moment it is predicted, then draws. Props (barrels, stones, water
 orbs) are predicted in the present like orbs, but never block players: others move them, so a
 barrel in your way would make your own movement unpredictable. What others can do to you instead
-(hit you, take what you reached for first) changes `Game::disturbance`, and the corrections it
+(hit you, take what you reached for first) changes `ig.kernel.Play.disturbance`, and the corrections it
 causes are counted as hits, not mispredictions. Other actors continue their last
-movement (`Game::extrapolate` drops their buttons: a guessed shot would appear and vanish). A
+movement (`ig.kernel.Play.extrapolate` drops their buttons: a guessed shot would appear and vanish). A
 `Moved` ends the session: predictor, timeline and everything kept per entity start over for the
 new partition, and inputs carry its epoch.
 
 **Signals are shown once, your own at once.** States carry the signals of every tick since the
 last one ([*One tick on the server*](server-tick.md)), and signals are never compared: a prediction right on the
 world stands whatever the signals were (a line said, an explosion nobody predicted). What your own
-predicted ticks emit about what is yours (`Game::prediction_scope`) is shown as soon as it is
+predicted ticks emit about what is yours (`Game.prediction_scope`) is shown as soon as it is
 predicted, as your movement is; everything else is shown from the server's states, as everyone
 else is drawn from them. Each signal has a key (its tick, kind, the entities it is about and its
 place among its kind about them that tick) that the same rules make the same wherever the tick is
 stepped, so one already shown is not shown again when a replay or a state carries it, and one the
-prediction missed is shown when the state arrives (`integra_client::signals`). One predicted and
+prediction missed is shown when the state arrives (`ig.client`). One predicted and
 never confirmed is **withdrawn** once a state shows it never happened (a state carries the signals
 of every tick since the one before, so a predicted signal of an earlier tick that none carried did
 not happen on the server, Overwatch's rule for predicted cues): what played it once stays played,
@@ -34,12 +34,12 @@ with nothing to tell its own predicted moment from the server's confirmed one or
 one. A moment that is the edge of some state (a jump, a landing, a knock-out and coming to, a beast
 turning to hunt or beginning an attack, a shot loosed, a trap planted, a counter catching, harm
 taken, a channel at a waystone broken off, even by one who left the world) is emitted by the rules
-as a signal like any other, through an edge registered with the schema (`integra_kernel::edge`: a
+as a signal like any other, through an edge registered with the schema (`ig.kernel`: a
 component compared as each step began and ended; in Shinobi Society a blow begun, a turn on a
 wall); one that is a rule's own doing (a blow landing, a skill used, harm taken, a dodge, a seal
 raised, a battle level reached, a tally settled, time going back) is emitted by that rule. A cue
 carries the ticks whoever shows it fits to (a blow's carries when it lands and its striker is free,
-read off its timeline as it begins: `integra_abilities::Timeline::until`), so nothing works a
+read off its timeline as it begins: `ig.abilities.Timeline.until`), so nothing works a
 move's phases out again. As Unreal's gameplay cues flow from the rules to presentation, a cue goes where what it
 is about goes, and one about what is a player's alone to them alone. What
 presentation draws over time from state the rules stamp (a sentry's last shot, a blow, a phase
@@ -49,16 +49,16 @@ before.
 **The client replays only on a misprediction.** Each predicted tick keeps, with its command, the
 predicted world's snapshot bytes (as `Sections`, [*Work follows change*](server-tick.md)). Each server state
 replaces `confirmed` and is compared with the bytes kept for the command it acknowledges: the
-server's snapshot is of the client's view (`Game::view`) and the client predicts from views, so both are the same canonical encoding of the
+server's snapshot is of the client's view (`Game.view`) and the client predicts from views, so both are the same canonical encoding of the
 same kind of world, and equal bytes mean the state is exactly what the prediction had for that
-tick. Then the prediction stands (`Reconciled::Confirmed`): replaying the pending commands on the
+tick. Then the prediction stands (`Reconciled.Confirmed`): replaying the pending commands on the
 state would compute it again bit for bit. Anything else (different bytes, a tick the server
 repeated a late command in, a state acknowledging nothing new) replays the pending commands on a
 copy of `confirmed`, as every state used to (made in the storage of the prediction the last replay
-replaced, [*Work follows change*](server-tick.md)), and keeps their bytes anew (`Reconciled::Replaced`, with the
-prediction it replaced, `Predictor::replaced`, for callers to measure and smooth, and
-why: `Miss::Unacknowledged`, or `Miss::Differs` with the sections the prediction had for the
-state's tick, of which `World::differences` names exactly what differs: the tick, the id
+replaced, [*Work follows change*](server-tick.md)), and keeps their bytes anew (`Reconciled.Replaced`, with the
+prediction it replaced, `Predictor.replaced`, for callers to measure and smooth, and
+why: `Miss.Unacknowledged`, or `Miss.Differs` with the sections the prediction had for the
+state's tick, of which `World.differences` names exactly what differs: the tick, the id
 counter, the entities in one list and not the other, and per column the rows). A
 right prediction costs the changed columns' bytes per local tick and a comparison of the columns
 whose stamps differ per state instead of re-running every pending tick's rules: in the hamlet (`sasame-hollow`: 10 commands in
@@ -70,16 +70,16 @@ from every state, in place (a few µs: what the state changed): the flight recor
 it.
 
 **What the client does not predict is taken, not replayed.** The client knows only its own
-commands: other actors are guesses (`Game::extrapolate`) drawn from the timeline, and in a fight
+commands: other actors are guesses (`ig.kernel.Play.extrapolate`) drawn from the timeline, and in a fight
 almost every state says they did something else (their latest command, where it took them), so
 byte equality alone would replay nearly every state to change nothing the client draws from its
 prediction. A game names the entities a client does not predict for itself
-(`Game::extrapolated`, asked of the state and of the prediction). When the comparison fails, the
-confirmed world's `World::differences` of the kept sections is taken; if the tick, the id counter
+(`ig.kernel.Play.extrapolated`, asked of the state and of the prediction). When the comparison fails, the
+confirmed world's `World.differences` of the kept sections is taken; if the tick, the id counter
 and the list of entities agree and every differing row belongs to one of those entities (alive in
-the prediction), their rows are copied from the state into the prediction (`World::adopt`: every
+the prediction), their rows are copied from the state into the prediction (`World.adopt`: every
 component of each, a column whose rows already agree keeps its stamp) and nothing is replayed
-(`Reconciled::Adopted`, with the entities taken). Anything else that differs (the client's own
+(`Reconciled.Adopted`, with the entities taken). Anything else that differs (the client's own
 player, what it spawned, projectiles, the world's resources, a late tick, a spawn or a
 view change) replays as before. An adopted row is the state's, a few ticks behind the
 prediction's present, and the next local ticks step on from it. The predictor keeps what it has
@@ -92,7 +92,7 @@ own character is not what the oracle has.
 The default names none, so every difference replays.
 
 **A stalled link holds the client.** The prediction never runs more than
-`Predictor::max_ahead` past the confirmed state: the measured round trip with its jitter, a TCP
+`Predictor.max_ahead` past the confirmed state: the measured round trip with its jitter, a TCP
 retransmission's worth on top and two state intervals, between `AHEAD_FLOOR` and
 `AHEAD_CEILING`, so a far player keeps predicting through ordinary jitter and a lost packet. With
 that many commands unacknowledged, local ticks stop (nothing is predicted or sent, presses wait)
@@ -102,23 +102,23 @@ waiting for states, still draws them where they last stood; and the stuck inputs
 server in a burst its rate limit drops (a session that drops too many is disconnected).
 
 **Lite prediction, and a budget.** On a weak device a replay for every misprediction anywhere
-in the world costs more than a frame has. In lite prediction (`integra_client::Prediction::Lite`)
-a state is compared only on what is the player's own (`Game::prediction_scope`: in Shinobi
-Society its body, what it threw, planted or holds; compared by `World::subset`), and the rest of
+in the world costs more than a frame has. In lite prediction (`ig.client.Prediction.Lite`)
+a state is compared only on what is the player's own (`Game.prediction_scope`: in Shinobi
+Society its body, what it threw, planted or holds; compared by `World.subset`), and the rest of
 the predicted world is brought up to date by a replay at most every `LITE_REFRESH_SECONDS`. A
 replay is the same in both modes, so what is in scope is predicted exactly either way. A state
 is judged cheapest first: every byte the same (confirmed); in lite prediction, the scope the same
 and the rest not due a refresh (confirmed, nothing compared beyond the scope); only extrapolated
 rows differing (adopted, in either mode, which brings the rest up to date as a refresh would);
 else a replay. A replay
-may also be given a time budget (`Predictor::set_replay_budget`): one that runs over it (by the
+may also be given a time budget (`Predictor.set_replay_budget`): one that runs over it (by the
 clock, as it goes) replays what fits and drops the rest of the pending commands from the
 prediction (they are still on their way, and a later state acknowledges them) instead of
 stalling the frame into a spiral of late frames, late commands and more replays; the rebuild a
 local tick makes when something adopted becomes engaged is the same replay, with the same budget. Both are off by
-default (`integra_client::Settings::default`: full prediction, no budget): a replay cut short
+default (`ig.client.Settings`: full prediction, no budget): a replay cut short
 snaps the player back, worse than a slower frame for anyone not short of CPU, so they engage
-only when asked. `Predictor::replay_cost` says what replays cost either way; the page's shell
+only when asked. `Predictor.replay_cost` says what replays cost either way; the page's shell
 sets the mode and the budget (`prediction(mode, budget_ms)`: `"lite"`, `"full"`, or `""` for the
 default; a budget of 0 for none) and reports them, for the client's auto-quality to build on.
 In the browser a message's arrival time is its event's own time stamp (when the browser queued
@@ -131,11 +131,11 @@ present can be wrong where the authoritative past never is. It acts on nothing e
 sight a quarry is where it last saw them, so a monster, which is never
 hidden from a view (it is the place's, not a player's), gives away nothing a player hides from it,
 and a client predicts it rightly while neither sees its quarry. What they do to you arrives as a
-knock, which `Game::disturbance` counts as a hit. Players pass through them as through props, for
+knock, which `ig.kernel.Play.disturbance` counts as a hit. Players pass through them as through props, for
 the same reason: your own movement stays a function of your own commands. Their rules move them in
 steps as well as strides (a ledge stepped up onto in one tick, a floor settled onto, a block that
 rises round one putting it out of the way), which played back as they are would pop a beast up and
-down as it runs over rubble. The client eases those out as it draws them (`integra_client::Steps`):
+down as it runs over rubble. The client eases those out as it draws them (`ig.client.Steps`):
 over the tick a step is taken in, a monster moves only as its velocity took it, and the rest fades
 in as a `Smoother`'s correction does, read against the timeline's clock so it does not depend on
 the frame rate. A respawn still snaps.
@@ -152,7 +152,7 @@ so the lane ends where the shot will and the footprint is green exactly when the
 Confirming sends the press, aimed as at that instant, in the next few commands (one late command
 still leaves a press for the next to carry); a use the preview refuses is not sent at all. The rules
 see an ordinary press, so recordings, replays and bots are untouched. The renderer draws the
-preview as guides (`integra_render::GuideMesh`: generic lanes, discs, shells, holograms and glyphs,
+preview as guides (`ig.render.GuideMesh`: generic lanes, discs, shells, holograms and glyphs,
 draped over a ground the caller describes), in one look for every skill.
 
 **Rate control** decides how early commands reach the server. The client keeps the server's
@@ -164,7 +164,7 @@ that is at the session's rate), gently, except when the server reports a deep qu
 (`DEEP_QUEUE` beyond the state interval): then it backs off at once, up to `MAX_BACKOFF`, to
 drain it within `DRAIN_SECONDS`.
 
-The screen shows two timelines at once (`integra_client::view`):
+The screen shows two timelines at once (`ig.client`):
 
 - **You, and every orb, in the predicted present.** Your own movement is predicted exactly, so it
   responds instantly; a `Smoother` interpolates between local ticks and eases any correction out
@@ -178,10 +178,10 @@ The screen shows two timelines at once (`integra_client::view`):
   up gently rather than jumping.
 
 **Which clock is a property of the entity.** As Unity Netcode's predicted and interpolated ghosts
-are, it is decided once, never where something is drawn (`integra_client::present`): the game's
-presentation says which entities are interpolated (`Present::interpolated`: in Shinobi Society other
+are, it is decided once, never where something is drawn (`ig.client`): the game's
+presentation says which entities are interpolated (`Present.interpolated`: in Shinobi Society other
 characters and monsters), which body an actor plays and
-which others it drives (`Present::avatar`, `Present::inhabited`: a possessed beast), and the rest is
+which others it drives (`Present.avatar`, `Present.inhabited`: a possessed beast), and the rest is
 drawn in the predicted present a frame `alpha` through its tick. One accessor answers for every
 entity, the `Frame` a session hands its drawing each frame: which clock it is on, the world it is
 read from, where it is drawn (smoothed, interpolated with teleports snapped and steps eased, along
@@ -193,25 +193,25 @@ charge's release or a beast's collapse is drawn as far along as its figure is, f
 phase began, however late it was first seen. A signal's age is on the clock it is shown on: the
 predicted present's for the player's own, else the clock of what it is about. A game whose rules
 keep their own time (Shinobi Society's map time, which stands still while its world does: what a
-`Timeline` counts in) says so once (`Present::time`), and the frame turns those ticks into seconds
-in one place (`Frame::shown_age` for what one body did to another, at once if it is the player's
-else `Frame::behind` later; `Frame::time_age` for a body's own phase, on its clock), never in the
+`Timeline` counts in) says so once (`Present.time`), and the frame turns those ticks into seconds
+in one place (`Frame.shown_age` for what one body did to another, at once if it is the player's
+else `Frame.behind` later; `Frame.time_age` for a body's own phase, on its clock), never in the
 layer that draws them. Ages
 count from the tick drawn: a world at tick `T` is drawn at `T − 1 + alpha`, so what the step from `t`
 emitted is 0 old as that step is drawn. What was shown happening is kept for a while
-(`integra_client::History`) and asked of on those clocks: each signal comes **due once**, as the
+(`ig.client.History`) and asked of on those clocks: each signal comes **due once**, as the
 clock it is shown on reaches it, so a sound or a burst of sparks plays as the figure it is about is
 drawn doing it; and "the last blow on this body" is asked as of the tick that body is drawn at, so a
 figure in the past is never drawn with a blow from its future.
 
-**A session is the engine's, whole** (`integra_client::ClientSession`): the fixed-step loop (a
+**A session is the engine's, whole** (`ig.client.ClientSession`): the fixed-step loop (a
 tenth of a second of owed ticks at most, the time let go while the link is stalled), every command
 told when the timeline drew everyone (lag compensation), the smoothing of the player's own bodies
 followed from body to body, every state buffered and only a frame's newest reconciled, corrections
-classified as mispredictions or disturbances (`Game::disturbance`), on-screen jumps counted, and
+classified as mispredictions or disturbances (`ig.kernel.Play.disturbance`), on-screen jumps counted, and
 the history released each frame. A game supplies its commands and its `Present`.
 
-**What is kept per entity forgets by itself** (`integra_client::EntityMap`): what presentation
+**What is kept per entity forgets by itself** (`ig.client.EntityMap`): what presentation
 keeps from frame to frame per entity is swept each frame against what the frame draws from (its
 worlds, and an era the driver moves on whenever another world comes: a move, a screening, a replay
 sought elsewhere), entries made on first sight, so no feature lists a world change to forget.
@@ -224,10 +224,10 @@ shot from the muzzle at the point it hits (or 60 m out); the quantised direction
 **Lag compensation.** Others are drawn a one-way trip plus the timeline's buffer in the past, while
 your commands reach the server just in time for its present, so a shot struck in the present would
 have to lead every figure you aim at. Instead each command carries the tick the timeline drew
-everyone else at (`Input::seen`), and the rules keep where every player and monster was as each of
+everyone else at (`Input.seen`), and the rules keep where every player and monster was as each of
 the last ticks ended, as many as the levels' tuning says (in Shinobi Society, its tuning file and a level's own; a
 fixed-size trail holds at most a set number of ticks, and a level asking for more is refused as it loads) (the
-engine's `integra_spatial::History` ring: world state, so recordings, replays and the prediction strike alike, and redacted from a view with
+engine's `ig.spatial.History` ring: world state, so recordings, replays and the prediction strike alike, and redacted from a view with
 the rest of a player out of sight). A projectile keeps how far behind its tick its thrower saw (at
 most one tick less than that depth: past that it leads the rest itself) and meets players and
 monsters where they were that long before
@@ -241,7 +241,7 @@ A client that claims to have seen further back than it did gains at most that de
 
 **The camera among walls.** That camera is placed for open air; indoors, in a tunnel, under a
 roof, its place is in the wall or outside it. The client fits it into the room around you every
-frame (`integra_camera::Rig` among the game's surroundings, presentation only): a ball
+frame (`ig.camera.Rig` among the game's surroundings, presentation only): a ball
 as wide as the near plane swept against what the rules collide with (the world's blocks, the
 town's standing pieces, the ground through its matter, so that what was dug is room) and open
 water, trunks let between you and it but never stood in. The look point rises only as far as the ceiling lets it; the boom from it

@@ -130,7 +130,7 @@ priv fn serve_well<
     let .Some(data_root) = options.data else { fail CannotServe { why: "--data <dir> is needed" } }
     let data = read_data<S, C, T>(title, data_root)?
     let game = rules_of<S, C, T>(title, data) catch { why => fail CannotServe { why: "the game: ${why.why}" } }
-    let setup = set_up(options, data, game.tick_hz, commit_of<S, C, T>(title))?
+    let setup = set_up(options, data, game.tick_hz, ig.host.built_from())?
     let place = if setup.keeps_worlds { options.worlds.clone() } else { "memory:///" }
     let kept = ig.objects.Place.open(place, std.sys.Env.snapshot()) catch { why =>
         fail CannotServe { why: "--worlds $why" }
@@ -194,7 +194,7 @@ priv fn read_data<S: ig.kernel.Columns, C, T: Title<S, C>>(title: T, root: str) 
     let data = try {
         let data = ig.data.Pack.read(root)?
         data.hold_tables<S>()?
-        for dir in Title.data(title) { data.hold(dir)? }
+        for path in Title.holds(title, data) { let _ = data.file(path)? }
         data
     } catch {
         std.sys.IoError { kind, path } => fail unusable(root, "$path: $kind"),
@@ -239,9 +239,8 @@ priv fn set_up(o: Options, data: ig.data.Pack, tick_hz: u32, move commit: Option
     }
 }
 
-/// What a server's threads are given besides its desks: what each is started with.
-priv struct Staff { terms: Terms, realm: RealmConfig, tick_hz: u32, tools: str, port: u16 }
-
+/// What a server's threads are given besides its desks: what each is started with. `live` is the data to watch.
+priv struct Staff { terms: Terms, realm: RealmConfig, tick_hz: u32, tools: str, live: Vec<str>, port: u16 }
 
 /// Everything over a backend for the stored worlds, until the server stopped; why, if it did not mean to.
 priv fn host<
@@ -267,7 +266,9 @@ priv fn host<
         offload: http.OffloadOptions { max_in_flight: HTTP_WAITING }, workers: HTTP_WORKERS, max_response_bytes: HTTP_LARGEST,
     }) catch { why => fail CannotServe { why: "HTTP workers: $why" } }
     errdefer pool.release()
-    let (plane, hashers) = open_plane(options, terms, setup.build.commit, ig.control.ControlGame.of(game, Title.hosting(title)))?
+    let (plane, hashers) = open_plane(options, terms, setup.build.commit) {
+        ig.control.ControlGame.of(game, Title.hosting(title, game))
+    }?
     if options.role != .Control && setup.record is .Some(dir) && (try make_record_dir(dir)) is .Err(why) {
         plane.release()
         if move hashers is .Some(those) { those.close() }
@@ -278,7 +279,7 @@ priv fn host<
 
     let site = std.sync.Shared.new(move site)
     let shared = std.sync.Shared.new(move desks)
-    let works = Works.new<S, C>()
+    let works: Works<S, C> = Works.new()
     let crew = Crew.new<S, C>(setup.threads - 1)
 
     let staff = Staff { terms, realm: RealmConfig {
@@ -288,7 +289,7 @@ priv fn host<
         keeps_worlds: setup.keeps_worlds, starts_over: options.role is .Standalone,
         save_every: options.save_every_secs * game.tick_hz.to_u64(), state_every: setup.state_every,
         nets: setup.nets.to_u32(), build: setup.build.clone(),
-    }, tick_hz: game.tick_hz, tools: catalog(game), port }
+    }, tick_hz: game.tick_hz, tools: catalog(game), live: Title.hosting(title, game).live_data, port }
     // How the socket that listens reaches the thread that has it.
     let listening: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1)
     if move listening.send(move http_server) is .Err(.Closed { item } | .Full { item }) { item.close() }
@@ -311,7 +312,7 @@ priv fn on_air<
 >(
     shared: std.sync.Shared<Desks>, site: std.sync.Shared<Site>, works: Works<S, C>, crew: Crew<S, C>, title: T,
     options: Options, setup: Setup, staff: Staff, pool: http.WorkerPool,
-    listening: std.sync.Channel<http.BoundServer>, move plane: Plane, hashers: Option<ig.control.Hashers>,
+    listening: std.sync.Channel<http.BoundServer>, move plane: Plane<S>, hashers: Option<ig.control.Hashers>,
     handle: http.ServerHandle, reins: Reins
 ) needs { ServerHost, ig.host.Backend } {
     scope {
@@ -397,7 +398,7 @@ priv fn staffed<
         for index in 0..setup.nets {
             threads.push_linear(fork { attend(desks, works, title, options, setup, staff, index) })
         }
-        if options.live_data { threads.push_linear(fork { follow(desks, title, setup.data) }) }
+        if options.live_data { threads.push_linear(fork { follow(desks, staff.live, setup.data) }) }
         for _ in 0..wanted(hashers) { threads.push_linear(fork { look_at_passwords(hashers) }) }
         let workers = fork { answer_pages(shared, site, pool) }
         let pages = fork { serve_pages(desks, site, pool, listening) }
@@ -470,9 +471,7 @@ priv fn record_screen(desks: Desks, site: std.sync.Shared<Site>, monitor: Option
     }
 }
 
-priv fn follow<S: ig.kernel.Columns, C, T: Title<S, C>>(desks: Desks, title: T, root: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let live = Title.hosting(title).live_data
+priv fn follow(desks: Desks, live: Vec<str>, root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     if live.len() == 0 {
         note_trouble("--live-data: the game names no data to watch")
     } else {
@@ -484,6 +483,12 @@ priv fn follow<S: ig.kernel.Columns, C, T: Title<S, C>>(desks: Desks, title: T, 
 priv fn attend<S, C: std.Storable + ig.kernel.Wire, T: Title<S, C> + Copy>(
     desks: Desks, works: Works<S, C>, title: T, o: Options, setup: Setup, staff: Staff, index: u64
 ) needs { ig.net.NetHost, std.os.Libc, std.sys.Random, std.sys.Stdio, std.sys.Fs } {
+    let game = rules_of(title, desks.data) catch {
+        why => {
+            desks.fail_with("the game: ${why.why}")
+            return
+        },
+    }
     let config = PorchConfig {
         index, threads: setup.nets, terms: staff.terms.clone(), tick_hz: staff.tick_hz, catalog: staff.tools.clone(),
         link: setup.link, seed: std.sys.Clock.now() + index,
@@ -507,7 +512,7 @@ priv fn attend<S, C: std.Storable + ig.kernel.Wire, T: Title<S, C> + Copy>(
             .Err(why) => desks.fail_with(why.why.clone()),
         }
     }
-    keep_porch<S, C, T>(desks, title, move porch)
+    keep_porch(desks, Looks.of(Title.hosting(title, game)), game.rules.atlas, move porch)
 }
 
 /// The workers' threads, which it starts and ends itself.

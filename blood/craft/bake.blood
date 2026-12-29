@@ -1,0 +1,395 @@
+/// A thing's maps: its surfaces worked out texel by texel, with the light that reaches each traced over its own form and
+/// its edges rounded as if they had been, at twice the size and filtered down.
+namespace ig.craft
+
+/// How a thing is baked.
+@derive(Copy, Show)
+pub struct Settings {
+    /// Texels a side of its maps.
+    pub size: u32
+    /// Texels worked out to one kept, each way.
+    pub fine: u32 = 2
+    /// Rays a texel's light is traced by.
+    pub rays: u32 = 64
+    /// How much of the light that does not reach a texel its map says (the renderer adds its own).
+    pub occlusion: f32 = 0.6
+    /// How far something may be and still take light, metres.
+    pub reach: f32 = std.f32.INFINITY
+    /// How far round an edge its rounding goes, metres (0: none).
+    pub round: f32 = 0.0008
+    /// How far from an edge or out of a hollow a surface still knows of it, metres.
+    pub near: f32 = 0.004
+    /// How far out of the light mesh its detailed one is looked for, metres.
+    pub cage: f32 = 0.004
+}
+
+/// To look at within seconds, never to keep: half the size, a few rays.
+pub fn Settings.draft(s: Settings) -> Settings { Settings { size: std.num.max(s.size / 2, 64), fine: 1, rays: 12, ..s } }
+
+/// A thing's maps, and where on them each of its corners is.
+pub struct Baked { pub maps: ig.model.Textures, pub laid: Laid }
+
+/// What a texel lies on: how much of the first two corners of which triangle.
+@derive(Copy)
+priv struct Over { triangle: u32, a: f32, b: f32 }
+
+/// Of no triangle.
+priv const NOTHING: u32 = std.u32.MAX
+
+/// What one texel came to: its colour, which way it faces, and its occlusion, roughness and metalness.
+@derive(Copy, Default)
+priv struct Texel { color: ig.math.Vec3 = ig.math.Vec3 {}, normal: ig.math.Vec3 = ig.math.Vec3 {}, orm: ig.math.Vec3 = ig.math.Vec3 {} }
+
+/// `skin` with its maps; `high`: the detailed surface its texels are taken from, else its own.
+pub fn bake(
+    skin: Skin, high: Option<Skin>, surfaces: [Surface], library: Library, settings: Settings,
+) -> Baked needs { std.tasks.Tasks } fails { Unmade } {
+    match high {
+        .Some(high) => bake_from(skin, high, true, surfaces, library, settings)?
+        .None => bake_from(skin, skin, false, surfaces, library, settings)?
+    }
+}
+
+/// [[bake]], the texels of `skin` taken from `source`: itself, or another (`transfer`).
+priv fn bake_from(
+    skin: Skin, source: Skin, transfer: bool, surfaces: [Surface], library: Library, settings: Settings,
+) -> Baked needs { std.tasks.Tasks } fails { Unmade } {
+    let laid = pack(skin.flat, skin.chart, settings.size, if settings.size <= 512 { 2.0 } else { 3.0 })?
+    for s in source.surface {
+        if s.to_u64() >= surfaces.len() { fail Unmade { why: "a triangle is of surface $s and there are ${surfaces.len()}" } }
+    }
+    let side = settings.size * settings.fine
+    let lies = lying(laid.uv, side)
+    let work = Work {
+        skin, source, transfer, surfaces, library, settings, rays: Rays.new(source.points, source.triangles),
+        frames: frames(skin, laid), metres: metres(source, laid, skin, !transfer, side),
+    }
+    let texels: Vec<Texel> = Vec.filled(lies.len(), Texel {})
+    std.tasks.par_for_chunks_mut(mut texels, side.to_u64()) { y, mut row =>
+        let scratch = Scratch {}
+        for x in 0..row.len() {
+            let over = lies[y * side.to_u64() + x]
+            if over.triangle != NOTHING { row[x] = work.texel(over, x.to_u32(), y.to_u32(), mut scratch) }
+        }
+    }
+    spread(mut texels, lies, side.to_u64())
+    Baked { maps: textures(texels, side).resized(settings.size, settings.size), laid: move laid }
+}
+
+/// What every texel of a map `side` a side lies on.
+priv fn lying(all: [[ig.math.Vec2; 3]], side: u32) -> Vec<Over> {
+    let lies: Vec<Over> = Vec.filled(side.to_u64() * side.to_u64(), Over { triangle: NOTHING, a: 0.0, b: 0.0 })
+    for t in 0..all.len() {
+        let p = [all[t][0].scale(side.to_f32()), all[t][1].scale(side.to_f32()), all[t][2].scale(side.to_f32())]
+        let whole = doubled(p)
+        ig.model.cover(p[0], p[1], p[2], ig.model.Size { w: side, h: side }, { x, y =>
+            let q = ig.math.vec2(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            lies[y.to_u64() * side.to_u64() + x.to_u64()] = Over {
+                triangle: t.to_u32(), a: doubled([p[1], p[2], q]) / whole, b: doubled([p[2], p[0], q]) / whole,
+            }
+        })
+    }
+    lies
+}
+
+/// A corner as the mesh the renderer draws has it: each once, by its place, its facing and its place on the map.
+@derive(Copy, Eq, Hash)
+priv struct Told3 { x: u32, y: u32, z: u32 }
+
+@derive(Copy, Eq, Hash)
+priv struct Vertex { at: Told3, facing: Told3, u: u32, v: u32 }
+
+priv fn exactly(v: ig.math.Vec3) -> Told3 { Told3 { x: v.x.to_bits(), y: v.y.to_bits(), z: v.z.to_bits() } }
+
+/// Per corner, the tangent its map is read in and which way round.
+priv fn frames(skin: Skin, laid: Laid) -> Vec<[ig.math.Vec4; 3]> {
+    let all: Map<Vertex, u32> = Map.new()
+    let positions: Vec<ig.math.Vec3> = []
+    let normals: Vec<ig.math.Vec3> = []
+    let uvs: Vec<ig.math.Vec2> = []
+    let triangles: Vec<ig.math.Triangle> = Vec.with_capacity(skin.triangles.len())
+    for t in 0..skin.triangles.len() {
+        let p = skin.corners(t)
+        let of: [u32; 3] = [0; 3]
+        for k in 0u64..3 {
+            let (n, uv) = (skin.normals[t][k], laid.uv[t][k])
+            let next = positions.len().to_u32()
+            let key = Vertex { at: exactly(p[k]), facing: exactly(n), u: uv.x.to_bits(), v: uv.y.to_bits() }
+            of[k] = all.get_or_insert_with(key) { next }
+            if of[k] != next { continue }
+            positions.push(p[k])
+            normals.push(n)
+            uvs.push(uv)
+        }
+        triangles.push(ig.math.Triangle { a: of[0], b: of[1], c: of[2] })
+    }
+    let mesh = ig.mesh.Mapped { positions, normals, uvs, rest: positions, rest_normals: .Some(normals) }
+    let made = ig.mesh.tangents(mesh, mut triangles)
+    [[made.tangents[t.a.to_u64()], made.tangents[t.b.to_u64()], made.tangents[t.c.to_u64()]] for t in triangles]
+}
+
+/// Per triangle of `source`, how much of what its photographs are laid by a texel spans: from its own size on the map
+/// (`own`), or where the map is another's, from what the map's are all told.
+priv fn metres(source: Skin, laid: Laid, skin: Skin, own: bool, side: u32) -> Vec<f32> {
+    let texels = (side * side).to_f32()
+    let surface = 0.0f32
+    for t in 0..skin.triangles.len() { surface += skin.face(t).length() }
+    let drawn = 0.0f32
+    for uv in laid.uv { drawn += doubled(uv).abs() * texels }
+    let usual = (surface / most(drawn, 1.0)).sqrt()
+    Vec.from_fn(source.triangles.len(), { t =>
+        let face = source.face(t).length()
+        let of_a_texel = if own { (face / most(doubled(laid.uv[t]).abs() * texels, 1e-6)).sqrt().clamp(usual * 0.1, usual * 10.0) } else { usual }
+        of_a_texel * (doubled(source.along[t]).abs() / most(face, 1e-12)).sqrt()
+    })
+}
+
+/// What working a texel out needs room for, used again from one to the next.
+@derive(Default)
+priv struct Scratch { given: Vec<ig.math.Vec3> = [], lines: Vec<ig.math.Vec3> = [] }
+
+/// A bake's texels to be worked out.
+priv struct Work {
+    skin: view Skin
+    source: view Skin
+    /// Whether the source is another than the skin.
+    transfer: bool
+    surfaces: [Surface]
+    library: view Library
+    settings: Settings
+    rays: Rays
+    frames: Vec<[ig.math.Vec4; 3]>
+    metres: Vec<f32>
+}
+
+/// Three corners' values where a point is `of` each.
+@inline(always)
+priv fn between(v: [ig.math.Vec3; 3], of: ig.math.Vec3) -> ig.math.Vec3 { v[0].scale(of.x).add(v[1].scale(of.y)).add(v[2].scale(of.z)) }
+
+/// Two numbers 0..1 of a texel's own, so no two trace the same rays.
+priv fn dice(x: u32, y: u32, other: u32) -> ig.math.Vec2 {
+    let h = x.wrapping_mul(0x9e37_79b1) ^ y.wrapping_mul(0x85eb_ca77) ^ other.wrapping_mul(0xc2b2_ae3d)
+    h = (h ^ (h >> 15)).wrapping_mul(0x2c1b_3c6d)
+    h = (h ^ (h >> 12)).wrapping_mul(0x297a_2d39)
+    h ^= h >> 15
+    ig.math.vec2((h & 0xffff).to_f32() / 65_536.0, (h >> 16).to_f32() / 65_536.0)
+}
+
+/// A place on a triangle: how much of each corner.
+@derive(Copy)
+priv struct On { triangle: u64, of: ig.math.Vec3 }
+
+priv fn Work.texel(w: Work, over: Over, x: u32, y: u32, mut scratch: Scratch) -> Texel {
+    let t = over.triangle.to_u64()
+    let of = ig.math.vec3(over.a, over.b, 1.0 - over.a - over.b)
+    let p = between(w.skin.corners(t), of)
+    let on = On { triangle: t, of }
+    if w.transfer {
+        on = w.under(p, between(w.skin.normals[t], of).normalize_or_zero(), w.skin.surface[t])
+        p = between(w.source.corners(on.triangle), on.of)
+    }
+    let face = w.source.facing(on.triangle)
+    let smooth = between(w.source.normals[on.triangle], on.of).normalize_or(face)
+    let surface: view Surface = w.surfaces[w.source.surface[on.triangle].to_u64()]
+    let hidden = 1.0 - w.light(p, smooth, face, dice(x, y, 0))
+    let rounded = w.rounded(p, smooth, w.settings.round, dice(x, y, 1))
+    let bend = if !surface.asks(EDGE) && !surface.asks(HOLLOW) { 0.0 } else if w.settings.near > w.settings.round {
+        w.rounded(p, smooth, w.settings.near, dice(x, y, 2)).bend
+    } else { rounded.bend }
+    let along = w.source.along[on.triangle]
+    let place = ig.math.vec2(
+        along[0].x * on.of.x + along[1].x * on.of.y + along[2].x * on.of.z, along[0].y * on.of.x + along[1].y * on.of.y + along[2].y * on.of.z,
+    )
+    scratch.given.clear()
+    for v in [place.x, place.y, p.x, p.y, p.z, smooth.y, 1.0 - hidden, most(bend, 0.0), most(-bend, 0.0)] {
+        scratch.given.push(ig.math.Vec3.splat(v))
+    }
+    let corners = w.source.triangles[on.triangle]
+    for carried in w.source.carried {
+        let v: view Vec<f32> = carried.of
+        let sum = v[corners.a.to_u64()] * on.of.x + v[corners.b.to_u64()] * on.of.y + v[corners.c.to_u64()] * on.of.z
+        scratch.given.push(ig.math.Vec3.splat(sum))
+    }
+    let (way, up) = w.ways(on.triangle)
+    let look = surface.look(
+        w.library, mut scratch.given, Place { at: place, texel: w.metres[on.triangle] }, way, up, mut scratch.lines,
+    )
+    let normal = leant(way, up, rounded.facing, look.slope)
+    Texel {
+        color: clamped(look.color), normal: w.local(t, of, normal),
+        orm: ig.math.vec3(1.0 - hidden * w.settings.occlusion, look.roughness.clamp(0.04, 1.0), look.metalness.clamp(0.0, 1.0)),
+    }
+}
+
+/// Where on the detailed surface a place on the light one is taken from: the nearest along its normal that is of the same
+/// material, or what lies on it would be printed there; where the light one strays past the detailed one's edge, the
+/// nearest corner of that material.
+priv fn Work.under(w: Work, p: ig.math.Vec3, out: ig.math.Vec3, surface: u32) -> On {
+    let cage = w.settings.cage
+    let best: Option<On> = .None
+    let nearest = 0.0f32
+    w.rays.each(p.add(out.scale(cage)), out.neg(), 0.0, 2.0 * cage, { hit =>
+        let off = (hit.along - cage).abs()
+        if !hit.back && w.source.surface[hit.triangle.to_u64()] == surface && (best is .None || off < nearest) {
+            best = .Some(On { triangle: hit.triangle.to_u64(), of: hit.of })
+            nearest = off
+        }
+    })
+    if best is .Some(on) { return on }
+    let on = On { triangle: 0, of: ig.math.Vec3.X }
+    nearest = std.f32.INFINITY
+    for t in 0..w.source.triangles.len() {
+        if w.source.surface[t] != surface { continue }
+        let corners = w.source.corners(t)
+        for c in 0u64..3 {
+            let far = corners[c].sub(p).length()
+            if far < nearest {
+                nearest = far
+                on = On { triangle: t, of: ig.math.Vec3 {}.with_axis(c, 1.0) }
+            }
+        }
+    }
+    on
+}
+
+/// How much of the light from all round reaches `p`, 0..1.
+priv fn Work.light(w: Work, p: ig.math.Vec3, smooth: ig.math.Vec3, face: ig.math.Vec3, turn: ig.math.Vec2) -> f32 {
+    // Clear of its own face, and of those a round form's flat neighbours raise over it.
+    let origin = p.add(face.scale(1e-4)).add(smooth.scale(1e-4))
+    let (across, side) = square(smooth)
+    let reach = least(w.settings.reach, 1e9)
+    let (open, all) = (0u32, 0u32)
+    for i in 0..w.settings.rays {
+        let dir = over(smooth, across, side, i, w.settings.rays, turn)
+        if dir.dot(face) <= 0.0 { continue }
+        all += 1
+        if w.rays.clear(origin, dir, 0.0, reach) { open += 1 }
+    }
+    if all == 0 { 1.0 } else { open.to_f32() / all.to_f32() }
+}
+
+/// The way a form faces round a point, and how sharply it turns there: 1 for a square edge, -1 for a square hollow.
+@derive(Copy)
+priv struct Rounded { facing: ig.math.Vec3, bend: f32 }
+
+/// The form round `p` within `radius`.
+priv fn Work.rounded(w: Work, p: ig.math.Vec3, facing: ig.math.Vec3, radius: f32, turn: ig.math.Vec2) -> Rounded {
+    if radius <= 0.0 { return Rounded { facing, bend: 0.0 } }
+    let (across, side) = square(facing)
+    let sum = facing.scale(1e-3)
+    let lies = 0.0f32
+    let weight = 1e-3f32
+    let count = if w.settings.fine > 1 { 24u32 } else { 12 }
+    for i in 0..count {
+        // Looked at down the normal, and from either side, where a wall it turns into shows.
+        let (down, a, b, share): (ig.math.Vec3, ig.math.Vec3, ig.math.Vec3, f32) = match i % 4 {
+            1 => (across, side, facing, 0.25), 3 => (side, facing, across, 0.25), _ => (facing, across, side, 0.5),
+        }
+        let angle = std.f32.TAU * fract(i.to_f32() * 0.618_034 + turn.x)
+        let r = radius * ((i.to_f32() + turn.y) / count.to_f32()).sqrt()
+        let deep = most(radius * radius - r * r, 0.0).sqrt()
+        let (sin, cos) = (ig.model.libm_sin(angle), ig.model.libm_cos(angle))
+        let origin = p.add(a.scale(r * cos)).add(b.scale(r * sin)).add(down.scale(deep))
+        w.rays.each(origin, down.neg(), 0.0, 2.0 * deep, { hit =>
+            let n = between(w.source.normals[hit.triangle.to_u64()], hit.of).normalize_or_zero()
+            // The far side of a thin blade is no part of this one's edge.
+            if n.dot(facing) > -0.2 {
+                let (d, e, f) = (0.5 * facing.dot(n).abs(), 0.25 * across.dot(n).abs(), 0.25 * side.dot(n).abs())
+                let much = share * down.dot(n).abs() / most(d * d + e * e + f * f, 1e-4)
+                let q = origin.sub(down.scale(hit.along))
+                sum = sum.add(n.scale(much))
+                lies += q.sub(p).dot(facing) * much
+                weight += much
+            }
+        })
+    }
+    let round = sum.normalize_or(facing)
+    // A square edge seen from beside it turns by 45 degrees.
+    let turned = least(ig.model.libm_acos(round.dot(facing).clamp(-1.0, 1.0)) / (std.f32.PI / 4.0), 1.0)
+    Rounded { facing: round, bend: if lies / weight > 0.0 { -turned } else { turned } }
+}
+
+/// How a place on the thing moves by the metre along its surface, and up it.
+priv fn Work.ways(w: Work, triangle: u64) -> (ig.math.Vec3, ig.math.Vec3) {
+    let (p, on) = (w.source.corners(triangle), w.source.along[triangle])
+    let (ab, ac) = (p[1].sub(p[0]), p[2].sub(p[0]))
+    let (b, c) = (on[1].sub(on[0]), on[2].sub(on[0]))
+    let det = b.x * c.y - c.x * b.y
+    if det.abs() < 1e-16 { return (ig.math.Vec3.ZERO, ig.math.Vec3.ZERO) }
+    (ab.scale(c.y).sub(ac.scale(b.y)).scale(1.0 / det), ac.scale(b.x).sub(ab.scale(c.x)).scale(1.0 / det))
+}
+
+/// `n` leant by a relief's slopes along the surface (the way `along`) and `up` it.
+priv fn leant(along: ig.math.Vec3, up: ig.math.Vec3, n: ig.math.Vec3, slope: ig.math.Vec2) -> ig.math.Vec3 {
+    if slope.x == 0.0 && slope.y == 0.0 { return n }
+    let across = along.sub(n.scale(along.dot(n))).normalize_or_zero()
+    let up = up.sub(n.scale(up.dot(n))).normalize_or_zero()
+    n.add(across.scale(slope.x)).add(up.scale(slope.y)).normalize_or(n)
+}
+
+/// `v` in the frame the renderer reads the map in there: its corners' normals and tangents between them, not made unit or
+/// square again.
+priv fn Work.local(w: Work, t: u64, of: ig.math.Vec3, v: ig.math.Vec3) -> ig.math.Vec3 {
+    let n = between(w.skin.normals[t], of)
+    let f = w.frames[t]
+    let tangent = between([ig.math.vec3(f[0].x, f[0].y, f[0].z), ig.math.vec3(f[1].x, f[1].y, f[1].z), ig.math.vec3(f[2].x, f[2].y, f[2].z)], of)
+    let b = n.cross(tangent).scale(f[0].w)
+    let volume = tangent.dot(b.cross(n))
+    if volume.abs() < 1e-9 { return ig.math.Vec3.Z }
+    let local = ig.math.vec3(v.dot(b.cross(n)), v.dot(n.cross(tangent)), v.dot(tangent.cross(b))).scale(1.0 / volume).normalize_or(ig.math.Vec3.Z)
+    // Nothing seen can lean past its own surface.
+    ig.math.vec3(local.x, local.y, most(local.z, 0.05)).normalize_or_zero()
+}
+
+/// Every texel nothing lies on given what the nearest one has: what is filtered over a chart's edge is its own.
+priv fn spread(mut texels: Vec<Texel>, lies: [Over], side: u64) {
+    let done: Vec<bool> = [o.triangle != NOTHING for o in lies]
+    // Those that have it, in the order they came by it: each gives it on to those beside it.
+    let ring: Vec<u32> = Vec.with_capacity(lies.len())
+    for i in 0..lies.len() { if done[i] { ring.push(i.to_u32()) } }
+    let at = 0u64
+    while at < ring.len() {
+        let i = ring[at].to_u64()
+        at += 1
+        let (x, y) = (i % side, i / side)
+        for k in 0u64..4 {
+            let j = match k {
+                0 => if x > 0 { i - 1 } else { continue }
+                1 => if x + 1 < side { i + 1 } else { continue }
+                2 => if y > 0 { i - side } else { continue }
+                _ => if y + 1 < side { i + side } else { continue }
+            }
+            if done[j] { continue }
+            done[j] = true
+            texels[j] = texels[i]
+            ring.push(j.to_u32())
+        }
+    }
+}
+
+/// The texels as the maps' bytes.
+priv fn textures(texels: [Texel], side: u32) -> ig.model.Textures needs { std.tasks.Tasks } {
+    let count = texels.len()
+    let maps = ig.model.Textures {
+        width: side, height: side, base_color: Vec.filled(count * 4, 255), normal: Vec.filled(count * 4, 255), orm: Vec.filled(count * 4, 0),
+    }
+    let row = side.to_u64()
+    std.tasks.par_for_chunks_mut(mut maps.base_color, row * 4) { y, mut out => for x in 0..row { set_texel(mut out, x, stored(texels[y * row + x].color)) } }
+    std.tasks.par_for_chunks_mut(mut maps.normal, row * 4) { y, mut out =>
+        for x in 0..row { set_texel(mut out, x, texels[y * row + x].normal.scale(0.5).add(ig.math.Vec3.splat(0.5))) }
+    }
+    std.tasks.par_for_chunks_mut(mut maps.orm, row * 4) { y, mut out => for x in 0..row { set_texel(mut out, x, texels[y * row + x].orm) } }
+    maps
+}
+
+/// The `x`th texel's first three bytes, of numbers 0..1.
+@inline(always)
+priv fn set_texel(mut out: [u8], x: u64, v: ig.math.Vec3) {
+    out[x * 4] = (v.x * 255.0).round().to_u8()
+    out[x * 4 + 1] = (v.y * 255.0).round().to_u8()
+    out[x * 4 + 2] = (v.z * 255.0).round().to_u8()
+}
+
+/// Linear light as a colour map keeps it.
+priv fn stored(c: ig.math.Vec3) -> ig.math.Vec3 { ig.math.vec3(stored_one(c.x), stored_one(c.y), stored_one(c.z)) }
+priv fn stored_one(v: f32) -> f32 { if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * power(v, 1.0 / 2.4) - 0.055 } }

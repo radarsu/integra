@@ -144,10 +144,14 @@ pub struct Predictor<S, C> {
     priv epoch: u8
     priv hz: u32
     priv stage: Stage
-    priv confirmed: ig.kernel.World<S>
-    priv predicted: ig.kernel.World<S>
+    /// Its worlds, each a list of the one: a world is the heads of a great many columns, and whoever holds a predictor
+    /// moves it.
+    priv confirmed: Vec<ig.kernel.World<S>>
+    priv predicted: Vec<ig.kernel.World<S>>
     /// The prediction the last replay replaced: the storage the next one is made in.
-    priv replaced: ig.kernel.World<S>
+    priv replaced: Vec<ig.kernel.World<S>>
+    /// What nobody could have predicted had done to the actor there ([[ig.kernel.Play.disturbance]]).
+    priv disturbance: u64
     priv pending: Vec<Pending<C>>
     /// The predicted world right after each command in flight, those of `pending` in order, after the first `lead`.
     priv after: ig.kernel.Sections
@@ -179,7 +183,7 @@ pub fn Predictor.new<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
 ) -> Predictor<S, C> from {} {
     Predictor<S, C> {
         settings, asks: Asks {}, actor, epoch, hz: game.tick_hz, stage: .Waiting,
-        confirmed: game.empty(), predicted: game.empty(), replaced: game.empty(),
+        confirmed: [game.bare()], predicted: [game.empty()], replaced: [game.bare()], disturbance: 0,
         pending: [], after: ig.kernel.Sections.new(), lead: 0, replayed: 0, taken: [], next_seq: 1, acked: 0,
         pace: Pace {},
         replayed_at: 0, kinds: game.rules.signal_kinds(), feed: Feed.new(), collected: .None,
@@ -215,17 +219,34 @@ pub fn Predictor.epoch<S, C>(p: Predictor<S, C>) -> u8 { p.epoch }
 
 /// The world the player should see: the server's state plus the commands in flight. None before the first state.
 pub fn Predictor.predicted<S, C>(p: Predictor<S, C>) -> Option<view ig.kernel.World<S>> from { p } {
-    if p.stage is .Waiting { .None } else { .Some(p.predicted) }
+    if p.stage is .Waiting { .None } else { .Some(p.predicted[0]) }
 }
 
 /// The latest the server said. None before the first state.
 pub fn Predictor.confirmed<S, C>(p: Predictor<S, C>) -> Option<view ig.kernel.World<S>> from { p } {
-    if p.stage is .Waiting { .None } else { .Some(p.confirmed) }
+    if p.stage is .Waiting { .None } else { .Some(p.confirmed[0]) }
+}
+
+/// Have `see` put in the world predicted what it carries beside its columns ([[ig.kernel.Columns.lend]]): what a client
+/// worked out for it off its thread, which the game's own rules would otherwise work out at its next tick. It stays
+/// with the prediction, whichever world that is.
+pub fn Predictor.furnish<S: ig.kernel.Columns + std.Storable, C: std.Storable>(
+    mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, see: (mut ig.kernel.World<S>) -> ()
+) {
+    ig.kernel.Columns.carry(mut p.predicted[0].state, game.rules.atlas.state)
+    see(mut p.predicted[0])
+    game.rules.freshen(mut p.predicted[0])
 }
 
 /// The prediction the last replay replaced, as it was: what a correction is measured and smoothed by.
 pub fn Predictor.replaced<S, C>(p: Predictor<S, C>) -> Option<view ig.kernel.World<S>> from { p } {
-    if p.stage is .Replayed { .Some(p.replaced) } else { .None }
+    if p.stage is .Replayed { .Some(p.replaced[0]) } else { .None }
+}
+
+/// Whether something nobody could have predicted ([[ig.kernel.Play.disturbance]]) came between the prediction the last
+/// replay replaced and the one that stands: where they disagree on the actor it was a hit, not a misprediction.
+pub fn Predictor.disturbed<S, C>(p: Predictor<S, C>, game: ig.kernel.Game<S, C>) -> bool {
+    match game.play.disturbance { .Some(of) => of(p.predicted[0], p.actor) != p.disturbance, .None => false }
 }
 
 /// How many ticks reconciliation has replayed in all. A confirmed prediction replays none.
@@ -272,7 +293,7 @@ pub fn Predictor.on_state<S: ig.kernel.Columns + std.Storable, C: std.Copy + std
     clock: () -> f64,
 ) -> Reconciled fails { ig.kernel.SnapshotError } {
     let said = read_signals(p.kinds, state)?
-    p.confirmed.restore(state.snapshot, nodes)?
+    p.confirmed[0].restore(state.snapshot, nodes)?
     // What the prediction had for the state's tick: the world after the command it acknowledges, if that one was in
     // flight.
     let done: u64 = 0
@@ -286,7 +307,7 @@ pub fn Predictor.on_state<S: ig.kernel.Columns + std.Storable, C: std.Copy + std
     p.acked = state.ack
     p.hear(game, said)
     p.asks.taken(state.asked, state.ack)
-    let tick = p.confirmed.tick
+    let tick = p.confirmed[0].tick
     // What was predicted before this state and not said by it or the states before never happened.
     p.feed.settle(tick)
     p.feed.forget_before(tick.saturating_sub(2 * AHEAD_CEILING))
@@ -301,8 +322,8 @@ pub fn Predictor.on_state<S: ig.kernel.Columns + std.Storable, C: std.Copy + std
     // One pass says whether and where it differs. Lite prediction asks only whether first, which stops at the first
     // difference, and where only if the player's own differs too.
     let differences = ig.kernel.Differences {}
-    if p.settings.prediction == .Full { differences = p.confirmed.differences(p.after, 0) }
-    let is_hit = if p.settings.prediction == .Full { differences.is_empty() } else { p.confirmed.holds(p.after, 0) }
+    if p.settings.prediction == .Full { differences = p.confirmed[0].differences(p.after, 0) }
+    let is_hit = if p.settings.prediction == .Full { differences.is_empty() } else { p.confirmed[0].holds(p.after, 0) }
     if is_hit {
         // The whole world is as predicted: nothing outside the scope is stale either.
         p.replayed_at = tick
@@ -310,11 +331,15 @@ pub fn Predictor.on_state<S: ig.kernel.Columns + std.Storable, C: std.Copy + std
     }
     if p.settings.prediction == .Lite {
         let is_fresh = tick.saturating_sub(p.replayed_at).to_f64() < LITE_REFRESH_SECONDS * p.hz.to_f64()
-        if is_fresh && scope is .Some(own) && own_part(game, p.confirmed, p.actor) == .Some(own) { return .Confirmed }
-        differences = p.confirmed.differences(p.after, 0)
+        if is_fresh && scope is .Some(own) && own_part(game, p.confirmed[0], p.actor) == .Some(own) {
+            return .Confirmed
+        }
+        differences = p.confirmed[0].differences(p.after, 0)
     }
-    if only_extrapolated(game, differences, p.confirmed, p.predicted, p.actor) is .Some(others) {
-        p.predicted.adopt(p.confirmed, others)
+    if only_extrapolated(game, differences, p.confirmed[0], p.predicted[0], p.actor) is .Some(others) {
+        adopt_first(mut p.predicted, p.confirmed, others)
+        // Whoever is shown it finds what it keeps made ([[ig.kernel.Rules.keeps]]), as after a tick.
+        game.rules.freshen(mut p.predicted[0])
         p.taken.append_copy(others)
         p.taken.sort()
         p.taken.dedup()
@@ -349,10 +374,10 @@ priv fn Predictor.hear<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.St
     mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, said: Vec<ig.kernel.Signals>
 ) {
     if said.all({ signals => signals.is_empty() }) { return }
-    let scope = own_scope(game, p.confirmed, p.actor)
+    let scope = own_scope(game, p.confirmed[0], p.actor)
     for signals in said {
         p.asks.said(signals)
-        confirm(mut p.feed, game, p.confirmed, p.actor, scope, signals)
+        confirm(mut p.feed, game, p.confirmed[0], p.actor, scope, signals)
     }
 }
 
@@ -373,7 +398,7 @@ pub fn Predictor.local_tick<S: ig.kernel.Columns + std.Storable, C: std.Copy + s
     if p.taken.len() > 0 {
         let engaged = match game.play.extrapolated {
             .Some(of) => {
-                let guessed = of(p.confirmed, p.predicted, p.actor)
+                let guessed = of(p.confirmed[0], p.predicted[0], p.actor)
                 p.taken.any({ id => (try guessed.binary_search(id)).is_err() })
             },
             .None => true,
@@ -388,10 +413,18 @@ pub fn Predictor.local_tick<S: ig.kernel.Columns + std.Storable, C: std.Copy + s
 priv fn Predictor.replay<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
     mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, clock: () -> f64,
 ) {
-    p.stage = if p.stage is .Waiting { .Started } else { .Replayed }
+    // Asked while the world has what it carries.
+    if p.stage is .Waiting { p.stage = .Started } else {
+        p.stage = .Replayed
+        if game.play.disturbance is .Some(of) { p.disturbance = of(p.predicted[0], p.actor) }
+    }
     std.mem.swap(mut p.predicted, mut p.replaced)
-    p.predicted.become(p.confirmed)
-    p.replayed_at = p.confirmed.tick
+    p.predicted[0].become(p.confirmed[0])
+    // What the prediction carries (tables, its map) is there once, with the world it is now.
+    ig.kernel.Columns.lend(mut p.replaced[0].state, mut p.predicted[0].state)
+    // Whoever is shown it finds what it keeps made ([[ig.kernel.Rules.keeps]]): with nothing in flight no tick follows.
+    game.rules.freshen(mut p.predicted[0])
+    p.replayed_at = p.confirmed[0].tick
     if !ig.math.fault("client.replay_keeps_taken") { p.taken.clear() }
     let started = clock()
     // Judged by the clock as it goes: one slow replay (the thread descheduled, a page in the background) must not
@@ -422,20 +455,20 @@ priv fn Predictor.replay<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.
 priv fn Predictor.step<S: ig.kernel.Columns + std.Storable, C: std.Copy + std.Storable>(
     mut p: Predictor<S, C>, game: ig.kernel.Game<S, C>, i: u64
 ) {
-    let last = known(game, p.predicted)
-    p.input.tick = p.predicted.tick
+    let last = known(game, p.predicted[0])
+    p.input.tick = p.predicted[0].tick
     extrapolate(game, last, mut p.input)
     p.input.set_command(p.actor, p.pending[i].command)
     for ask in p.pending[i].asks { p.input.add_ask(p.actor, ask) }
-    let _ = game.step(mut p.predicted, p.input)
-    p.asks.predicted(p.predicted.signals, p.pending[i].asks)
-    if !p.predicted.signals.is_empty() {
-        p.signals.become(p.predicted.signals)
+    let _ = game.step(mut p.predicted[0], p.input)
+    p.asks.predicted(p.predicted[0].signals, p.pending[i].asks)
+    if !p.predicted[0].signals.is_empty() {
+        p.signals.become(p.predicted[0].signals)
         p.signals.without_private(p.kinds)
-        predict(mut p.feed, game, p.predicted, p.actor, p.signals)
+        predict(mut p.feed, game, p.predicted[0], p.actor, p.signals)
     }
-    p.after.keep(p.lead + i, p.predicted)
-    if p.settings.prediction == .Lite { p.pending[i].scope = own_part(game, p.predicted, p.actor) }
+    p.after.keep(p.lead + i, p.predicted[0])
+    if p.settings.prediction == .Lite { p.pending[i].scope = own_part(game, p.predicted[0], p.actor) }
 }
 
 /// The last command of every actor, as `w` keeps them.
@@ -511,10 +544,25 @@ priv fn only_extrapolated<S: ig.kernel.Columns + std.Storable, C>(
     .Some(others)
 }
 
+/// [[adopt]] for the worlds two lists of one hold: named by their lists, neither is copied.
+priv fn adopt_first<S: ig.kernel.Columns + std.Storable>(
+    mut predicted: Vec<ig.kernel.World<S>>, confirmed: Vec<ig.kernel.World<S>>, others: [ig.kernel.EntityId]
+) {
+    adopt(mut predicted[0], confirmed[0], others)
+}
+
+/// Make every component of `others` in `predicted` what `confirmed` has of it. Its own function because
+/// [[ig.kernel.World.adopt]] has a `requires`, which cannot name what is in a list.
+priv fn adopt<S: ig.kernel.Columns + std.Storable>(
+    mut predicted: ig.kernel.World<S>, confirmed: ig.kernel.World<S>, others: [ig.kernel.EntityId]
+) {
+    predicted.adopt(confirmed, others)
+}
+
 /// The roots of the content the confirmed and the predicted worlds name.
 pub fn Predictor.content<S: ig.kernel.Columns + std.Storable, C>(p: Predictor<S, C>) -> Vec<ig.kernel.ContentHash> {
-    let roots = p.confirmed.roots()
-    roots.append_copy(p.predicted.roots())
+    let roots = p.confirmed[0].roots()
+    roots.append_copy(p.predicted[0].roots())
     roots
 }
 
@@ -530,8 +578,8 @@ pub fn Predictor.collect_content<S: ig.kernel.Columns + std.Storable, C>(
     let roots = p.content()
     roots.append_copy(also())
     let _ = nodes.collect(roots)
-    let _ = p.confirmed.collect()
-    let _ = p.predicted.collect()
-    let _ = p.replaced.collect()
+    let _ = p.confirmed[0].collect()
+    let _ = p.predicted[0].collect()
+    let _ = p.replaced[0].collect()
     true
 }

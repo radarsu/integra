@@ -2,216 +2,245 @@
 # /// script
 # requires-python = ">=3.11"
 # ///
-"""The Blood engine timed against the Rust it was ported from, natively and as WebAssembly in Node.
+"""The engine as this checkout has it, timed against itself at another revision, natively and as WebAssembly in Node.
 
-  scripts/bench.py [CASE]... [--native | --web] [--rounds N] [--quick] [--out JSON] [--built] [--ratchet]
+  scripts/bench.py [CASE]... [--base REV] [--native | --web] [--rounds N] [--quick] [--out JSON] [--built]
 
-Every case of the performance arena (`integra/bench/src/cases`) and of `bench/rust/src/extra`: both sides do the
-same work on the same inputs (`bench/work.blood`), proven by the first runs' check values being the same bits and,
-where a check value is a count or a sum of some of it, by all that they made or left being the same (`state`). Then
-they are timed in turn, sample by sample, a round of all cases at a time; best and median are of every round.
+Every case of `bench/cases.json`: both sides do the same work on the same inputs (`bench/work.blood`), proven by the first
+runs' check values being the same bits and, where a check value is a count or a sum of some of it, by all that they made or
+left being the same (`state`). A change that is meant to make something else fails there: time it before that part of it.
+Then they are timed in turn, sample by sample, a round of all cases at a time; best and median are of every round.
 
-The two do not always do it the same way: `bench/algorithms.json` says of every case whether they do and why the
-ratio is what it is, and the result is summed up twice: the cases of one algorithm, which compare the languages, and
-all of them, which compare the engine with its port.
+Both are built as they ship (`--release`, a shared library natively and SIMD on the web).
 
-Both are built as they ship: the Rust with the engine's release profile (one codegen unit, thin LTO) for
-x86-64-v3, Blood with `--release`, whose default CPU that is, and which links a library with thin LTO too (an
-executable only with `--lto thin`, and WebAssembly never); for the web with SIMD both. Integer overflow traps in
-every Blood build, which the Rust's release profile does not check: that is part of what Blood costs.
-
-It fails when a case fails, checks or leaves something else than the Rust, has no word in `algorithms.json`, or is
-slower than `bench/guards.json` allows (a ratio is Blood's best time by the Rust's; one over its guard is timed again,
-alone, before it counts).
+It fails when a case fails, checks or leaves something else than the base, or takes more than a tenth longer than the base
+(its best time by the base's; one over that is timed again, twice, before it counts).
 
 CASE       an id or a glob: `ecs.*`, `held.hash` (default: all)
+--base     the revision of the engine to compare with (default HEAD: what the edits here changed)
 --native   natively only; --web: in Node only
 --rounds   how often each case comes round (default 3)
 --quick    one short round, to see that all agree: its times are rough, and judge nothing
 --out      where the result goes (default bench/out/bench.json)
 --built    time what is built already
---ratchet  write what each case may take from now on into bench/guards.json: its ratio now (of the best
-           times or of the medians, whichever is worse: one lucky run is no measure) and a fifth more, where that is
-           less than it was allowed, or it was allowed nothing yet
 """
 
 import argparse
+import ctypes
 import json
 import math
 import os
 import platform
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import time
 from fnmatch import fnmatchcase
 from pathlib import Path
 
 BLOOD = Path(__file__).resolve().parent.parent
 INTEGRA = BLOOD.parent
 BENCH = BLOOD / "bench"
-# In this checkout: one shared by checkouts mounted at the same path would mix their engines.
-TARGET = Path(os.environ.get("CARGO_TARGET_DIR", INTEGRA / "target" / "oracle-bench"))
 OUT = BENCH / "out"
-GUARDS = BENCH / "guards.json"
-ALGORITHMS = BENCH / "algorithms.json"
-NATIVE_RUST = TARGET / "release/blood-bench"
-NATIVE_BLOOD = OUT / "libig_bench.so"
-WEB_RUST = TARGET / "wasm32-unknown-unknown/release/blood_bench.wasm"
-WEB_BLOOD = OUT / "ig_bench.wasm"
-WEB_TARGET = "wasm32-unknown-unknown"
-CPU = "x86-64-v3"
-SLACK = 1.2
+CASES = json.loads((BENCH / "cases.json").read_text())
+SIDES = ("base", "now")
+BUILT = {"native": "libig_bench.so", "web": "ig_bench.wasm"}
+SLACK = 1.1
+CHECKED = 3  # the first runs of both must check alike, to the bit: this many
+FULL = {"sample_ms": 10, "samples": 31, "fewest": 9, "most_ms": 2500, "warmup_ms": 100}
+QUICK = {"sample_ms": 3, "samples": 7, "fewest": 3, "most_ms": 400, "warmup_ms": 10}
 
 
 def main() -> int:
     args = arguments()
     kinds = [k for k in ("native", "web") if not (args.native or args.web) or getattr(args, k)]
-    OUT.mkdir(exist_ok=True)
+    cases = [c for c in CASES if not args.case or any(fnmatchcase(c["id"], glob) for glob in args.case)]
+    if not cases:
+        sys.exit(f"no case {' '.join(args.case)}")
+    base = said("git", "-C", str(INTEGRA), "rev-parse", "--short", f"{args.base}^{{commit}}")
     if not args.built:
-        build(kinds)
-    guards = json.loads(GUARDS.read_text())
-    algorithms = json.loads(ALGORITHMS.read_text())
+        build(base, kinds)
     before = load()
     results: dict[str, dict[str, dict]] = {}
+
+    def go(kind: str, of: list[dict]) -> None:
+        for case in timed(kind, of, args.quick) if of else []:
+            results.setdefault(case["id"], {}).setdefault(kind, []).append(case)
+
     for _ in range(1 if args.quick else args.rounds):
         for kind in kinds:
-            for case in timed(kind, args.case, args.quick):
-                results.setdefault(case["id"], {}).setdefault(kind, {"rounds": []})["rounds"].append(case)
-    for of in results.values():
-        for kind in of:
-            of[kind] = merged(of[kind]["rounds"])
-    if not args.quick:
-        for _ in range(2):
-            again = [(kind, id) for id, of in results.items() for kind in of if is_over(guards, id, kind, of[kind])]
-            for kind in kinds:
-                for case in timed(kind, [id for k, id in again if k == kind], False) if any(k == kind for k, _ in again) else []:
-                    of = results[case["id"]]
-                    of[kind] = merged([*of[kind]["rounds"], case])
+            go(kind, cases)
+    for _ in range(0 if args.quick else 2):
+        for kind in kinds:
+            go(kind, [c for c in cases if merged(results[c["id"]][kind]).get("ratio", 0) > SLACK])
+    shown = {id: {kind: merged(rounds) for kind, rounds in of.items()} for id, of in results.items()}
     report = {
-        "machine": {"cpu": cpu(), "system": platform.platform(), "node": said("node", "--version")},
-        "built": {
-            "rust": f"{said('rustc', '--version')}, profile release (codegen-units 1, thin LTO), -C target-cpu={CPU}; web: +simd128",
-            "blood": f"{said('blood', '--version')}, --release (thin LTO, as a native library has it) for {os.environ.get('BLOOD_CPU', CPU)}; web: simd128, no LTO",
-        },
-        "overflow": {
-            "rust": "wraps: the release profile has no overflow checks",
-            "blood": "traps, in release builds too, except where the code says @overflow(wrap)",
-        },
+        "machine": {"cpu": cpu(), "system": platform.platform(), "node": said("node", "--version"), "blood": said("blood", "--version")},
+        "base": base,
         "quick": args.quick,
         "load": {"before": before, "after": load()},
-        "algorithms": algorithms["note"],
-        "summary": {kind: summary(results, algorithms, kind) for kind in kinds},
-        "cases": [shown(id, of, algorithms) for id, of in results.items()],
+        "summary": {kind: summed({id: of[kind]["ratio"] for id, of in shown.items() if "ratio" in of[kind]}) for kind in kinds},
+        "cases": [{**c, **shown[c["id"]]} for c in cases],
     }
     out = Path(args.out) if args.out else OUT / "bench.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-    print(table(results, kinds, algorithms))
+    print(table(shown, kinds, base))
     for kind in kinds:
-        for what, sums in report["summary"][kind].items():
-            print(f"{kind}, {what.replace('_', ' ')}: {said_of(sums)}")
+        print(f"{kind}: {report['summary'][kind]}")
     print(f"load {before} before, {report['load']['after']} after; {out}")
-    if args.ratchet and not args.quick:
-        ratchet(guards, results)
-    return judged(results, guards, algorithms, args.quick)
+    wrong = [f"{id} ({kind}): {one['error']}" for id, of in shown.items() for kind, one in of.items() if "error" in one]
+    if not args.quick:
+        wrong += [f"{id} ({kind}): {one['ratio']:.2f} times what {base} takes" for id, of in shown.items() for kind, one in of.items()
+                  if one.get("ratio", 0) > SLACK]
+    for line in wrong:
+        print(line, file=sys.stderr)
+    return 1 if wrong else 0
 
 
 def arguments() -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("case", nargs="*")
+    p.add_argument("--base", default="HEAD")
     p.add_argument("--native", action="store_true")
     p.add_argument("--web", action="store_true")
     p.add_argument("--rounds", type=int, default=3)
     p.add_argument("--quick", action="store_true")
     p.add_argument("--out")
     p.add_argument("--built", action="store_true")
-    p.add_argument("--ratchet", action="store_true")
     return p.parse_args()
 
 
-def build(kinds: list[str]) -> None:
-    """The Rust sides one after another (they share a target directory), beside the Blood ones."""
-    shutil.copyfile(INTEGRA / "Cargo.lock", BENCH / "rust/Cargo.lock")
-    cargo = ["cargo", "build", "-q", "-j", "4", "--offline", "--release"]
-    env = {**os.environ, "CARGO_TARGET_DIR": str(TARGET), "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS": f"-C target-cpu={CPU}"}
-    # It would override both the flag above and `integra/.cargo/config.toml`, which gives the web its SIMD.
-    env.pop("RUSTFLAGS", None)
-    blood = ["blood", "build", "bench", "--release", "--emit", "cdylib"]
-    rust = {"native": [*cargo, "--bin", "blood-bench"], "web": [*cargo, "--lib", "--target", WEB_TARGET]}
-    ours = {"native": [*blood, "-o", str(NATIVE_BLOOD)], "web": [*blood, "--target", WEB_TARGET, "-o", str(WEB_BLOOD)]}
-
-    def one_by_one(commands: list[list[str]], cwd: Path, env: dict[str, str]) -> None:
-        for command in commands:
-            subprocess.run(command, cwd=cwd, env=env, check=True)
-
-    with ThreadPoolExecutor() as pool:
-        sides = [
-            pool.submit(one_by_one, [rust[k] for k in kinds], BENCH / "rust", env),
-            pool.submit(one_by_one, [ours[k] for k in kinds], BLOOD, dict(os.environ)),
-        ]
-        for side in sides:
-            side.result()
+def build(base: str, kinds: list[str]) -> None:
+    """Both sides, one after another. The base is checked out under bench/out/<revision>, and one is kept."""
+    there = OUT / f"engine-{base}"
+    if not there.exists():
+        for old in OUT.glob("engine-*"):
+            shutil.rmtree(old)
+        there.mkdir(parents=True)
+        archive = subprocess.Popen(["git", "-C", str(INTEGRA), "archive", base, "blood"], stdout=subprocess.PIPE)
+        subprocess.run(["tar", "-x", "-C", str(there)], stdin=archive.stdout, check=True)
+        if (packages := BLOOD / ".blood/pkgs").exists():  # those of others, as `blood pkg` fetched them
+            shutil.copytree(packages, there / "blood/.blood/pkgs")
+    for side, root in (("base", there / "blood"), ("now", BLOOD)):
+        (OUT / side).mkdir(parents=True, exist_ok=True)
+        for kind in kinds:
+            target = ["--target", "wasm32-unknown-unknown"] if kind == "web" else []
+            subprocess.run(["blood", "build", "bench", "--release", "--emit", "cdylib", *target, "-o", str(OUT / side / BUILT[kind])], cwd=root, check=True)
 
 
-def timed(kind: str, cases: list[str], quick: bool) -> list[dict]:
-    """One round of `cases` with nothing else heavy running, where this machine has a lane for that."""
-    out = OUT / f"round-{kind}.json"
-    out.unlink(missing_ok=True)
+def timed(kind: str, cases: list[dict], quick: bool) -> list[dict]:
+    """One round of `cases`."""
     if kind == "native":
-        command = [NATIVE_RUST, "--blood", NATIVE_BLOOD]
-    else:
-        command = ["node", BENCH / "run.mjs", "--rust", WEB_RUST, "--blood", WEB_BLOOD]
-    command += ["--integra", INTEGRA, "--out", out, *(["--quick"] if quick else [])]
+        return native(cases, QUICK if quick else FULL)
+    out = OUT / "round-web.json"
+    out.unlink(missing_ok=True)
+    asked = {"cases": cases, "options": QUICK if quick else FULL, "checked": CHECKED, "files": files(),
+             "sides": [str(OUT / side / BUILT["web"]) for side in SIDES], "out": str(out)}
+    subprocess.run(["node", str(BENCH / "run.mjs")], input=json.dumps(asked), text=True, check=True)
+    return json.loads(out.read_text())
+
+
+def files() -> dict[str, str]:
+    """Every file `files.json` lists: its name to the cases, and where it is."""
+    out = {}
+    for name, path in json.loads((BENCH / "files.json").read_text()).items():
+        whole = INTEGRA / path
+        for file in [whole] if whole.is_file() else sorted(f for f in whole.rglob("*") if f.is_file()):
+            out["/".join(p for p in (name, *file.relative_to(whole).parts) if p)] = str(file)
+    return out
+
+
+class Library:
+    """One side: the functions `bench/abi.blood` exports. Text and bytes go as a place and a length."""
+
+    def __init__(self, path: Path):
+        lib = ctypes.CDLL(str(path))
+        number, text = ctypes.c_uint64, [ctypes.c_char_p, ctypes.c_size_t]
+        kinds = {"files": ([], number), "give": ([number, *text, *text], None), "open": ([number, *text, *text], number),
+                 "prepare": ([number, ctypes.c_uint32], None), "run": ([number, ctypes.c_uint32], ctypes.c_double),
+                 "state": ([number], number), "close": ([number], None)}
+        for name, (takes, gives) in kinds.items():
+            function = getattr(lib, f"bench_{name}")
+            function.argtypes, function.restype = takes, gives
+            setattr(self, name, function)
+        self.given = self.files()
+        for name, path in files().items():
+            name, data = name.encode(), Path(path).read_bytes()
+            self.give(self.given, name, len(name), data, len(data))
+
+    def time(self, work: int, runs: int) -> int:
+        """Nanoseconds."""
+        self.prepare(work, runs)
+        began = time.perf_counter_ns()
+        self.run(work, runs)
+        return time.perf_counter_ns() - began
+
+
+LIBRARIES: list[Library] = []
+
+
+def native(cases: list[dict], options: dict) -> list[dict]:
+    if not LIBRARIES:
+        LIBRARIES.extend(Library(OUT / side / BUILT["native"]) for side in SIDES)
+    out = []
     for case in cases:
-        command += ["--case", case]
-    lane = ["quiet", "--"] if shutil.which("quiet") and not quick else []
-    # It fails when a case does, which its result says too.
-    subprocess.run([*lane, *map(str, command)], check=False)
-    if not out.exists():
-        sys.exit(f"the {kind} host wrote no result")
-    return json.loads(out.read_text())["cases"]
+        try:
+            one = measured(case, LIBRARIES, options)
+            print(f"{case['id']:32}base {duration(one['base']['best_ns']):>10}  now {duration(one['now']['best_ns']):>10}", file=sys.stderr)
+        except ValueError as error:
+            one = {"id": case["id"], "error": str(error)}
+            print(f"{case['id']:32}{error}", file=sys.stderr)
+        out.append(one)
+    return out
+
+
+def measured(case: dict, sides: list[Library], options: dict) -> dict:
+    """Both sides of a case: the same work, checked, then samples taken in turn, first one side then the other first,
+    so that whatever else the machine does meets both. `bench/run.mjs` does the same in WebAssembly."""
+    id, params = case["id"].encode(), json.dumps(case["params"]).encode()
+    works = [side.open(side.given, id, len(id), params, len(params)) for side in sides]
+    if 0 in works:
+        raise ValueError(f"{SIDES[works.index(0)]} has no such case, or could not open it")
+    for turn in range(CHECKED):
+        checks = []
+        for side, work in zip(sides, works):
+            side.prepare(work, 1)
+            checks.append(side.run(work, 1))
+        if struct.pack("d", checks[0]) != struct.pack("d", checks[1]):
+            raise ValueError(f"run {turn}: checks {checks[1]} where the base has {checks[0]}")
+    states = [side.state(work) for side, work in zip(sides, works)]
+    if states[0] != states[1]:
+        raise ValueError(f"leaves {states[1]:016x} where the base leaves {states[0]:016x}")
+    runs = []
+    for side, work in zip(sides, works):
+        spent = done = 0
+        while done < 2 or spent < options["warmup_ms"] * 1e6:
+            more = min(max(done, 1), 1000)
+            spent += side.time(work, more)
+            done += more
+        runs.append(max(1, math.ceil(options["sample_ms"] * 1e6 * done / spent)))
+    samples: list[list[float]] = [[], []]
+    began = time.monotonic()
+    for turn in range(options["samples"]):
+        if turn >= options["fewest"] and (time.monotonic() - began) * 1e3 > options["most_ms"]:
+            break
+        for i in (turn % 2, 1 - turn % 2):
+            samples[i].append(sides[i].time(works[i], runs[i]) / runs[i])
+    for side, work in zip(sides, works):
+        side.close(work)
+    return {"id": case["id"], **{name: {"best_ns": min(s), "median_ns": statistics.median(s)} for name, s in zip(SIDES, samples)}}
 
 
 def merged(rounds: list[dict]) -> dict:
     """Every round of a case as one: the best of the bests, the middle of the medians."""
     if wrong := next((r for r in rounds if "error" in r), None):
-        return {"rounds": rounds, "error": wrong["error"]}
-    sides = {}
-    for side in ("rust", "blood"):
-        medians = sorted(r[side]["median_ns"] for r in rounds)
-        sides[side] = {"best_ns": min(r[side]["best_ns"] for r in rounds), "median_ns": medians[len(medians) // 2]}
-    return {
-        "rounds": rounds,
-        **sides,
-        "ratio": sides["blood"]["best_ns"] / sides["rust"]["best_ns"],
-        "ratio_of_medians": sides["blood"]["median_ns"] / sides["rust"]["median_ns"],
-    }
-
-
-def shown(id: str, of: dict[str, dict], algorithms: dict) -> dict:
-    first = next(iter(of.values()))["rounds"][0]
-    about = {k: first[k] for k in ("title", "params", "checks", "state") if k in first}
-    if word := word_on(algorithms, id):
-        about |= {"same_algorithm": {kind: is_same(word, kind) for kind in of}, "why": word["why"]}
-    return {"id": id, **about, **{kind: {k: v for k, v in one.items() if k != "rounds"} for kind, one in of.items()}}
-
-
-def word_on(algorithms: dict, id: str) -> dict | None:
-    return next((word for name, word in algorithms["cases"].items() if fnmatchcase(id, name)), None)
-
-
-def is_same(word: dict, kind: str) -> bool:
-    return word["same"][kind] if isinstance(word["same"], dict) else word["same"]
-
-
-def summary(results: dict, algorithms: dict, kind: str) -> dict:
-    """The ratios of the cases of one algorithm, of those the port changed, and of all."""
-    ratios = {id: of[kind]["ratio"] for id, of in results.items() if "ratio" in of.get(kind, {}) and word_on(algorithms, id)}
-    same = {id: ratio for id, ratio in ratios.items() if is_same(word_on(algorithms, id), kind)}
-    changed = {id: ratio for id, ratio in ratios.items() if id not in same}
-    return {"same_algorithm": summed(same), "changed_by_the_port": summed(changed), "all": summed(ratios)}
+        return {"error": wrong["error"]}
+    sides = {side: {"best_ns": min(r[side]["best_ns"] for r in rounds), "median_ns": statistics.median(r[side]["median_ns"] for r in rounds)}
+             for side in SIDES}
+    return {**sides, "ratio": sides["now"]["best_ns"] / sides["base"]["best_ns"]}
 
 
 def summed(ratios: dict[str, float]) -> dict:
@@ -220,69 +249,21 @@ def summed(ratios: dict[str, float]) -> dict:
     ordered = sorted(ratios, key=ratios.__getitem__)
     return {
         "cases": len(ratios),
-        "geometric_mean": round(math.exp(statistics.fmean(math.log(r) for r in ratios.values())), 3),
+        "geometric_mean": round(statistics.geometric_mean(ratios.values()), 3),
         "median": round(statistics.median(ratios.values()), 3),
-        "as_fast_or_faster": sum(r <= 1 for r in ratios.values()),
-        "within_1.3": sum(r <= 1.3 for r in ratios.values()),
-        "fastest": {id: round(ratios[id], 2) for id in ordered[:3]},
-        "slowest": {id: round(ratios[id], 2) for id in ordered[:-4:-1]},
+        "faster": {id: round(ratios[id], 2) for id in ordered[:3]},
+        "slower": {id: round(ratios[id], 2) for id in ordered[:-4:-1]},
     }
 
 
-def said_of(sums: dict) -> str:
-    if not sums["cases"]:
-        return "no cases"
-    return (
-        f"{sums['cases']} cases, geometric mean {sums['geometric_mean']:.2f}, median {sums['median']:.2f}, "
-        f"{sums['as_fast_or_faster']} as fast or faster, {sums['within_1.3']} within 1.3"
-    )
-
-
-def allowed(guards: dict, id: str, kind: str) -> float | None:
-    return guards["cases"].get(id, {}).get(kind)
-
-
-def is_over(guards: dict, id: str, kind: str, one: dict) -> bool:
-    limit = allowed(guards, id, kind)
-    return "ratio" in one and limit is not None and one["ratio"] > limit
-
-
-def judged(results: dict, guards: dict, algorithms: dict, quick: bool) -> int:
-    wrong = [f"{id} ({kind}): {one['error']}" for id, of in results.items() for kind, one in of.items() if "error" in one]
-    wrong += [f"{id}: bench/algorithms.json does not say whether both sides do it the same way" for id in results if not word_on(algorithms, id)]
-    if not quick:
-        for id, of in results.items():
-            for kind, one in of.items():
-                if is_over(guards, id, kind, one):
-                    wrong.append(f"{id} ({kind}): {one['ratio']:.2f} times the Rust's time, {allowed(guards, id, kind)} allowed")
-                elif "ratio" in one and allowed(guards, id, kind) is None:
-                    wrong.append(f"{id} ({kind}): no guard (`--ratchet` writes one)")
-    for line in wrong:
-        print(line, file=sys.stderr)
-    return 1 if wrong else 0
-
-
-def ratchet(guards: dict, results: dict) -> None:
-    for id, of in results.items():
-        for kind, one in of.items():
-            if "ratio" not in one:
-                continue
-            now, was = round(max(one["ratio"], one["ratio_of_medians"]) * SLACK, 2), allowed(guards, id, kind)
-            if was is None or now < was:
-                guards["cases"].setdefault(id, {})[kind] = now
-    lines = [f"    {json.dumps(id)}: {json.dumps(guards['cases'][id], ensure_ascii=False)}" for id in sorted(guards["cases"])]
-    GUARDS.write_text(f'{{\n  "note": {json.dumps(guards["note"], ensure_ascii=False)},\n  "cases": {{\n' + ",\n".join(lines) + "\n  }\n}\n")
-
-
-def table(results: dict, kinds: list[str], algorithms: dict) -> str:
-    rows = [["case", *(f"{kind} {what}" for kind in kinds for what in ("Rust", "Blood", "ratio")), "algorithm"]]
+def table(results: dict, kinds: list[str], base: str) -> str:
+    rows = [["case", *(f"{kind} {what}" for kind in kinds for what in (base, "now", "ratio"))]]
     for id, of in results.items():
         row = [id]
         for kind in kinds:
-            one = of.get(kind, {})
-            row += [duration(one["rust"]["best_ns"]), duration(one["blood"]["best_ns"]), f"{one['ratio']:.2f}"] if "ratio" in one else ["-", "-", "wrong"]
-        word = word_on(algorithms, id)
-        rows.append([*row, "same" if word and all(is_same(word, k) for k in kinds) else "changed" if word else "?"])
+            one = of[kind]
+            row += [duration(one["base"]["best_ns"]), duration(one["now"]["best_ns"]), f"{one['ratio']:.2f}"] if "ratio" in one else ["-", "-", "wrong"]
+        rows.append(row)
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     line = lambda row: "| " + " | ".join(c.ljust(w) if i == 0 else c.rjust(w) for i, (c, w) in enumerate(zip(row, widths))) + " |"
     rule = "|" + "|".join("-" * (w + 2) if i == 0 else "-" * (w + 1) + ":" for i, w in enumerate(widths)) + "|"

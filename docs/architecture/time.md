@@ -4,7 +4,7 @@ How a world goes back to a moment of itself while its tick only goes forward, an
 
 ## Turning back time
 
-A game can send its world back to a moment of itself: `World::rewind(snapshot, keep)` restores a
+A game can send its world back to a moment of itself: `World.rewind(snapshot, keep)` restores a
 snapshot the world took earlier, but keeps its clock (the tick stays where it is, so ticks only
 go forward for inputs, recordings and drivers, and the id counter never goes back, so no id ever
 means two things) and keeps as they are now the entities `keep` picks. It is a pure function of
@@ -15,11 +15,11 @@ Shinobi Society's Izanagi (a skill that sends the world back a few seconds) is b
 ```text
 use (skills, tick U) ─► Rewind entity ─► end of tick U: snapshot_without (all but its own entities)
                                           └► Echo entities, 1 KB each: the moment, in the world
-U + after_ticks ─► World::rewind(moment, keep: players who arrived since, residents, the Rewind)
+U + after_ticks ─► World.rewind(moment, keep: players who arrived since, residents, the Rewind)
                    ─► who left leaves again · chakra, dev switches and the definition tables as
                       they were just before · ticks stamped on what came back moved on · progress
                       reported as the record
-then rewind_ticks ─► the map stands still (time::still: every system but membership, speech,
+then rewind_ticks ─► the map stands still (time.still: every system but membership, speech,
                      time and rewind returns at once) ─► the Rewind goes
 ```
 
@@ -29,7 +29,7 @@ then rewind_ticks ─► the map stands still (time::still: every system but mem
   never carry the echoes; everyone is sent the `Rewind` itself (a few bytes: when, how long).
 - **Clients cannot go back themselves** (they are never sent the moment): their prediction stands
   still with everyone when the time comes, and the server's next state brings the moment, which
-  `Game::disturbance` counts as a hit, not a misprediction.
+  `ig.kernel.Play.disturbance` counts as a hit, not a misprediction.
 - **What is shown is an illusion, not a playback.** The browser
   keeps no states for it: the look is a function of the `Rewind` it is sent and how far through
   its next tick the frame is, laid over the picture by the renderer's generic `Engulf` (a tint

@@ -21,6 +21,10 @@ web/build.sh audio "$out/www/mixer.wasm"
 webgl/build.sh "$out/www/webgl"
 cp demo/www/* web/{page,browser,speaker}.js "$out/www/"
 cp gpu/web.js "$out/www/gpu/"
+# Beside each module, what the server sends a browser that takes it: `<file>.br`.
+node -e 'const { readFileSync: read, writeFileSync: write } = require("fs")
+for (const file of process.argv.slice(1)) write(`${file}.br`, require("zlib").brotliCompressSync(read(file)))' \
+    "$out"/www/{client,mixer,webgl/webgl}.wasm
 
 # ---- The data: the demo's own, and what it borrows ----
 look=$out/data/look

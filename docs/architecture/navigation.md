@@ -1,19 +1,19 @@
 # Navigation and sight
 
-`integra-navigation` and `integra_spatial::sight`: where an agent can go, how it gets there, and what it can see.
+`ig.navigation` and `blood/spatial/sight.blood`: where an agent can go, how it gets there, and what it can see.
 
 Where an agent can go, how it gets there, and what it can see are engine questions with game
-answers: `integra-navigation` finds ways over a world's solids and ground, `integra_spatial::sight`
+answers: `ig.navigation` finds ways over a world's solids and ground, `blood/spatial/sight.blood`
 draws lines of sight through them, and the game says what its walkers are, what hides, and who
 is told what. Shinobi Society is the example throughout.
 
 ```text
-Solids (hulls) + ground (heightfield, matter, water, trunks, barriers) ─► navigation::Source (game: world::navigation::Terrain)
+Solids (hulls) + ground (heightfield, matter, water, trunks, barriers) ─► navigation.Source (game: world.navigation.Terrain)
   └► Tile: columns 0.25 m across, each column's floors (the tops of its runs of solid, with the room over each)
        └► Layer per Profile: clearance · walk / drop / climb between neighbours · jumps across gaps · entrances (HPA*)
             └► Query: path (A* over entrances → refined in tiles → pulled straight) · raycast · nearest · floor · flow
-                 └► Route (Pod state: next corners, goal, when planned) · Budget (entrances a tick) · steer::avoid
-Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::sightlines) ─► sees · sees_ahead · clear · open
+                 └► Route (Pod state: next corners, goal, when planned) · Budget (entrances a tick) · Crowd.avoid
+Solids + ground + cover + veils ─► ss.visibility.sight.Sightlines (game: visibility.sight.sightlines) ─► sees · sees_ahead · clear · open
 ```
 
 - **A layered grid, not a navmesh.** This world is axis-aligned boxes and quarter turns (a town's
@@ -46,12 +46,12 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
   no climber (a heightfield has no cracks).
 - **Berth.** A grid rounds: a gap up to a column and a bit narrower than a body is let through, and
   one it only just fits is a poor way to lead anybody by. A profile may ask for more room than its
-  body needs (`Profile::berth`): between two walls closer than that (a *squeeze*: no more room a
+  body needs (`Profile.berth`): between two walls closer than that (a *squeeze*: no more room a
   step aside; beside one wall is none) every column costs as much as twenty metres of open ground,
   so it is gone through only where there is hardly another way, and no straight line, pulled or
   asked for (`raycast`), cuts through one the way went round. It costs nothing to a profile without
   one (Shinobi Society's monsters and bots); its guide leads with one.
-- **Barriers.** A run of the ground whose surface is `surface::BARRIER` (a wall of force: the
+- **Barriers.** A run of the ground whose surface is `ig.navigation.BARRIER` (a wall of force: the
   game's seals, `hazards`, from the ground they stand on to their top) is a wall to every profile,
   however low it is: its top is no floor, nobody climbs it, and no straight line is walked through
   it, so every way goes round it. The game's hazards are its level's and never move, so the map's
@@ -72,22 +72,22 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
   outwards from it over every floor (`Flow`); no game walker asks one yet (a pack's members
   share no goal: one closes in while the rest circle, each to its own place on the ring, so each
   plans its own way). For a place a whole map away there are far too many floors (some 700,000 on
-  the Walled Pass, half a second to a second each): a **beacon** (`Beacon`, `Query::beacon`)
+  the Walled Pass, half a second to a second each): a **beacon** (`Beacon`, `Mesh.beacon`)
   is the same Dijkstra over the entrances only (a few thousand: some 5 ms, the ways into each
-  entrance inside its tile found once per tile and kept with it, `Layer::back`), and the
-  floors of a tile are worked out the first time an agent there asks its way (`Query::lead`: a
+  entrance inside its tile found once per tile and kept with it, `Layer.back`), and the
+  floors of a tile are worked out the first time an agent there asks its way (`Query.lead`: a
   Dijkstra over the tile into its entrances that leave it, each costing what is left from it, kept
   with the beacon), so reading a way off it is following pointers and pulling the cells straight.
   Shinobi Society makes one per camp and shrine of a battlefield as the field loads (with the
-  ways out of every entrance its bots' searches after an opponent ask for: `Query::ready`; some
+  ways out of every entrance its bots' searches after an opponent ask for: `Mesh.ready`; some
   three seconds cold, once a process) and keeps them by the navigation's epoch; when the epoch changes, the last one is kept if every tile it
-  read is the same tile still (`Query::holds`: a structure damaged far from anything it reads),
+  read is the same tile still (`Mesh.holds`: a structure damaged far from anything it reads),
   else it is made again the first time a bot plans its way there. A mesh keeps up to 1,536 tiles
   and 2,048 layers: a battlefield's beacons read all of its some 900 tiles. Pulling a way
   straight gallops along it (one, two, four cells on, then halving back) rather than walking the
   line to every cell in turn. Agents keep out of each other's way by optimal reciprocal
-  collision avoidance (`steer::avoid`, below): a monster turns aside so from the monsters within a couple of metres of it
-  and as high, as they began the tick (the game's `Scene::steer`, its neighbours looked up in a
+  collision avoidance (`Crowd.avoid`, below): a monster turns aside so from the monsters within a couple of metres of it
+  and as high, as they began the tick (the game's `Scene.steer`, its neighbours looked up in a
   band of the map sorted west to east), whether it heads along its way or circles its quarry; a
   client stepping the same world turns each the same way.
 - **How they keep out of it** (ORCA: van den Berg, Guy, Lin and Manocha 2011). Each neighbour an
@@ -100,10 +100,10 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
   nearly so, and in the crush of a doorway they press into each other by up to a third of their
   widths; the fixed fan of sampled velocities used before let them walk through each other. The price
   is time: a doorway used from both sides takes three times as long, and fewer of a crowd reach one
-  quarry at once (`bench/optimizations/polish-simulation.md` has the measurements).
-- **Sight** (`integra_spatial::sight`). Solids (exact hulls, past a sliver at either end), the
+  quarry at once.
+- **Sight** (`blood/spatial/sight.blood`). Solids (exact hulls, past a sliver at either end), the
   ground (a heightfield marched, dug-out ground hiding nothing, matter shaped over it), cover
   (trunks' cores) and veils (smoke, only so deep), cheapest first; a box is seen at its centre,
   top or bottom, and `sees_ahead` sees what is about to round a corner. Asked once a tick by
-  whoever asks the same lines again (`Sightlines::remembering`: the monsters). Who sees together,
+  whoever asks the same lines again (`ss.visibility.sight.remembering`: the monsters). Who sees together,
   stealth, warps and redaction stay in `visibility`.

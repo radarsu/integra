@@ -21,7 +21,7 @@ about 4 s (12 s on a machine busy with builds).
 2. **Say what the rules cannot know**, in a JSON file kept as the game's data (`--rules`): which
    guides warn of harm, and what else differs from the defaults.
 
-       { "danger": ["warnings::ring"], "wide": [80, 95] }
+       { "danger": ["ig.review"], "wide": [80, 95] }
 
 3. **Run it** after a capture, and hold it against the one before the change:
 
@@ -122,13 +122,13 @@ nothing of motion being good, of timing or of sound.
 reach and never under 3 % while it attacks, a camera that does not look down more than 50 degrees at a
 foe on your level, a view of 60 to 70 degrees, one kind of mark at a time and two at most, no frame
 over 33 ms. A pair in the rules is where a fault begins and where it is as bad as it gets. All of them
-are `integra_review::Rules` (`crates/review/src/rules.rs`), each documented there; the file gives only
+are `ig.review.Rules` (`blood/review/rules.blood`), each documented there; the file gives only
 what differs.
 
 ## Making another code
 
-A code is a row of `CODES` in `crates/review/src/judge.rs` (its title, its advice, how much it
+A code is a row of `CODES` in `blood/review/judge.blood` (its title, its advice, how much it
 matters, how much of a take having it is as bad as can be, the shortest stretch that counts), a
-measure of a picture in `look.rs` if there is none yet, a threshold in `rules.rs`, and a call of
-`v.mark` with how far past the line a picture is. `crates/review/tests/takes.rs` paints takes with one
-fault each: a new code has one there, and `a_calm_walk_has_nothing_wrong_with_it` has to stay true.
+measure of a picture in `look.blood` if there is none yet, a threshold in `rules.blood`, and a call of
+`v.mark` with how far past the line a picture is. `blood/review/takes_tests.blood` paints takes with one
+fault each: a new code has one there, and `a calm walk has nothing wrong with it` has to stay true.

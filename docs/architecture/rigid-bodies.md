@@ -1,17 +1,17 @@
 # Rigid bodies
 
-Solids that fall, turn, tip over, slide, stack and come to rest (`integra_physics::rigid`), the same to the bit on the server and in every browser.
+Solids that fall, turn, tip over, slide, stack and come to rest (`blood/physics/rigid.blood`), the same to the bit on the server and in every browser.
 
 ```text
 Hull ─► Form (its solid about the middle of its mass, how heavy, how hard to turn; worked out once)
                                        │
-Rigid (where, how turned, how fast; plain state) ─► Rigids::step(bodies, Around, Settings) ─► Rigid, Grips, Struck
+Rigid (where, how turned, how fast; plain state) ─► Rigids.step(bodies, Around, Settings) ─► Rigid, Grips, Struck
 Grips (what its contacts pushed; plain state)          ▲
                          Around: the hulls near a box, how far a point is above the ground
 ```
 
-- **A body is a hull with a mass.** Whatever `integra_spatial::Hull` can be (a box, a wedge, a
-  beam, an eight-sided drum) a body can be: `Form::of` weighs it evenly, `Form::weighed` takes the
+- **A body is a hull with a mass.** Whatever `ig.spatial.Hull` can be (a box, a wedge, a
+  beam, an eight-sided drum) a body can be: `Form.of` weighs it evenly, `Form.weighed` takes the
   middle of its mass and how it is spread from whoever knows better (a mass of voxels). A game
   keeps a body's `Rigid` in a component of its own; `Rigids` is scratch and holds no state.
 - **Contacts once a tick, out to as far as a body can come.** Two solids are held apart along the
@@ -27,8 +27,8 @@ Grips (what its contacts pushed; plain state)          ▲
   kept in the world or, where bodies never stack, left out always.
 - **Asleep, a body costs nothing**: neither moved nor written, so nothing is sent for it. What
   strikes it wakes it; what else changes under it (dug ground, a wall gone, a body taken away) is
-  told with `rigid::wake`, an event the game already has, never a poll.
-- **Blows are told, not guessed** (`Body::struck`): where a body was struck hardest this tick, how
+  told with `Rigid.wake`, an event the game already has, never a poll.
+- **Blows are told, not guessed** (`Body.struck`): where a body was struck hardest this tick, how
   fast and by what, for a game to break it or whoever is there.
 - **No allocation once grown**, no clock, no hash order, `sqrt` the only function called.
 
@@ -46,13 +46,13 @@ boxes 0.3 to 1 m thrown on each other, all touching):
 | Allocates | every tick | not once grown |
 
 The heap here is allowed to sink a little deeper where a light box carries many times its weight.
-`cargo bench -p integra-physics --bench rigid` times it. What it buys: each push is worked out from rows prepared once
+`blood bench blood/physics` times it. What it buys: each push is worked out from rows prepared once
 a tick rather than from crossed arms every small step, and whole groups come to rest because
 nothing keeps a pile awake by waking and stirring its neighbours in the same tick.
 
 ## In a game
 
-Shinobi Society's falling masses (`world::collapse`) are such bodies: ground a dig cut loose drops,
+Shinobi Society's falling masses (`world.collapse`) are such bodies: ground a dig cut loose drops,
 turns and tips over what it comes down on, and a pillar cut at its foot topples towards its cut and
 breaks along its whole length. Clients predict them with the same code and draw them turned.
 
@@ -63,4 +63,4 @@ breaks along its whole length. Clients predict them with the same code and draw 
 - **Round solids** roll on their flats (an eight-sided drum does); there is no rolling resistance.
 - **Characters** neither carry nor are carried: `move_character` stays apart, and bodies pass
   through walkers unless the game makes a blow of it.
-- Props in Shinobi Society are still upright boxes (`integra_physics::move_prop`).
+- Props in Shinobi Society are still upright boxes (`ig.physics.move_prop`).
