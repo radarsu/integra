@@ -188,6 +188,7 @@ browser client adds its presentation. [ARCHITECTURE.md](ARCHITECTURE.md) is the 
 | Tools | [`cli`](crates/cli) | Headless tools for agents and humans: simulate, replay, inspect, trace, fork, test netcode, bake and render. JSON in, JSON out. |
 | | [`assets`](crates/assets) | Offline baking: model assets, FLAC recordings, precompressed web roots. |
 | | [`review`](crates/review) | A scene reviewed without anybody looking: the faults a player would complain of in one that was played and drawn, when, how badly and what to do. |
+| | [`craft`](crates/craft) | Man-made things as recipes: shapes and layered surfaces by expression, traced and baked into a model (`integra-craft`). |
 | | [`toy`](crates/toy) | The smallest complete integra game, with a data directory of its own: the game the engine's tests play. |
 | | [`stamp`](crates/stamp) | Stamps a program with the git commit it was built from. |
 | | [`unify`](crates/unify) | Pins third-party features so each crate compiles once per checkout. |
@@ -311,7 +312,7 @@ under [docs/architecture/](docs/architecture/):
 | [Messages and time](docs/architecture/messages-and-time.md) | | [Props](docs/architecture/props.md) | [Tags](docs/architecture/tags.md) |
 | [A fleet of servers](docs/architecture/fleet.md) | | [Detail meshes](docs/architecture/detail-meshes.md) | [Marks](docs/architecture/marks.md) |
 | [Trust](docs/architecture/trust.md) | | [Reactions](docs/architecture/reactions.md) | [Trails](docs/architecture/trails.md) |
-| [Operator tools](docs/architecture/operator-tools.md) | | [Models](docs/architecture/models.md) | [Duel camera](docs/architecture/duel-camera.md) |
+| [Operator tools](docs/architecture/operator-tools.md) | | [Models](docs/architecture/models.md), [crafts](docs/architecture/crafts.md) | [Duel camera](docs/architecture/duel-camera.md) |
 | [Durable partitions](docs/architecture/durable-partitions.md) | | [UI](docs/architecture/ui.md) | |
 | [Time](docs/architecture/time.md) | | [Effects](docs/architecture/effects.md) | |
 | [Weather](docs/architecture/weather.md) | | [Surfaces](docs/architecture/surfaces.md) | [Review](docs/architecture/review.md) |

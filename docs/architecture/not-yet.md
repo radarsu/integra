@@ -77,10 +77,10 @@ What the engine leaves out on purpose for now, and what each would take.
   already). What code a build holds is not loaded by need: one WebAssembly module, the same rules
   as the server's (a client built without a mechanism has another schema and is refused), and a
   mechanism nobody uses costs no time (`Guard`), only its download, once per build.
-- **ASTC made on arrival:** a client whose GPU takes BC7 compresses the RGBA8 maps it is sent
-  itself (`integra_model::encode`), so what is small on the wire is small on the GPU too. A phone's
-  takes ASTC alone, which has no encoder there: it is sent packed ASTC (a look, a monster, a scan) or
-  draws RGBA8 at a smaller tier (a prop).
+- **ASTC made on arrival, on a phone:** a client compresses the RGBA8 maps it is sent in the block format
+  its GPU takes, a phone's ASTC as a desktop's BC7 (`integra_model::encode`, [*Loading*](loading.md)). The
+  blocks are proven against Arm's decoder and Mesa's; how long a real phone's worker takes over them has
+  not been measured.
 - **Native client:** the renderer already builds natively and picks its tier from the adapter; it
   needs a winit shell beside a game's browser client (the frame logic of Shinobi Society's client
   lifted out of the browser shell first), then the `Ultra` tier ([*Rendering tiers*](rendering-tiers.md)).

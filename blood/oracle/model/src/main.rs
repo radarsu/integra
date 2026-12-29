@@ -14,7 +14,7 @@ mod codecs;
 mod forms;
 mod maths;
 
-use integra_model::{cloth, hair, math, pose, recipe, texture};
+use integra_model::{cloth, hair, math, pose, recipe, texture, tiers::BlockFormat};
 
 mod bake {
     pub use integra_model::bake::*;
@@ -43,7 +43,7 @@ mod surface;
 #[path = "../../../../crates/model/src/weights.rs"]
 mod weights;
 
-const PARTS: [(&str, fn() -> u64); 22] = [
+const PARTS: [(&str, fn() -> u64); 23] = [
     ("math", maths::hash),
     ("deflate", codecs::deflate),
     ("png", codecs::png),
@@ -59,7 +59,8 @@ const PARTS: [(&str, fn() -> u64); 22] = [
     ("grained", forms::grained),
     ("deformed", forms::deformed),
     ("mips", forms::mips),
-    ("blocks", forms::blocks),
+    ("blocks", || forms::blocks(BlockFormat::Bc7)),
+    ("blocks_astc", || forms::blocks(BlockFormat::Astc4x4)),
     ("levels", forms::levels),
     ("decals", codecs::decals),
     ("asset", assets::hash),

@@ -41,7 +41,7 @@ Later   may be needed in this visit    fetched into the browser's cache only: on
   `bake` taps), so a replay takes each where the browser did.
 - **Off the page's thread.** A look's costly part (decoding its asset and its maps, growing its
   strands: `assets::unpack`; block-compressed maps arrive with their mip chains, and RGBA8 ones are
-  compressed there where the GPU takes BC7, else get their chains on the GPU at upload) runs on the model workers (`assets::looks`, the
+  compressed there where the GPU takes blocks, else get their chains on the GPU at upload) runs on the model workers (`assets::looks`, the
   `look` kind of work: the worker fetches the look's file itself, so its bytes never cross the
   page). A worker posts the parts back as transferables; the page copies them in and uploads them
   (tens of milliseconds, inside the frame budget). Workers idle for 8 s are let go, giving back
@@ -103,10 +103,14 @@ Later   may be needed in this visit    fetched into the browser's cache only: on
   renderer keeps for a lost device, but up to eight times its JPEG and PNG to download (a prop's 512
   texels most of all, a skinned monster's least). So a library of many small models is packed in
   RGBA8 alone (`integra model pack --as-written`, `assets::Want::uncompressed`), and on a connection
-  that saves data every look comes so (`Want::lean`); the worker that unpacks one compresses its maps
-  (`integra_model::encode`: BC7's mode 6, BC5 for the normals) where the renderer takes BC7. That is
-  0.2 s of a worker for three maps of 1024 texels and under 1 s for 2048 (a desktop's core), within
-  5 dB of the native encoder's colour and with its normals.
+  that saves data every look comes so (`Want::lean`); the worker that unpacks one compresses its maps in
+  the block format the renderer takes (`Want::made`, `integra_model::encode`), so a phone's GPU holds
+  blocks as a desktop's does and gets the same tiers. Colour and occlusion-roughness-metalness go as one line
+  through each block (BC7's mode 6; ASTC of one part), a normal's x and y each on its own (BC5; ASTC's two
+  planes, or one line where that is nearer). That is 0.2 s of a worker for three maps of 1024 texels in
+  either format (a desktop's core, native; twice that as WebAssembly) and four times it for 2048. Of real
+  props' maps it leaves colour 2 to 3 dB behind the native encoders and the rest 3, normals as BC5 has them
+  or, in ASTC, a quarter of a degree further off.
 - **Looks sharpened by need.** A character's look comes at its smallest tier, its **tail**, held
   for as long as the look is (a figure's 268 to 328 texels, a hair's 512: a third of a megabyte to
   half of one in BC7), so a crowd costs a crowd of tails. Its finer tiers are held by need, within

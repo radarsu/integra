@@ -9,8 +9,9 @@
 //! directions, which turns fine relief into 4×4 facets under a highlight (half as far off again:
 //! this module's test). ASTC, its other two channels constant, keeps them as well as it did three.
 //!
-//! A client compresses the RGBA8 maps it is sent itself (`integra_model::encode`, BC7's mode 6 and BC5
-//! in Rust: of real props' maps within 5 dB of these encoders' colour, and the same normals).
+//! A client compresses the RGBA8 maps it is sent itself, in either format (`integra_model::encode`, in
+//! Rust: of real props' maps within 4 dB of these encoders, and their normals within a quarter of a
+//! degree, in BC5 the same).
 //!
 //! Decoding (for checking what a format loses: [`lost`]) uses astcenc for ASTC and
 //! `texture2ddecoder` for the BC formats.
@@ -273,47 +274,134 @@ mod tests {
         }
     }
 
+    /// A map of what `at` says of each texel, 0..1.
+    fn texels(side: u32, at: impl Fn(f64, f64) -> [f64; 4]) -> Vec<u8> {
+        let all = (0..side * side).map(|i| at(f64::from(i % side), f64::from(i / side)));
+        all.flat_map(|t| t.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect()
+    }
+
     /// Maps as a client is sent them: a grained colour with a hard edge, a relief, and occlusion,
     /// roughness and metalness that vary apart.
-    #[test]
-    fn what_a_client_compresses_itself_is_near_what_a_pack_holds() {
-        let side = 128u32;
-        let texel = |f: fn(f64, f64) -> [f64; 4]| -> Vec<u8> {
-            let at = (0..side * side).map(|i| f(f64::from(i % side), f64::from(i / side)));
-            at.flat_map(|t| t.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect()
-        };
-        let maps = Textures {
+    fn sent(side: u32) -> Textures {
+        Textures {
             width: side,
             height: side,
-            base_color: texel(|x, y| {
+            base_color: texels(side, |x, y| {
                 let grain = (x * 0.9 + (y * 0.13).sin() * 4.0).sin() * 0.06;
                 let paint = if x + y * 0.4 > 90.0 { [0.62, 0.16, 0.12] } else { [0.34, 0.27, 0.2] };
                 [paint[0] + grain, paint[1] + grain * 0.8, paint[2] + grain * 0.6, 1.0]
             }),
             normal: weave(side),
-            orm: texel(|x, y| [0.8 + (x * 0.11).sin() * 0.2, 0.6 + (y * 0.23).cos() * 0.25, 0.0, 0.0]),
-        };
-        let mine = integra_model::encode::compress(maps.clone()).unwrap();
-        assert!(mine.valid(), "a whole chain, as the renderer takes it");
-        let packed = compress(&maps, BlockFormat::Bc7).unwrap();
-        let (mine, packed) = (lost(&maps, &mine).unwrap(), lost(&maps, &packed).unwrap());
-        let both = format!("{mine:?} against {packed:?}");
-        assert!(mine.color > 36.0 && mine.orm > 33.0, "{both}");
-        assert!(mine.normal < packed.normal * 1.05, "{both}");
-        // Blocks of one colour are that colour.
-        let one = |rgba: [u8; 4]| rgba.repeat((side * side) as usize);
-        let flat = Textures {
-            base_color: one([200, 101, 50, 255]),
-            normal: one([128, 128, 255, 255]),
-            orm: one([255, 128, 0, 0]),
-            ..maps
-        };
-        let kept = decode(&integra_model::encode::compress(flat.clone()).unwrap()).unwrap();
-        for (was, is) in flat.base_color.iter().chain(&flat.orm).zip(kept.base_color.iter().chain(&kept.orm)) {
-            assert!(was.abs_diff(*is) <= 1, "{was} held as {is}");
+            orm: texels(side, |x, y| [0.8 + (x * 0.11).sin() * 0.2, 0.6 + (y * 0.23).cos() * 0.25, 0.0, 0.0]),
         }
-        // What is not whole blocks is given back.
-        let odd = Textures { width: 6, height: 2, base_color: vec![0; 48], normal: vec![0; 48], orm: vec![0; 48] };
-        assert!(integra_model::encode::compress(odd).is_err());
+    }
+
+    /// How far apart the furthest two bytes of `a` and `b` are.
+    fn furthest(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+    }
+
+    /// Harder than a real map, where one line a block is 1 to 4 dB behind and a normal a quarter of a
+    /// degree: here the pack's encoder has two paints apart, and what varies apart in channels of its
+    /// own.
+    #[test]
+    fn what_a_client_compresses_itself_is_near_what_a_pack_holds() {
+        let maps = sent(128);
+        for format in BlockFormat::ALL {
+            let mine = integra_model::encode::compress(maps.clone(), format).unwrap();
+            assert!(mine.valid() && mine.format == format, "a whole chain, as the renderer takes it");
+            let (mine, packed) = (lost(&maps, &mine).unwrap(), lost(&maps, &compress(&maps, format).unwrap()).unwrap());
+            let both = format!("{format:?}: {mine:?} against {packed:?}");
+            assert!(mine.color > 46.0 && mine.color > packed.color - 8.0 && mine.orm > 40.0, "{both}");
+            let turned = if format == BlockFormat::Bc7 { 0.0 } else { 0.65 };
+            assert!(mine.normal < packed.normal + turned, "{both}");
+        }
+    }
+
+    /// A swell so slight that its facets would show: ends to few levels, or few steps, would turn it.
+    #[test]
+    fn a_smooth_normal_map_stays_smooth_however_it_is_compressed() {
+        let swell = texels(128, |x, y| {
+            let (dx, dy) = ((x * 0.03).sin() * 0.2, (y * 0.023 + x * 0.01).cos() * 0.15);
+            let length = (dx * dx + dy * dy + 1.0).sqrt();
+            [dx / length * 0.5 + 0.5, dy / length * 0.5 + 0.5, 0.5 / length + 0.5, 1.0]
+        });
+        let maps = Textures { width: 128, height: 128, base_color: swell.clone(), orm: swell.clone(), normal: swell };
+        for format in BlockFormat::ALL {
+            let lost = lost(&maps, &integra_model::encode::compress(maps.clone(), format).unwrap()).unwrap();
+            assert!(lost.normal < 0.25 && lost.normal_most < 0.8, "{format:?}: {lost:?}");
+        }
+    }
+
+    /// One colour is that colour; what is clear stays as clear beside what is not; a normal's x and y
+    /// come back where the shader reads them, whichever way a block has them.
+    #[test]
+    fn flat_and_clear_blocks_come_back_as_they_were() {
+        let side = 32;
+        for format in BlockFormat::ALL {
+            let through =
+                |maps: &Textures| decode(&integra_model::encode::compress(maps.clone(), format).unwrap()).unwrap();
+            let one = |rgba: [u8; 4]| rgba.repeat((side * side) as usize);
+            for (color, normal, orm) in [
+                ([200, 101, 50, 255], [128, 128, 255, 255], [255, 128, 0, 0]),
+                ([0, 255, 3, 0], [40, 200, 180, 255], [0, 1, 254, 77]),
+            ] {
+                let flat =
+                    Textures { width: side, height: side, base_color: one(color), normal: one(normal), orm: one(orm) };
+                let kept = through(&flat);
+                assert!(furthest(&flat.base_color, &kept.base_color) <= 1, "{format:?}: {color:?}");
+                assert!(furthest(&flat.orm, &kept.orm) <= 1, "{format:?}: {orm:?}");
+                assert_eq!(kept.normal[..2], normal[..2], "{format:?}");
+            }
+            // Cut out: leaves of one green, their edges half there; opaque blocks among them.
+            let leaves = texels(side, |x, y| [0.2, 0.5, 0.1, ((x * 0.4).sin() * 3.0 + (y * 0.3).cos() * 2.0 + 0.5)]);
+            // Steep one way, then the other: x alone, y alone, both.
+            let steep = texels(side, |x, y| {
+                let lean = |on: bool, at: f64| if on { 0.5 + (at * 0.7).sin() * 0.3 } else { 0.5 };
+                [lean(y < 20.0, x), lean(y > 10.0, y), 0.9, 1.0]
+            });
+            let maps = Textures {
+                width: side,
+                height: side,
+                base_color: leaves.clone(),
+                normal: steep.clone(),
+                orm: texels(side, |x, _| [0.5, 0.5, 0.5, x / 31.0]),
+            };
+            let kept = through(&maps);
+            assert!(furthest(&maps.base_color, &kept.base_color) <= 16, "{format:?}");
+            assert!(furthest(&maps.orm, &kept.orm) <= 2, "{format:?}");
+            for (was, is) in steep.as_chunks::<4>().0.iter().zip(kept.normal.as_chunks::<4>().0) {
+                assert!(furthest(&was[..2], &is[..2]) <= 12, "{format:?}: {was:?} came back as {is:?}");
+            }
+        }
+    }
+
+    /// Sides that are no power of two run through levels of odd sizes, whose last blocks repeat their
+    /// edge; what is not whole blocks to begin with is given back.
+    #[test]
+    fn odd_sizes_keep_their_edges_or_are_given_back() {
+        let ramp = |width: u32, height: u32| -> Vec<u8> {
+            (0..width * height).map(|i| (i % width * 8 + i / width * 6) as u8).flat_map(|v| [v, v, v, 255]).collect()
+        };
+        for format in BlockFormat::ALL {
+            let map = ramp(20, 12);
+            let maps = Textures { width: 20, height: 12, base_color: map.clone(), normal: map.clone(), orm: map };
+            let chain = tiers::chain(maps.clone());
+            let blocks = integra_model::encode::compress(maps, format).unwrap();
+            assert!(blocks.valid());
+            // Each level alone, decoded as the whole blocks it is padded to: 20×12, 10×6, 5×3, 2×1, 1×1.
+            assert_eq!(chain.len(), 5);
+            for (level, maps) in chain.iter().enumerate() {
+                let (was, width, height) = tiers::padded(&maps.base_color, maps.width, maps.height);
+                let alone = |chain: &[Vec<u8>]| vec![chain[level].clone()];
+                let (base_color, normal, orm) = (alone(&blocks.base_color), alone(&blocks.normal), alone(&blocks.orm));
+                let kept = decode(&Blocks { format, width, height, base_color, normal, orm }).unwrap();
+                let off = furthest(&was, &kept.base_color);
+                assert!(off <= 6, "{format:?}, level {level}: {off} off");
+            }
+            let odd = Textures { width: 6, height: 2, base_color: vec![0; 48], normal: vec![1; 48], orm: vec![2; 48] };
+            assert_eq!(integra_model::encode::compress(odd.clone(), format).unwrap_err(), odd);
+        }
     }
 }

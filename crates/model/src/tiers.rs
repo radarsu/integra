@@ -10,8 +10,8 @@
 //! as they are stored, and roughness widened by how far those normals part ([`widened`]): a bump
 //! too fine for its level goes on scattering light. So a tier is the full-size maps' own mip
 //! level, and a compressed chain holds the same levels as the uncompressed maps' would. A decal
-//! atlas's levels are made by the same filter ([`crate::decal`]). Encoding blocks is a tool's
-//! (`integra model pack`): it needs native encoders.
+//! atlas's levels are made by the same filter ([`crate::decal`]). Blocks are made by a tool
+//! (`integra model pack`, with native encoders) or by the client itself ([`crate::encode`]).
 
 use integra_math::color::{linear_to_srgb8, srgb8_to_linear};
 

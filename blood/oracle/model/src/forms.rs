@@ -6,7 +6,7 @@ use integra_model::recipe::{Bone, Model, Op, Part, Shape, Skeleton};
 use integra_model::sdf::Field;
 use integra_model::skin::{SkinField, Surface};
 use integra_model::texture::{AtlasPlan, Fill, Gutter, Region, rasterise};
-use integra_model::tiers::{self, Texels};
+use integra_model::tiers::{self, BlockFormat, Texels};
 use integra_model::{Baked, Material, Pose, Report, Vertex, detail, far, gltf::Image, pose, unwrap};
 
 use crate::maths::{f, q, quat, v, vector};
@@ -625,7 +625,7 @@ fn blocky_map(r: &mut Rng, w: u32, t: u32, kind: u32) -> Vec<u8> {
 }
 
 /// Maps compressed on the device that draws them, and what is not whole blocks given back.
-pub fn blocks() -> u64 {
+pub fn blocks(format: BlockFormat) -> u64 {
     let mut h = Fnv64::default();
     let r = &mut Rng::seeded(31);
     for (w, t) in [(4, 4), (8, 4), (12, 20), (64, 64), (16, 100), (128, 96), (6, 4), (5, 3)] {
@@ -637,7 +637,7 @@ pub fn blocks() -> u64 {
                 normal: blocky_map(r, w, t, (kind + 1) % 6),
                 orm: blocky_map(r, w, t, (kind + 3) % 6),
             };
-            match integra_model::encode::compress(maps) {
+            match integra_model::encode::compress(maps, format) {
                 Ok(blocks) => {
                     assert!(blocks.valid());
                     [blocks.base_color, blocks.normal, blocks.orm].iter().flatten().for_each(|level| h.write(level));

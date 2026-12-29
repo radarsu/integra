@@ -469,6 +469,7 @@ Content as data:
 - [props.md](docs/architecture/props.md): plants and rocks generated as meshes at four levels of detail (`crates/props`)
 - [detail-meshes.md](docs/architecture/detail-meshes.md): secondary forms and kits generated for clients and tools (`crates/detail`)
 - [reactions.md](docs/architecture/reactions.md): surfaces, clouds and statuses reacting by one table of rules (`integra-reactions`)
+- [crafts.md](docs/architecture/crafts.md): man-made things as recipes: shapes and layered surfaces by expression, traced and baked into a model (`crates/craft`)
 - [models.md](docs/architecture/models.md): model recipes baked into skinned meshes, cloth, poses and animation (`crates/model`)
 - [ui.md](docs/architecture/ui.md): UI documents laid out, animated and painted, labels pinned over the world, notices told one at a time, what steps aside while attention is elsewhere, numbers written as figures (`crates/ui`)
 - [effects.md](docs/architecture/effects.md): visual effects as data files played by `integra_vfx`

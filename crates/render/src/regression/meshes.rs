@@ -446,37 +446,39 @@ fn what_is_let_go_is_destroyed_and_the_frames_after_draw_without_it() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
-/// A BC7 surface the caller compressed uploads with its own mip chain, its top levels dropped
-/// under the texture-size cap, where the adapter decodes BC (lavapipe does; others skip).
+/// A surface the caller compressed uploads with its own mip chain, its top levels dropped under the
+/// texture-size cap, in every block format the adapter decodes (lavapipe, both).
 #[test]
 fn a_compressed_surface_uploads() {
     let Some(mut renderer) = renderer(16) else { return };
     let renderer = &mut renderer;
-    if !renderer.compressed_formats().contains(&BlockFormat::Bc7) {
-        return eprintln!("skipped: the adapter ({}) decodes no BC7", renderer.adapter_name());
+    let formats = renderer.compressed_formats();
+    if formats.is_empty() {
+        return eprintln!("skipped: the adapter ({}) decodes no blocks", renderer.adapter_name());
     }
     renderer.capture_errors();
-    // 8×8, four levels: 2×2 blocks, then one block each (16 bytes a block).
-    let chain = || vec![vec![0x42u8; 64], vec![0x42u8; 16], vec![0x42u8; 16], vec![0x42u8; 16]];
-    let surface = Blocks {
-        format: BlockFormat::Bc7,
-        width: 8,
-        height: 8,
-        base_color: chain(),
-        normal: chain(),
-        orm: chain(),
-    };
-    assert!(surface.valid());
-    assert!(!Blocks { width: 6, ..surface.clone() }.valid(), "a size not in whole blocks");
-    assert!(!Blocks { orm: chain()[..3].to_vec(), ..surface.clone() }.valid(), "chains that differ");
-    let full = upload_compressed(&renderer.device, &renderer.queue, &surface, u32::MAX);
-    assert_eq!(full[0].texture().size().width, 8);
-    assert_eq!(full[0].texture().mip_level_count(), 4);
-    // Capped at 4 texels: the top level is left out.
-    let capped = upload_compressed(&renderer.device, &renderer.queue, &surface, 4);
-    assert_eq!(capped[0].texture().size().width, 4);
-    assert_eq!(capped[0].texture().mip_level_count(), 3);
-    assert_eq!(capped[0].texture().format(), wgpu::TextureFormat::Bc7RgbaUnormSrgb);
+    for format in formats {
+        let srgb = match format {
+            BlockFormat::Bc7 => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
+            BlockFormat::Astc4x4 => {
+                wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::UnormSrgb }
+            }
+        };
+        // 8×8, four levels: 2×2 blocks, then one block each (16 bytes a block).
+        let chain = || vec![vec![0x42u8; 64], vec![0x42u8; 16], vec![0x42u8; 16], vec![0x42u8; 16]];
+        let surface = Blocks { format, width: 8, height: 8, base_color: chain(), normal: chain(), orm: chain() };
+        assert!(surface.valid());
+        assert!(!Blocks { width: 6, ..surface.clone() }.valid(), "a size not in whole blocks");
+        assert!(!Blocks { orm: chain()[..3].to_vec(), ..surface.clone() }.valid(), "chains that differ");
+        let full = upload_compressed(&renderer.device, &renderer.queue, &surface, u32::MAX);
+        assert_eq!(full[0].texture().size().width, 8);
+        assert_eq!(full[0].texture().mip_level_count(), 4);
+        // Capped at 4 texels: the top level is left out.
+        let capped = upload_compressed(&renderer.device, &renderer.queue, &surface, 4);
+        assert_eq!(capped[0].texture().size().width, 4);
+        assert_eq!(capped[0].texture().mip_level_count(), 3);
+        assert_eq!(capped[0].texture().format(), srgb);
+    }
     renderer.finish().unwrap();
     assert!(renderer.take_errors().is_empty());
 }

@@ -79,12 +79,25 @@ fn bc5_solid([r, g, ..]: Rgba) -> [u8; 16] {
 const LEVEL0: [Rgba; 4] = [RED, GREEN, BLUE, WHITE];
 
 fn check_format(format: wgpu::TextureFormat, solid: fn(Rgba) -> [u8; 16], decoded: fn(Rgba) -> Rgba) {
-    let Some((device, queue)) = common::device() else { return };
+    let Some([level0, level1]) = read_back(format, &LEVEL0.map(solid).concat(), &solid(GREY)) else { return };
+    for y in 0..8 {
+        for x in 0..8 {
+            let expected = decoded(LEVEL0[(y / 4) * 2 + x / 4]);
+            assert_eq!(level0[y * 8 + x], expected, "{format:?} level 0 texel ({x}, {y})");
+        }
+    }
+    assert!(level1.iter().all(|&texel| texel == decoded(GREY)), "{format:?} level 1: {level1:?}");
+}
+
+/// The texels of an 8×8 texture of two levels sent as blocks (four and one): none where no context
+/// has the format.
+fn read_back(format: wgpu::TextureFormat, blocks0: &[u8], blocks1: &[u8]) -> Option<[Vec<Rgba>; 2]> {
+    let (device, queue) = common::device()?;
     let feature =
         if format.is_bcn() { wgpu::Features::TEXTURE_COMPRESSION_BC } else { wgpu::Features::TEXTURE_COMPRESSION_ASTC };
     if !device.features().contains(feature) {
         eprintln!("skipped: the adapter has no {feature:?}");
-        return;
+        return None;
     }
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -99,10 +112,8 @@ fn check_format(format: wgpu::TextureFormat, solid: fn(Rgba) -> [u8; 16], decode
     });
     // Level 0 from memory, each row of blocks padded by 8 bytes and the data 4 bytes in.
     let mut level0 = vec![0xaau8; 4];
-    for row in LEVEL0.chunks(2) {
-        for &color in row {
-            level0.extend_from_slice(&solid(color));
-        }
+    for row in blocks0.chunks(32) {
+        level0.extend_from_slice(row);
         level0.extend_from_slice(&[0xaa; 8]);
     }
     queue.write_texture(
@@ -123,7 +134,7 @@ fn check_format(format: wgpu::TextureFormat, solid: fn(Rgba) -> [u8; 16], decode
         usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let mut level1 = solid(GREY).to_vec();
+    let mut level1 = blocks1.to_vec();
     level1.resize(256, 0xaa);
     queue.write_buffer(&staging, 0, &level1);
     let mut encoder = device.create_command_encoder(&Default::default());
@@ -142,17 +153,10 @@ fn check_format(format: wgpu::TextureFormat, solid: fn(Rgba) -> [u8; 16], decode
     );
     queue.submit([encoder.finish()]);
 
-    let level0 = read_level(&device, &queue, &texture, 0);
-    for y in 0..8 {
-        for x in 0..8 {
-            let expected = decoded(LEVEL0[(y / 4) * 2 + x / 4]);
-            assert_eq!(level0[y * 8 + x], expected, "{format:?} level 0 texel ({x}, {y})");
-        }
-    }
-    let level1 = read_level(&device, &queue, &texture, 1);
-    assert!(level1.iter().all(|&texel| texel == decoded(GREY)), "{format:?} level 1: {level1:?}");
+    let levels = [0, 1].map(|level| read_level(&device, &queue, &texture, level));
     let error = pollster::block_on(scope.pop());
     assert!(error.is_none(), "{error:?}");
+    Some(levels)
 }
 
 /// Every texel of `level` of `texture`, row-major from the top left, read through a shader.
@@ -300,4 +304,44 @@ fn astc_mip_chains_upload_through_write_texture_and_buffer_copies() {
         astc_solid,
         |color| color,
     );
+}
+
+/// What a client makes of a model's maps itself (`integra_model::encode`) is read as it was meant:
+/// one line through opaque texels, one through clear ones, and a normal's x and y apart (its rows
+/// lean one way, its columns another) and together.
+#[test]
+fn blocks_a_client_makes_are_read_as_the_texels_they_were_made_of() {
+    use integra_model::{Textures, encode, tiers, tiers::BlockFormat};
+    let map = |texel: fn(u8, u8) -> Rgba| -> Vec<u8> { (0..64).flat_map(|i| texel(i % 8, i / 8)).collect() };
+    let maps = Textures {
+        width: 8,
+        height: 8,
+        base_color: map(|x, y| [40 + x * 9 + y * 4, 200 - x * 9 - y * 4, 70, 255]),
+        normal: map(
+            |x, y| if x < 4 { [90 + x * 20, 90 + y % 4 * 20, 255, 255] } else { [90 + y * 9, 170 - y * 9, 255, 255] },
+        ),
+        orm: map(|x, y| [255, 30 + x * 12 + y * 5, 0, 20 + x * 12 + y * 5]),
+    };
+    let levels = tiers::chain(maps.clone());
+    let astc = wgpu::TextureFormat::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm };
+    for (made, four, two) in [
+        (BlockFormat::Bc7, wgpu::TextureFormat::Bc7RgbaUnorm, wgpu::TextureFormat::Bc5RgUnorm),
+        (BlockFormat::Astc4x4, astc, astc),
+    ] {
+        let blocks = encode::compress(maps.clone(), made).expect("whole blocks");
+        // Of a normal only x and y are said.
+        for (what, format, chain, channels, map) in [
+            ("colour", four, &blocks.base_color, 4, (|t| &t.base_color) as fn(&Textures) -> &Vec<u8>),
+            ("normal", two, &blocks.normal, 2, |t| &t.normal),
+            ("orm", four, &blocks.orm, 4, |t| &t.orm),
+        ] {
+            let Some(read) = read_back(format, &chain[0], &chain[1]) else { continue };
+            for (level, (read, sent)) in read.iter().zip(&levels).enumerate() {
+                for (at, (is, was)) in read.iter().zip(map(sent).as_chunks::<4>().0).enumerate() {
+                    let off = is.iter().zip(was).take(channels).map(|(a, b)| a.abs_diff(*b)).max();
+                    assert!(off <= Some(8), "{made:?} {what} level {level} texel {at}: {was:?} read as {is:?}");
+                }
+            }
+        }
+    }
 }

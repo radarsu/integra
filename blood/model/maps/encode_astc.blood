@@ -1,0 +1,236 @@
+/// Blocks for a phone's GPU ([[Textures.compressed]]): ASTC of 4 by 4 texels, a step along its line for each, the
+/// block never in parts. One of a single colour says just that. Four channels go as one line of three where a block
+/// is opaque (16 steps, its ends to 192 levels a channel), else of four (12 steps, 96 levels). A normal's x and y go
+/// on a line each (5 steps, 48 levels) or, where that is nearer (a smooth swell, a ridge), on one (16 steps, 192
+/// levels): in red and green with blue nothing, as a pack's encoder has them.
+///
+/// What an end is to is not a choice: a reader takes the finest that fits beside the steps. From the Khronos Data
+/// Format Specification, chapter 23.
+namespace ig.model
+
+/// How a block shares its bits out between a line's steps and its ends.
+@derive(Copy)
+priv struct AstcLayout {
+    /// The block's first bits, which say so.
+    mode: u64
+    steps: LineSteps
+    /// The number that stands for each step, and how those are packed.
+    codes: [u8; 16]
+    digits: AstcDigits
+    /// How the ends' numbers are packed.
+    ends: AstcDigits
+}
+
+/// How numbers are packed: each its lowest bits (`below` of them) as they are, what is above those a digit of base
+/// `base` that shares bits with its neighbours' (five of base three in 8, three of base five in 7, none of base two).
+@derive(Copy)
+priv struct AstcDigits { below: u32, base: u32 }
+
+/// Three channels.
+priv const ASTC_OPAQUE: AstcLayout = AstcLayout {
+    mode: 0x242, steps: sixty_fourths(16, [0, 4, 8, 12, 17, 21, 25, 29, 35, 39, 43, 47, 52, 56, 60, 64])
+    codes: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], digits: AstcDigits { below: 4, base: 2 }
+    ends: AstcDigits { below: 6, base: 3 }
+}
+
+/// Four channels.
+priv const ASTC_CLEAR: AstcLayout = AstcLayout {
+    mode: 0x251, steps: sixty_fourths(12, [0, 5, 11, 17, 23, 28, 36, 41, 47, 53, 59, 64, 0, 0, 0, 0])
+    codes: [0, 4, 8, 2, 6, 10, 11, 7, 3, 9, 5, 1, 0, 0, 0, 0], digits: AstcDigits { below: 2, base: 3 }
+    ends: AstcDigits { below: 5, base: 3 }
+}
+
+/// Two channels, each its own line.
+priv const ASTC_APART: AstcLayout = AstcLayout {
+    mode: 0x452, steps: sixty_fourths(5, [0, 16, 32, 48, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    codes: [0, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], digits: AstcDigits { below: 0, base: 5 }
+    ends: AstcDigits { below: 4, base: 3 }
+}
+
+/// The level nearest each byte of the three times `1 << 4 + i` that ends go to: the number that stands for it, and
+/// the byte it is read as.
+priv const ASTC_ENDS: [[[u8; 2]; 256]; 3] = [astc_levels(4), astc_levels(5), astc_levels(6)]
+
+priv fn astc_levels(below: u32) -> [[u8; 2]; 256] {
+    let out: [[u8; 2]; 256] = [[0; 2]; 256]
+    for byte in 0u32..256 {
+        let least = 256u32
+        for code in 0..3u32 << below {
+            let level = astc_level(below, code)
+            let off = if level > byte { level - byte } else { byte - level }
+            if off < least {
+                least = off
+                out[byte.to_u64()] = [code.to_u8(), level.to_u8()]
+            }
+        }
+    }
+    out
+}
+
+/// The byte `code` is read as: its digit and its bits but the lowest say how far from an end of the range, the lowest
+/// from which.
+priv fn astc_level(below: u32, code: u32) -> u32 {
+    let high = (code & (1 << below) - 1) >> 1
+    let far = (code >> below) * (22u32 >> (below - 4)) + (high << (10 - below) | high >> (2 * (below - 4)))
+    if code & 1 == 0 { far >> 2 } else { 0x80 | (far ^ 0x1ff) >> 2 }
+}
+
+/// The nearest end there is to `end`, as it is read.
+@inline(always)
+priv fn astc_end(end: simd<f32, 4>, levels: AstcDigits) -> simd<f32, 4> {
+    let e = end.to_array()
+    for c in 0u64..4 { e[c] = ASTC_ENDS[(levels.below - 4).to_u64()][(e[c] + 0.5).to_u64()][1].to_f32() }
+    std.simd.f32x4.from_array(e)
+}
+
+/// The line it holds near `texels`, from its darker end: the other way round, a reader takes the ends of a line for
+/// said otherwise.
+@inline(always)
+priv fn AstcLayout.line(layout: AstcLayout, texels: [simd<f32, 4>; 16]) -> BlockLine {
+    let line = fitted_line(texels, layout.steps, |end| { astc_end(end, layout.ends) })
+    // Not counting how clear they are.
+    let (from, to) = (line.ends[0].to_array(), line.ends[1].to_array())
+    if from[0] + from[1] + from[2] > to[0] + to[1] + to[2] { turned_line(line, layout.steps.count - 1) } else { line }
+}
+
+/// A block of four channels.
+@inline(always)
+priv fn astc_block(texels: [simd<f32, 4>; 16]) -> [u64; 2] {
+    if all_one(texels) { return astc_even(texels[0].to_array()) }
+    let opaque = true
+    for t in texels { if t.lane(3) != 255.0 { opaque = false } }
+    if !opaque {
+        let line = ASTC_CLEAR.line(texels)
+        return ASTC_CLEAR.block(8, line.ends, [line.steps, line.steps], 1)
+    }
+    let line = ASTC_OPAQUE.line(first_channels(texels, 3))
+    ASTC_OPAQUE.block(6, line.ends, [line.steps, line.steps], 1)
+}
+
+/// A normal's x and y.
+@inline(always)
+priv fn astc_normal_block(texels: [simd<f32, 4>; 16]) -> [u64; 2] {
+    let two = first_channels(texels, 2)
+    if all_one(two) { return astc_even([two[0].lane(0), two[0].lane(1), 0.0, 255.0]) }
+    let x = ASTC_APART.line(channel_alone(texels, 0))
+    let y = ASTC_APART.line(channel_alone(texels, 1))
+    let both = ASTC_OPAQUE.line(two)
+    if both.off < x.off + y.off { return ASTC_OPAQUE.block(6, both.ends, [both.steps, both.steps], 1) }
+    let ends = [
+        std.simd.f32x4.from_array([x.ends[0].lane(0), y.ends[0].lane(0), 0.0, 0.0])
+        std.simd.f32x4.from_array([x.ends[1].lane(0), y.ends[1].lane(0), 0.0, 0.0])
+    ]
+    let block = ASTC_APART.block(6, ends, [x.steps, y.steps], 2)
+    // The channel whose steps are the second of each two (green, 1) is said right below them.
+    [block[0] | 1u64 << (128 - 75 - 2), block[1]]
+}
+
+/// The first `count` channels of each texel, the others left out.
+@inline(always)
+priv fn first_channels(texels: [simd<f32, 4>; 16], count: u64) -> [simd<f32, 4>; 16] {
+    let out = texels
+    for i in 0u64..16 {
+        let t = texels[i].to_array()
+        for c in count..4 { t[c] = 0.0 }
+        out[i] = std.simd.f32x4.from_array(t)
+    }
+    out
+}
+
+@inline(always)
+priv fn all_one(texels: [simd<f32, 4>; 16]) -> bool {
+    let first = texels[0].to_array()
+    for t in texels { if t.to_array() != first { return false } }
+    true
+}
+
+/// A block of one colour, exactly.
+@inline(always)
+priv fn astc_even(color: [f32; 4]) -> [u64; 2] {
+    let high = 0u64
+    for c in 0u64..4 { high = high | color[c].to_u64() * 257 << (16 * c.to_u32()) }
+    [0xffff_ffff_ffff_fdfc, high]
+}
+
+/// The block of a line between `ends`, said by `numbers` numbers (the two of each channel one after the other), its
+/// texels at the steps of each of the first `lines` of `steps`.
+@inline(always)
+priv fn AstcLayout.block(
+    layout: AstcLayout, numbers: u64, ends: [simd<f32, 4>; 2], steps: [[u64; 16]; 2], lines: u64,
+) -> [u64; 2] {
+    let (from, to) = (ends[0].to_array(), ends[1].to_array())
+    let levels = (layout.ends.below - 4).to_u64()
+    let said: [u32; 32] = [0; 32]
+    for i in 0..numbers {
+        let end = if i % 2 == 0 { from[i / 2] } else { to[i / 2] }
+        said[i] = ASTC_ENDS[levels][end.to_u64()][0].to_u32()
+    }
+    // How it is laid out, that it has one part, and how its ends are said: two colours, or two and how clear.
+    let bits = AstcBits { low: layout.mode | (if numbers == 8 { 12u64 } else { 8 }) << 13, at: 17 }
+    bits.put_digits(layout.ends, said, numbers)
+    for i in 0..16 * lines { said[i] = layout.codes[steps[i % lines][i / lines]].to_u32() }
+    // The steps lie at the block's end, from its last bit down.
+    let last = AstcBits {}
+    last.put_digits(layout.digits, said, 16 * lines)
+    [bits.low | last.high.reverse_bits(), bits.high | last.low.reverse_bits()]
+}
+
+/// A block being written, from its lowest bit up, `at` of them so far.
+@derive(Copy)
+priv struct AstcBits { low: u64 = 0, high: u64 = 0, at: u32 = 0 }
+
+@inline(always)
+priv fn AstcBits.put(mut bits: AstcBits, value: u32, wide: u32) {
+    let v = value.to_u64()
+    if bits.at >= 64 {
+        bits.high = bits.high | v << (bits.at - 64)
+    } else {
+        bits.low = bits.low | v << bits.at
+        if bits.at + wide > 64 { bits.high = v >> (64 - bits.at) }
+    }
+    bits.at += wide
+}
+
+/// The first `count` of `numbers` one after another, those that share bits in groups.
+@inline(always)
+priv fn AstcBits.put_digits(mut bits: AstcBits, digits: AstcDigits, numbers: [u32; 32], count: u64) {
+    // The bits each digit of a group brings.
+    let brought: [u32; 5] = match digits.base { 3 => [2, 2, 1, 2, 1], 5 => [3, 2, 2, 0, 0], _ => [0; 5] }
+    let size: u64 = match digits.base { 3 => 5, 5 => 3, _ => 1 }
+    let start = 0u64
+    while start < count {
+        let held = std.num.min(size, count - start)
+        let digit: [u32; 5] = [0; 5]
+        for i in 0..held { digit[i] = numbers[start + i] >> digits.below }
+        let shared: u32 = match digits.base { 3 => threes_packed(digit), 5 => fives_packed(digit), _ => 0 }
+        for i in 0..held {
+            bits.put(numbers[start + i] & (1 << digits.below) - 1, digits.below)
+            bits.put(shared & (1 << brought[i]) - 1, brought[i])
+            shared = shared >> brought[i]
+        }
+        start += held
+    }
+}
+
+/// Five digits of base three in 8 bits. What stands for the last of them is nothing where they are nothing, so a
+/// group that is not full is cut off after its own.
+@inline(always)
+priv fn threes_packed(d: [u32; 5]) -> u32 {
+    let low: u32 = if d[2] != 2 {
+        d[2] << 4 | d[1] << 2 | d[0]
+    } else if d[1] == 2 {
+        0b1100 | d[0]
+    } else {
+        d[1] << 4 | d[0] << 2 | 0b11
+    }
+    if d[4] != 2 { return d[4] << 7 | d[3] << 5 | low }
+    if d[3] == 2 { (low & 0b11100) << 3 | 0b11100 | low & 0b11 } else { d[3] << 7 | 0b11 << 5 | low }
+}
+
+/// Three digits of base five in 7 bits, as [[threes_packed]].
+@inline(always)
+priv fn fives_packed(d: [u32; 5]) -> u32 {
+    if d[0] == 4 && d[1] == 4 { return if d[2] == 4 { 0b111 } else { d[2] << 3 | 0b110 } }
+    let low = if d[1] == 4 { d[0] << 3 | 0b101 } else { d[1] << 3 | d[0] }
+    if d[2] == 4 { (~low & 0b110) << 4 | low & 0b11001 | 0b110 } else { d[2] << 5 | low }
+}
