@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use super::clip::{Clip, ClipFile, Sample, quantise};
+use super::hands::Hand;
 use super::humanoid::{BONE_COUNT, BONES};
 
 /// Frames of a motion at a fixed rate. A loop's last frame is the one before it is back at its
@@ -24,7 +25,12 @@ impl Track {
         let frames = (0..clip.frames)
             .map(|f| {
                 let rotations = (0..BONE_COUNT).map(|t| clip.rotation(f, t)).collect();
-                Sample { rotations, root: clip.root[f], contact: clip.contacts[f].map(|c| if c { 1.0 } else { 0.0 }) }
+                Sample {
+                    rotations,
+                    root: clip.root[f],
+                    contact: clip.contacts[f].map(|c| if c { 1.0 } else { 0.0 }),
+                    hands: clip.hands.get(f).copied().unwrap_or_default(),
+                }
             })
             .collect();
         Track { fps: clip.fps, looping: clip.looping, frames, events: clip.events.clone() }
@@ -69,7 +75,11 @@ impl Track {
             rotations: Vec::with_capacity(self.frames.len() * BONE_COUNT * 3),
             contacts: [String::new(), String::new()],
             events: self.events.clone(),
+            hands: Vec::new(),
         };
+        if self.frames.iter().any(|s| s.hands.iter().any(|h| h.said > 0.0)) {
+            file.hands = self.frames.iter().map(|s| s.hands.map(Hand::to_array)).collect();
+        }
         for s in &self.frames {
             file.root.push(s.root.to_array());
             file.rotations.extend(s.rotations.iter().flat_map(|q| quantise(*q)));

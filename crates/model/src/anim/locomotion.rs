@@ -905,6 +905,7 @@ impl Gait {
         if hands.curl == 0.0 && hands.thumb == 0.0 {
             return;
         }
+        s.hands = Default::default();
         let curl = hands.curl * (1.0 - 0.08 * (self.breath_phase * TAU).sin());
         for (side, fingers, thumb) in [(1.0f32, bone::FINGERS_L, bone::THUMB_L), (-1.0, bone::FINGERS_R, bone::THUMB_R)]
         {
@@ -1183,6 +1184,8 @@ impl Gait {
 
         // ---- onto the skeleton ---------------------------------------------------------------
         rig.local_rotations(&globals, &mut pose.rotations);
+        rig.pose_hands(&s.rotations, &s.hands, &mut pose.rotations);
+        rig.meet_palms(&s.hands, &mut pose.rotations, scratch);
         let hips_rest = rig.bones[bone::HIPS].map(|h| rig.rest[h]).unwrap_or(V3::ZERO);
         let mut root = s.root * leg;
         root.z *= warp;

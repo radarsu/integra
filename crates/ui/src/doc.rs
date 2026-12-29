@@ -32,6 +32,16 @@
 //! hold while the value they name is truthy (`"$name"`), while it is not (`"!$name"`), or while it
 //! compares with a number as they say (`"$name > 2"`, `"$plate.@{n}.segments > @{k}"`).
 //!
+//! **Screens.** A document may have other forms for small screens (its `screens`:
+//! [`crate::screens`]), each the same tree with what it says for that form laid over it. A node, and a
+//! template, says so in its `on`, by the form's name: `"on": {"compact": {"style": {"width": 300}}}`
+//! merges over the node there as an instance's fields do over its template's, and
+//! `"on": {"compact": null}` leaves the node out of it. A template's `on` is laid over the template and
+//! its instance's fields over that; the instance's own `on` over those. The document as it is written
+//! is the form `"full"`: a node with `"on": {"full": null}` is on the other screens only. A form may
+//! have `tokens` of its own as well, and any node may `zoom`: it and all that is in it are drawn so
+//! much larger or smaller (a map whose places are bound in reference pixels).
+//!
 //! **Attention.** A node's `attention` says how much it matters and what it may do when the moment
 //! asks for quiet, a `surface` dims with its scene, and the document's own `attention` tunes both:
 //! [`crate::attention`].
@@ -43,6 +53,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value as Json};
 
 use crate::attention::{Policy, Slots, Tag};
+use crate::screens::{FULL, ScreenSpec, Screens};
 use crate::value::{Template, Value};
 
 #[derive(Deserialize)]
@@ -60,6 +71,9 @@ struct DocumentSpec {
     /// Below this many reference pixels of width, the whole document scales down to fit.
     #[serde(default)]
     min_width: f32,
+    /// Its other forms, for smaller screens ([`crate::screens`]).
+    #[serde(default)]
+    screens: Vec<ScreenSpec>,
     /// Fonts by name, as file paths; the first is the default. Needed only for text.
     #[serde(default)]
     fonts: Vec<FontSpec>,
@@ -88,7 +102,7 @@ struct KitSpec {
     templates: BTreeMap<String, Json>,
 }
 
-fn default_reference_height() -> f32 {
+pub(crate) fn default_reference_height() -> f32 {
     1080.0
 }
 
@@ -114,14 +128,20 @@ pub(crate) struct ZoneSpec {
     pub bottom: Len,
 }
 
-pub(crate) struct Document {
-    pub reference_height: f32,
-    pub min_width: f32,
+/// A document as it is loaded: its forms, and what they share.
+pub(crate) struct Loaded {
     pub fonts: Vec<FontSpec>,
-    pub keep_clear: Vec<ZoneSpec>,
-    /// Every icon it draws, once each: those its `icons` name, then those its nodes do
+    /// Every icon a form draws, once each: those the document's `icons` name, then those its nodes do
     /// ([`Source::Path`]).
     pub icons: Vec<String>,
+    /// Which form a screen shows, and each by its place there.
+    pub screens: Screens,
+    pub forms: Vec<Document>,
+}
+
+/// One form of a document ([`crate::screens`]).
+pub(crate) struct Document {
+    pub keep_clear: Vec<ZoneSpec>,
     /// Its nodes, depth first from the root.
     pub nodes: Vec<Node>,
     /// Every name the document binds, once each, by [`Bound::slot`], and what reads each.
@@ -153,6 +173,8 @@ pub(crate) struct Node {
     pub text_ordinal: usize,
     /// Whose animation state it has.
     pub state: usize,
+    /// How much larger than the document it is drawn: its own `zoom`, and those of all it is in.
+    pub zoom: f32,
     /// The keep-clear zones it may cover, a bit each in the document's order.
     pub may_cover: u64,
     /// A label or an obstacle is in its tree, itself included (where placing labels looks).
@@ -181,40 +203,58 @@ pub(crate) enum Reads {
 }
 
 /// Read and parse the document at `path` and the kits it imports, through `files`.
-pub(crate) fn load(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Document, String> {
-    let (spec, root) = expanded(path, files)?;
-    let mut nodes = Vec::new();
-    build(root, "root".into(), &mut nodes)?;
-    if nodes[0].spec.label.is_some() {
-        return Err("root: the root cannot be a label (a label is placed within its parent)".into());
+pub(crate) fn load(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Loaded, String> {
+    let written = Written::read(path, files)?;
+    let mut icons = Names::default();
+    written.spec.icons.iter().for_each(|src| {
+        icons.place(src);
+    });
+    let mut forms = Vec::with_capacity(1 + written.spec.screens.len());
+    for form in 0..=written.spec.screens.len() {
+        let of = |e: String| if form == 0 { e } else { format!("on `{}`: {e}", written.screens.name(form)) };
+        forms.push(Document::new(&written, form, &mut icons).map_err(of)?);
     }
-    let labels = number_labels(&mut nodes)?;
-    let mut doc = Document {
-        reference_height: spec.reference_height.max(1.0),
-        min_width: spec.min_width.max(0.0),
-        fonts: spec.fonts,
-        keep_clear: spec.keep_clear,
-        icons: Vec::new(),
-        nodes,
-        bindings: Vec::new(),
-        readers: Vec::new(),
-        labels,
-        texts: 0,
-        states: 0,
-        restyled: Vec::new(),
-        attention: spec.attention,
-        tagged: 0,
-        moment: None,
-    };
-    doc.number()?;
-    doc.intern(spec.icons);
-    Ok(doc)
+    Ok(Loaded { fonts: written.spec.fonts, icons: icons.all, screens: written.screens, forms })
 }
 
 /// The most `keep_clear` zones a document has ([`Node::may_cover`]).
 const MAX_ZONES: usize = 64;
 
+/// How large letters are when a text does not say (`size`), reference pixels.
+const TEXT_SIZE: f32 = 16.0;
+
 impl Document {
+    /// Form `form` of what was `written`, its icons among `icons`.
+    fn new(written: &Written, form: usize, icons: &mut Names) -> Result<Document, String> {
+        let made = written.form(form)?;
+        let mut nodes = Vec::new();
+        build(made.tree(&written.spec.root)?, "root".into(), 1.0, &mut nodes)?;
+        if nodes[0].spec.label.is_some() {
+            return Err("root: the root cannot be a label (a label is placed within its parent)".into());
+        }
+        for node in nodes.iter_mut().filter(|node| node.text.is_some()) {
+            let size = node.spec.size.unwrap_or(TEXT_SIZE);
+            node.spec.size = Some(size.max(made.least_text / node.zoom));
+        }
+        let labels = number_labels(&mut nodes)?;
+        let mut doc = Document {
+            keep_clear: made.keep_clear.to_vec(),
+            nodes,
+            bindings: Vec::new(),
+            readers: Vec::new(),
+            labels,
+            texts: 0,
+            states: 0,
+            restyled: Vec::new(),
+            attention: written.spec.attention.clone(),
+            tagged: 0,
+            moment: None,
+        };
+        doc.number()?;
+        doc.intern(icons);
+        Ok(doc)
+    }
+
     /// Give the nodes their states, what they may cover and their places among the texts and among
     /// those with an `attention`, and find those values restyle and those that take the moment.
     fn number(&mut self) -> Result<(), String> {
@@ -255,13 +295,9 @@ impl Document {
     }
 
     /// Give every binding its slot, the place of its name in `bindings`, and every icon its place
-    /// in `icons`, those `named` first.
-    fn intern(&mut self, named: Vec<String>) {
-        let mut icons = HashMap::new();
-        for src in named {
-            place(src, &mut icons, &mut self.icons);
-        }
-        let (mut slots, mut bindings, mut readers) = (HashMap::new(), Vec::new(), Vec::new());
+    /// in `icons`.
+    fn intern(&mut self, icons: &mut Names) {
+        let (mut bindings, mut readers) = (Names::default(), Vec::new());
         // What is under a text is not laid out, so nothing reads for it.
         let mut laid_out_from = 0;
         for (at, node) in self.nodes.iter_mut().enumerate() {
@@ -274,31 +310,42 @@ impl Document {
             if let Some(Source::Path { path, icon }) = &mut node.spec.src
                 && !path.is_empty()
             {
-                *icon = Some(place(path.clone(), &mut icons, &mut self.icons));
+                *icon = Some(icons.place(path));
             }
             node.each_bound(&mut |bound, reads| {
-                bound.slot = place(bound.name.clone(), &mut slots, &mut bindings);
-                readers.resize_with(bindings.len(), Vec::new);
+                bound.slot = bindings.place(&bound.name);
+                readers.resize_with(bindings.all.len(), Vec::new);
                 readers[bound.slot].push(Reader { node: at, reads });
             });
         }
         // The moment is read once a frame, for every node that takes it: no node of its own does.
         self.moment = self.nodes[0].attends.then(|| {
             let mut moment = Slots::new();
-            moment.bounds_mut().for_each(|bound| bound.slot = place(bound.name.clone(), &mut slots, &mut bindings));
+            moment.bounds_mut().for_each(|bound| bound.slot = bindings.place(&bound.name));
             moment
         });
-        readers.resize_with(bindings.len(), Vec::new);
-        (self.bindings, self.readers) = (bindings, readers);
+        readers.resize_with(bindings.all.len(), Vec::new);
+        (self.bindings, self.readers) = (bindings.all, readers);
     }
 }
 
-/// The place of `name` in `all`, added to its end if it is not there.
-fn place(name: String, places: &mut HashMap<String, usize>, all: &mut Vec<String>) -> usize {
-    *places.entry(name).or_insert_with_key(|name| {
-        all.push(name.clone());
-        all.len() - 1
-    })
+/// Names, once each, and the place of each.
+#[derive(Default)]
+struct Names {
+    all: Vec<String>,
+    places: HashMap<String, usize>,
+}
+
+impl Names {
+    /// The place of `name`, added to the end if it is not there.
+    fn place(&mut self, name: &str) -> usize {
+        if let Some(&at) = self.places.get(name) {
+            return at;
+        }
+        self.places.insert(name.to_owned(), self.all.len());
+        self.all.push(name.to_owned());
+        self.all.len() - 1
+    }
 }
 
 impl Node {
@@ -347,43 +394,96 @@ impl Node {
     }
 }
 
-/// The tree of the document at `path` as it is laid out: its kits imported, its templates
-/// expanded and its tokens filled in (for tools that build the same tree elsewhere).
-pub fn tree(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Json, String> {
-    expanded(path, files).map(|(_, root)| root)
+/// The tree of the document at `path` as it is laid out in each of its forms, by its name (first
+/// `"full"`, as it is written): its kits imported, its templates expanded and its tokens filled in,
+/// for tools that build the same tree elsewhere.
+pub fn trees(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Vec<(String, Json)>, String> {
+    let written = Written::read(path, files)?;
+    let tree = |form| Ok((written.screens.name(form).to_owned(), written.form(form)?.tree(&written.spec.root)?));
+    (0..=written.spec.screens.len()).map(tree).collect()
 }
 
-fn expanded(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<(DocumentSpec, Json), String> {
-    let read = |path: &str| -> Result<String, &str> {
-        String::from_utf8(files(path).ok_or("not found")?).map_err(|_| "not UTF-8")
-    };
-    let mut spec: DocumentSpec = serde_json::from_str(&read(path)?).map_err(|e| e.to_string())?;
-    let dir = path.rfind('/').map_or("", |i| &path[..=i]);
-    let mut tokens = Map::new();
-    let mut templates = BTreeMap::new();
-    for import in &spec.imports {
-        let source = read(&format!("{dir}{import}")).map_err(|e| format!("{import}: {e}"))?;
-        let kit: KitSpec = serde_json::from_str(&source).map_err(|e| format!("{import}: {e}"))?;
-        for (name, token) in kit.tokens {
-            if tokens.insert(name.clone(), token).is_some() {
-                return Err(format!("{import}: token `{name}` is in another kit too"));
+/// A document as it was read, its kits' tokens and templates with its own.
+struct Written {
+    spec: DocumentSpec,
+    tokens: Map<String, Json>,
+    templates: BTreeMap<String, Json>,
+    screens: Screens,
+}
+
+/// What a form of a document is made with.
+struct Form<'a> {
+    screens: &'a Screens,
+    /// What it is of an `on`: the names of those it is like, the one all the others are like first,
+    /// and its own last.
+    names: Vec<&'a str>,
+    templates: &'a BTreeMap<String, Json>,
+    tokens: Map<String, Json>,
+    keep_clear: &'a [ZoneSpec],
+    least_text: f32,
+}
+
+impl Written {
+    fn read(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Written, String> {
+        let read = |path: &str| -> Result<String, &str> {
+            String::from_utf8(files(path).ok_or("not found")?).map_err(|_| "not UTF-8")
+        };
+        let mut spec: DocumentSpec = serde_json::from_str(&read(path)?).map_err(|e| e.to_string())?;
+        let dir = path.rfind('/').map_or("", |i| &path[..=i]);
+        let mut tokens = Map::new();
+        let mut templates = BTreeMap::new();
+        for import in &spec.imports {
+            let source = read(&format!("{dir}{import}")).map_err(|e| format!("{import}: {e}"))?;
+            let kit: KitSpec = serde_json::from_str(&source).map_err(|e| format!("{import}: {e}"))?;
+            for (name, token) in kit.tokens {
+                if tokens.insert(name.clone(), token).is_some() {
+                    return Err(format!("{import}: token `{name}` is in another kit too"));
+                }
+            }
+            for (name, template) in kit.templates {
+                if templates.insert(name.clone(), template).is_some() {
+                    return Err(format!("{import}: template `{name}` is in another kit too"));
+                }
             }
         }
-        for (name, template) in kit.templates {
-            if templates.insert(name.clone(), template).is_some() {
-                return Err(format!("{import}: template `{name}` is in another kit too"));
-            }
+        tokens.extend(std::mem::take(&mut spec.tokens));
+        templates.extend(std::mem::take(&mut spec.templates));
+        let screens = Screens::new(spec.reference_height, spec.min_width, &spec.screens)?;
+        Ok(Written { spec, tokens, templates, screens })
+    }
+
+    /// What form `form` is made with.
+    fn form(&self, form: usize) -> Result<Form<'_>, String> {
+        let mut made = Form {
+            screens: &self.screens,
+            names: Vec::new(),
+            templates: &self.templates,
+            tokens: self.tokens.clone(),
+            keep_clear: &self.spec.keep_clear,
+            least_text: 0.0,
+        };
+        // Itself, then what it is like, and so on: each is written after what it is like.
+        let mut line = Vec::new();
+        let mut before = form;
+        while before > 0 {
+            let spec = &self.spec.screens[before - 1];
+            line.push(spec);
+            let Some(like) = &spec.like else { break };
+            before = (1..before)
+                .find(|&other| self.spec.screens[other - 1].name == *like)
+                .ok_or_else(|| format!("screens: `{}` is like `{like}`, and none before it is", spec.name))?;
         }
+        if form == 0 {
+            made.names.push(FULL);
+        }
+        for spec in line.into_iter().rev() {
+            made.names.push(&spec.name);
+            made.tokens.extend(spec.tokens.clone());
+            made.keep_clear = spec.keep_clear.as_ref().unwrap_or(&self.spec.keep_clear);
+            made.least_text = spec.least_text.unwrap_or(made.least_text);
+        }
+        Ok(made)
     }
-    tokens.extend(std::mem::take(&mut spec.tokens));
-    templates.extend(std::mem::take(&mut spec.templates));
-    let mut root = Vec::new();
-    expand(&spec.root, &templates, &tokens, "root", 0, &mut root)?;
-    let root = substitute(&root.pop().expect("the root is one node (it cannot repeat)"), &tokens);
-    if let Some(left) = unfilled(&root) {
-        return Err(format!("`{left}`: no such token (nor an argument of its template)"));
-    }
-    Ok((spec, root))
 }
 
 /// The first `@{…}` left in a string of the tree.
@@ -396,8 +496,9 @@ fn unfilled(json: &Json) -> Option<&str> {
     }
 }
 
-/// Add the node `json`, and what is under it, to `nodes`.
-fn build(json: Json, path: String, nodes: &mut Vec<Node>) -> Result<(), String> {
+/// Add the node `json`, and what is under it, to `nodes`, in what is drawn `zoom` times as large as
+/// the document.
+fn build(json: Json, path: String, zoom: f32, nodes: &mut Vec<Node>) -> Result<(), String> {
     let mut spec: NodeSpec = serde_json::from_value(json).map_err(|e| format!("{path}: {e}"))?;
     let key = spec.id.clone().unwrap_or(path);
     let text =
@@ -423,6 +524,9 @@ fn build(json: Json, path: String, nodes: &mut Vec<Node>) -> Result<(), String> 
         return Err(format!(
             "{key}: `wrap` is for a text with a `style.width` or `style.max_width` in reference pixels"
         ));
+    }
+    if spec.zoom.is_some_and(|zoom| !(zoom.is_finite() && zoom > 0.0)) {
+        return Err(format!("{key}: `zoom` is a number over 0"));
     }
     if spec.ink.is_some() && (spec.kind != Kind::Icon || spec.slice.is_some() || spec.rotate.is_some()) {
         return Err(format!("{key}: `ink` is for an icon that is neither sliced nor turned"));
@@ -466,11 +570,12 @@ fn build(json: Json, path: String, nodes: &mut Vec<Node>) -> Result<(), String> 
     let (at, has_text) = (nodes.len(), text.is_some());
     let below: Vec<(Json, String)> =
         children.into_iter().enumerate().map(|(i, child)| (child, format!("{key}/{i}"))).collect();
+    let zoom = zoom * spec.zoom.unwrap_or(1.0);
     let (end, text_ordinal, state, may_cover, has_labels, attends) = (at + 1, 0, 0, 0, false, false);
-    nodes.push(Node { key, spec, text, end, text_ordinal, state, may_cover, has_labels, has_text, attends });
+    nodes.push(Node { key, spec, text, end, text_ordinal, state, zoom, may_cover, has_labels, has_text, attends });
     for (child, path) in below {
         let child_at = nodes.len();
-        build(child, path, nodes)?;
+        build(child, path, zoom, nodes)?;
         nodes[at].has_text |= nodes[child_at].has_text;
     }
     nodes[at].end = nodes.len();
@@ -528,53 +633,83 @@ fn spread(nodes: &mut [Node], holds: impl Fn(&mut Node) -> &mut bool) {
     }
 }
 
-/// Expand the node `json` into `out`: a `repeat` into its copies, a `use` into its template, and
-/// their children, recursively. `path` is where it lands in the tree (as [`build`] names a node
-/// without an `id`), `"root"` for the root.
-fn expand(
-    json: &Json,
-    templates: &BTreeMap<String, Json>,
-    tokens: &Map<String, Json>,
-    path: &str,
-    depth: u32,
-    out: &mut Vec<Json>,
-) -> Result<(), String> {
-    if depth > 32 {
-        return Err("templates nest more than 32 deep (a template using itself?)".into());
+impl Form<'_> {
+    /// The tree of the document whose `root` it is, in this form: every template used, every token
+    /// filled in.
+    fn tree(&self, root: &Json) -> Result<Json, String> {
+        let mut made = Vec::new();
+        self.expand(root.clone(), "root", 0, &mut made)?;
+        let root = made.pop().ok_or("root: the root is in every form of its document")?;
+        let root = substitute(&root, &self.tokens);
+        match unfilled(&root) {
+            Some(left) => Err(format!("`{left}`: no such token (nor an argument of its template)")),
+            None => Ok(root),
+        }
     }
-    let Json::Object(map) = json else { return Err(format!("a node must be an object, not {json}")) };
-    if let Some(repeat) = map.get("repeat") {
-        return expand_repeat(map, repeat, templates, tokens, path, depth, out);
-    }
-    let mut node = if let Some(name) = map.get("use") {
-        let name = name.as_str().ok_or("`use` names a template")?;
-        let template = templates.get(name).ok_or_else(|| format!("no template `{name}`"))?;
-        let args = match map.get("args") {
-            Some(Json::Object(args)) => args.clone(),
-            None => Default::default(),
-            Some(_) => return Err(format!("`args` of `{name}` must be an object")),
-        };
-        let mut instance = substitute(template, &args);
-        let Json::Object(fields) = &mut instance else { return Err(format!("template `{name}` is not an object")) };
-        for (k, v) in map {
-            if k != "use" && k != "args" {
-                merge(fields.entry(k.clone()).or_insert(Json::Null), v);
+
+    /// `node` as this form has it: what its `on` says for it laid over it. None: it is not in it.
+    fn formed(&self, mut node: Map<String, Json>) -> Result<Option<Map<String, Json>>, String> {
+        let Some(on) = node.remove("on") else { return Ok(Some(node)) };
+        let Json::Object(mut on) = on else { return Err(format!("`on` says what a node is on a form, not {on}")) };
+        if let Some(name) = on.keys().find(|name| !self.screens.has(name)) {
+            return Err(format!("`on`: `{name}` is none of the document's `screens`"));
+        }
+        let mut there = true;
+        for name in &self.names {
+            match on.remove(*name) {
+                None => {}
+                Some(Json::Null) => there = false,
+                Some(Json::Object(over)) => {
+                    there = true;
+                    lay_over(&mut node, over);
+                }
+                Some(other) => return Err(format!("`on`: `{name}` is fields of the node, or null, not {other}")),
             }
         }
-        return expand(&instance, templates, tokens, path, depth + 1, out);
-    } else {
-        map.clone()
-    };
-    if let Some(Json::Array(children)) = node.get("children") {
-        let mut expanded = Vec::with_capacity(children.len());
-        for child in children {
-            let at = format!("{path}/{}", expanded.len());
-            expand(child, templates, tokens, &at, depth, &mut expanded)?;
-        }
-        node.insert("children".into(), Json::Array(expanded));
+        Ok(there.then_some(node))
     }
-    out.push(Json::Object(node));
-    Ok(())
+
+    /// Expand the node `json` into `out`: a `repeat` into its copies, a `use` into its template, and
+    /// their children, recursively; nothing, if it is not in this form. `path` is where it lands in the
+    /// tree (as [`build`] names a node without an `id`), `"root"` for the root.
+    fn expand(&self, json: Json, path: &str, depth: u32, out: &mut Vec<Json>) -> Result<(), String> {
+        if depth > 32 {
+            return Err("templates nest more than 32 deep (a template using itself?)".into());
+        }
+        let map = match json {
+            Json::Object(map) => map,
+            other => return Err(format!("a node must be an object, not {other}")),
+        };
+        let Some(mut node) = self.formed(map)? else { return Ok(()) };
+        if let Some(repeat) = node.remove("repeat") {
+            return self.expand_repeat(node, &repeat, path, depth, out);
+        }
+        if let Some(name) = node.remove("use") {
+            let name = name.as_str().ok_or("`use` names a template")?;
+            let template = self.templates.get(name).ok_or_else(|| format!("no template `{name}`"))?;
+            let args = match node.remove("args") {
+                Some(Json::Object(args)) => args,
+                None => Map::new(),
+                Some(_) => return Err(format!("`args` of `{name}` must be an object")),
+            };
+            let Json::Object(instance) = substitute(template, &args) else {
+                return Err(format!("template `{name}` is not an object"));
+            };
+            let Some(mut instance) = self.formed(instance)? else { return Ok(()) };
+            lay_over(&mut instance, node);
+            return self.expand(Json::Object(instance), path, depth + 1, out);
+        }
+        if let Some(Json::Array(children)) = node.get_mut("children") {
+            let mut expanded = Vec::with_capacity(children.len());
+            for child in std::mem::take(children) {
+                let at = format!("{path}/{}", expanded.len());
+                self.expand(child, &at, depth, &mut expanded)?;
+            }
+            *children = expanded;
+        }
+        out.push(Json::Object(node));
+        Ok(())
+    }
 }
 
 /// A node's `repeat`: the node stands for `times` copies of itself (without `repeat`) in its
@@ -603,67 +738,66 @@ fn default_repeat_name() -> String {
     REPEAT_NAME.into()
 }
 
-/// Expand the node `map`, which repeats as `repeat` says ([`Repeat`]), into its copies in `out`.
-fn expand_repeat(
-    map: &Map<String, Json>,
-    repeat: &Json,
-    templates: &BTreeMap<String, Json>,
-    tokens: &Map<String, Json>,
-    path: &str,
-    depth: u32,
-    out: &mut Vec<Json>,
-) -> Result<(), String> {
-    let key = map.get("id").and_then(Json::as_str).unwrap_or(path);
-    if path == "root" {
-        return Err("root: the root cannot repeat".into());
-    }
-    let repeat: Repeat =
-        serde_json::from_value(substitute(repeat, tokens)).map_err(|e| format!("{key}: `repeat`: {e}"))?;
-    if let Some(count) = &repeat.count
-        && !matches!(Cond::parse(count), Ok(Cond { test: Test::Truthy, .. }))
-    {
-        return Err(format!("{key}: a repeat's `count` names a value, \"$name\", not {count:?}"));
-    }
-    let mut node = map.clone();
-    node.remove("repeat");
-    let node = Json::Object(node);
-    let index = |j: usize| Map::from_iter([(repeat.name.clone(), Json::from(j))]);
-    let parent = path.rsplit_once('/').map_or(path, |(parent, _)| parent);
-    // Where each copy's nodes start in `out` (one each, unless its template repeats too).
-    let mut starts = Vec::with_capacity(repeat.times);
-    for j in 0..repeat.times {
-        let start = out.len();
-        starts.push(start);
-        let copy = fill_index(&node, &repeat.name, &index(j));
-        expand(&copy, templates, tokens, &format!("{parent}/{start}"), depth, out)?;
-        if let Some(count) = &repeat.count {
-            for made in &mut out[start..] {
-                let Json::Object(fields) = made else { unreachable!("a node expands into objects") };
-                if fields.contains_key("present") {
+impl Form<'_> {
+    /// Expand `node`, which repeats as `repeat` says ([`Repeat`]), into its copies in `out`.
+    fn expand_repeat(
+        &self,
+        node: Map<String, Json>,
+        repeat: &Json,
+        path: &str,
+        depth: u32,
+        out: &mut Vec<Json>,
+    ) -> Result<(), String> {
+        let node = Json::Object(node);
+        let key = node.get("id").and_then(Json::as_str).unwrap_or(path);
+        if path == "root" {
+            return Err("root: the root cannot repeat".into());
+        }
+        let repeat: Repeat =
+            serde_json::from_value(substitute(repeat, &self.tokens)).map_err(|e| format!("{key}: `repeat`: {e}"))?;
+        if let Some(count) = &repeat.count
+            && !matches!(Cond::parse(count), Ok(Cond { test: Test::Truthy, .. }))
+        {
+            return Err(format!("{key}: a repeat's `count` names a value, \"$name\", not {count:?}"));
+        }
+        let index = |j: usize| Map::from_iter([(repeat.name.clone(), Json::from(j))]);
+        let parent = path.rsplit_once('/').map_or(path, |(parent, _)| parent);
+        // Where each copy's nodes start in `out` (one each, unless its template repeats too).
+        let mut starts = Vec::with_capacity(repeat.times);
+        for j in 0..repeat.times {
+            let start = out.len();
+            starts.push(start);
+            let copy = fill_index(&node, &repeat.name, &index(j));
+            self.expand(copy, &format!("{parent}/{start}"), depth, out)?;
+            if let Some(count) = &repeat.count {
+                for made in &mut out[start..] {
+                    let Json::Object(fields) = made else { unreachable!("a node expands into objects") };
+                    if fields.contains_key("present") {
+                        return Err(format!(
+                            "{key}: a repeat with a `count` decides whether each copy is `present`, and it has a `present` of its own"
+                        ));
+                    }
+                    fields.insert("present".into(), Json::String(format!("{count} > {j}")));
+                }
+            }
+        }
+        // An id found in two copies: they would share one node's state.
+        let mut copy_of = HashMap::new();
+        for (j, start) in starts.iter().enumerate() {
+            let end = starts.get(j + 1).copied().unwrap_or(out.len());
+            let mut ids = Vec::new();
+            out[*start..end].iter().for_each(|made| ids_in(made, &mut ids));
+            for id in ids {
+                if copy_of.insert(id, j).is_some_and(|other| other != j) {
                     return Err(format!(
-                        "{key}: a repeat with a `count` decides whether each copy is `present`, and it has a `present` of its own"
+                        "{key}: ids in a repeat must name its index (`{id}` is the same in every copy: write `@{{{}}}` in it)",
+                        repeat.name
                     ));
                 }
-                fields.insert("present".into(), Json::String(format!("{count} > {j}")));
             }
         }
+        Ok(())
     }
-    // An id found in two copies: they would share one node's state.
-    let mut copy_of = HashMap::new();
-    for (j, start) in starts.iter().enumerate() {
-        let end = starts.get(j + 1).copied().unwrap_or(out.len());
-        let mut ids = Vec::new();
-        out[*start..end].iter().for_each(|made| ids_in(made, &mut ids));
-        for id in ids {
-            if copy_of.insert(id, j).is_some_and(|other| other != j) {
-                return Err(format!(
-                    "{key}: ids in a repeat must name its index (`{id}` is the same in every copy: write `@{{{}}}` in it)",
-                    repeat.name
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 /// `json` with `@{name}` filled in as `index` says in its strings, but for the nodes in it that
@@ -693,15 +827,15 @@ fn ids_in<'j>(json: &'j Json, out: &mut Vec<&'j str>) {
     }
 }
 
-/// `over` on top of `into`: objects key by key, anything else replaced.
-fn merge(into: &mut Json, over: &Json) {
-    match (into, over) {
-        (Json::Object(into), Json::Object(over)) => {
-            for (k, v) in over {
-                merge(into.entry(k.clone()).or_insert(Json::Null), v);
+/// The fields `over` on top of those of `into`: objects key by key, anything else replaced.
+fn lay_over(into: &mut Map<String, Json>, over: Map<String, Json>) {
+    for (name, over) in over {
+        match (into.get_mut(&name), over) {
+            (Some(Json::Object(into)), Json::Object(over)) => lay_over(into, over),
+            (_, over) => {
+                into.insert(name, over);
             }
         }
-        (into, over) => *into = over.clone(),
     }
 }
 
@@ -727,17 +861,7 @@ fn substitute(json: &Json, args: &Map<String, Json>) -> Json {
                         other => return other.clone(),
                     }
                 }
-                let mut next = out.clone();
-                for (name, value) in args {
-                    let text = match value {
-                        Json::String(t) => t.clone(),
-                        other => other.to_string(),
-                    };
-                    next = next.replace(&format!("@{{{name}}}"), &text);
-                }
-                if next == out {
-                    break;
-                }
+                let Some(next) = filled(&out, args) else { break };
                 out = next;
             }
             Json::String(out)
@@ -746,6 +870,30 @@ fn substitute(json: &Json, args: &Map<String, Json>) -> Json {
         Json::Object(map) => Json::Object(map.iter().map(|(k, v)| (k.clone(), substitute(v, args))).collect()),
         other => other.clone(),
     }
+}
+
+/// `text` with every `@{name}` in it that `args` has filled in, but for those built of others: these
+/// come once those are. None: there is none.
+fn filled(text: &str, args: &Map<String, Json>) -> Option<String> {
+    let mut out = String::new();
+    // What of `text` is written, and what of it is looked through.
+    let (mut written, mut seen) = (0, 0);
+    while let Some(open) = text[seen..].find("@{").map(|at| seen + at) {
+        seen = open + 2;
+        let name = match (text[seen..].find('}'), text[seen..].find("@{")) {
+            (Some(close), inner) if inner.is_none_or(|inner| close < inner) => &text[seen..seen + close],
+            _ => continue,
+        };
+        let Some(value) = args.get(name) else { continue };
+        out.push_str(&text[written..open]);
+        match value {
+            Json::String(t) => out.push_str(t),
+            other => out.push_str(&other.to_string()),
+        }
+        seen += name.len() + 1;
+        written = seen;
+    }
+    (written > 0).then(|| out + &text[written..])
 }
 
 // ---- nodes ----------------------------------------------------------------------------------
@@ -789,6 +937,9 @@ pub(crate) struct NodeSpec {
     /// While false the node is out of the layout too (`display: none`), so its siblings close up:
     /// a row holding as many chips as there are this frame. `visible` keeps its place.
     pub present: Option<Cond>,
+    /// Draws it and everything in it so many times as large: every length in them, their own places
+    /// among their siblings and what they bind in reference pixels included. 1 by default.
+    pub zoom: Option<f32>,
     /// Seconds to ease opacity changes over.
     pub fade: f32,
     pub shadow: Option<Shadow>,
@@ -1732,6 +1883,136 @@ mod tests {
         move |path| list.iter().find(|(p, _)| *p == path).map(|(_, s)| s.as_bytes().to_vec())
     }
 
+    /// The document's tree as it is written.
+    fn tree(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Json, String> {
+        trees(path, files).map(|mut trees| trees.swap_remove(0).1)
+    }
+
+    /// The document at `path` as it is written.
+    fn load(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Document, String> {
+        super::load(path, files).map(|mut loaded| loaded.forms.swap_remove(0))
+    }
+
+    /// The trees of a document with the forms `small` and, like it, `tall`, of `root` and `templates`.
+    fn formed(templates: &str, root: &str) -> Result<[Json; 3], String> {
+        let doc = format!(
+            r#"{{"tokens": {{"size": 10, "wide": 100}}, "templates": {{{templates}}}, "root": {root}, "screens": [
+                {{"name": "small", "scale": 0.5, "min_width": 100, "min_height": 100, "tokens": {{"size": 20}}}},
+                {{"name": "tall", "like": "small", "scale": 0.5, "min_width": 50, "min_height": 200, "tokens": {{"wide": 60}}}}
+            ]}}"#
+        );
+        let trees = trees("doc.json", &|_| Some(doc.clone().into_bytes()))?;
+        assert_eq!(trees.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["full", "small", "tall"]);
+        Ok(trees.into_iter().map(|(_, tree)| tree).collect::<Vec<_>>().try_into().unwrap())
+    }
+
+    #[test]
+    fn a_form_is_the_document_with_what_it_says_for_that_form_laid_over_it() {
+        let trees = formed(
+            "",
+            r#"{"children": [{"id": "map", "style": {"width": "@{wide}", "height": "@{size}", "left": 1},
+                 "on": {"small": {"style": {"left": 2}, "opacity": 0.5}, "tall": {"style": {"left": 3}}}}]}"#,
+        )
+        .unwrap();
+        let map = trees.each_ref().map(|tree| &tree["children"][0]);
+        assert_eq!(map.map(|map| map["style"]["left"].as_i64().unwrap()), [1, 2, 3], "merged key by key");
+        assert_eq!(
+            map.map(|map| map["style"]["height"].as_i64().unwrap()),
+            [10, 20, 20],
+            "its tokens, and what it is like's"
+        );
+        assert_eq!(map.map(|map| map["style"]["width"].as_i64().unwrap()), [100, 100, 60]);
+        assert_eq!(map.map(|map| map.get("opacity").and_then(Json::as_f64)), [None, Some(0.5), Some(0.5)]);
+        assert!(map.iter().all(|map| map.get("on").is_none()));
+    }
+
+    #[test]
+    fn a_template_says_what_it_is_on_a_form_and_its_instance_has_the_last_word() {
+        let slip = r#""slip": {"style": {"width": 100, "height": 30, "top": "@{at}"}, "on": {"small": {"style": {"width": 80, "height": 40}}}}"#;
+        let trees = formed(
+            slip,
+            r#"{"children": [
+                {"use": "slip", "args": {"at": 1}},
+                {"use": "slip", "args": {"at": 1}, "style": {"width": 90}},
+                {"use": "slip", "args": {"at": 1}, "style": {"width": 90}, "on": {"small": {"args": {"at": 5}, "style": {"width": 70}}}}]}"#,
+        )
+        .unwrap();
+        let small: Vec<_> =
+            trees[1]["children"].as_array().unwrap().iter().map(|slip| slip["style"].to_string()).collect();
+        assert_eq!(
+            small,
+            [
+                r#"{"height":40,"top":1,"width":80}"#,
+                r#"{"height":40,"top":1,"width":90}"#,
+                r#"{"height":40,"top":5,"width":70}"#,
+            ]
+        );
+        assert_eq!(trees[0]["children"][2]["style"]["width"], 90);
+    }
+
+    #[test]
+    fn a_node_may_be_left_out_of_a_form_or_be_in_some_alone() {
+        let trees = formed(
+            r#""gone": {"id": "gone", "on": {"small": null}}"#,
+            r#"{"children": [
+                {"id": "always"},
+                {"use": "gone"},
+                {"id": "small", "on": {"full": null}},
+                {"id": "tall", "on": {"full": null, "small": null, "tall": {}}},
+                {"id": "wide-@{i}", "repeat": {"times": 2}, "on": {"tall": null, "small": {"repeat": {"times": 1}}}}]}"#,
+        )
+        .unwrap();
+        let ids = |tree: &Json| {
+            tree["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c["id"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&trees[0]), ["always", "gone", "wide-0", "wide-1"]);
+        assert_eq!(ids(&trees[1]), ["always", "small", "wide-0"]);
+        assert_eq!(ids(&trees[2]), ["always", "small", "tall"]);
+    }
+
+    #[test]
+    fn what_a_form_cannot_be_is_refused() {
+        for (root, why) in [
+            (r#"{"on": {"smal": {}}}"#, "`smal` is none of the document's `screens`"),
+            (r#"{"on": {"small": 3}}"#, "fields of the node, or null, not 3"),
+            (r#"{"on": 3}"#, "not 3"),
+            (r#"{"on": {"small": null}}"#, "the root is in every form"),
+        ] {
+            let error = formed("", root).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+        let like = r#"{"root": {}, "screens": [
+            {"name": "small", "like": "tall", "scale": 1, "min_width": 1, "min_height": 1},
+            {"name": "tall", "scale": 1, "min_width": 1, "min_height": 1}]}"#;
+        let error = super::load("doc.json", &|_| Some(like.into())).err().unwrap();
+        assert!(error.contains("`small` is like `tall`, and none before it is"), "{error}");
+        // What is wrong with one form is said to be.
+        let wrong = r#"{"root": {"children": [{"on": {"small": {"opacty": 1}}}]}, "screens": [
+            {"name": "small", "scale": 1, "min_width": 1, "min_height": 1}]}"#;
+        let error = super::load("doc.json", &|_| Some(wrong.into())).err().unwrap();
+        assert!(error.starts_with("on `small`: root/0:"), "{error}");
+    }
+
+    #[test]
+    fn no_text_of_a_form_is_set_smaller_than_its_least() {
+        let doc = r#"{"root": {"children": [
+                {"kind": "text", "text": "a", "size": 14}, {"kind": "text", "text": "a", "size": 30}, {"kind": "text", "text": "a"},
+                {"zoom": 0.5, "children": [{"kind": "text", "text": "a", "size": 14}, {"zoom": 3, "kind": "text", "text": "a", "size": 14}]}]},
+            "screens": [{"name": "small", "scale": 0.6, "min_width": 1, "min_height": 1, "least_text": 20}]}"#;
+        let loaded = super::load("doc.json", &|_| Some(doc.into())).unwrap();
+        let drawn = |form: usize| {
+            let nodes = loaded.forms[form].nodes.iter();
+            nodes.filter(|n| n.text.is_some()).map(|n| n.spec.size.unwrap() * n.zoom).collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(0), [14.0, 30.0, 16.0, 7.0, 21.0]);
+        assert_eq!(drawn(1), [20.0, 30.0, 20.0, 20.0, 21.0]);
+    }
+
     #[test]
     fn kits_lend_tokens_and_templates_and_the_document_overrides_them() {
         let files = files(&[
@@ -1839,7 +2120,10 @@ mod tests {
         let doc = load("doc.json", &files).unwrap();
         let seg = &doc.nodes[1].spec;
         let present = seg.present.as_ref().unwrap();
-        assert_eq!((present.bound.name.as_str(), present.test), ("plate.2.segments", Test::Compare(Compare::Above, 3.0)));
+        assert_eq!(
+            (present.bound.name.as_str(), present.test),
+            ("plate.2.segments", Test::Compare(Compare::Above, 3.0))
+        );
         assert_eq!(seg.visible.as_ref().unwrap().test, Test::Compare(Compare::AtMost, 0.25));
         let malformed = files_of(r#"{"root": {"children": [{"visible": "$hp >"}]}}"#);
         let error = load("doc.json", &malformed).err().unwrap();
@@ -1872,7 +2156,8 @@ mod tests {
 
     #[test]
     fn a_repeat_with_a_count_has_each_copy_present_while_the_value_is_more_than_its_index() {
-        let files = files_of(r#"{"root": {"children": [{"repeat": {"times": 2, "count": "$pips"}, "id": "pip-@{i}"}]}}"#);
+        let files =
+            files_of(r#"{"root": {"children": [{"repeat": {"times": 2, "count": "$pips"}, "id": "pip-@{i}"}]}}"#);
         let tree = tree("doc.json", &files).unwrap();
         assert_eq!(tree["children"][0]["present"], "$pips > 0");
         assert_eq!(tree["children"][1]["present"], "$pips > 1");
@@ -1893,7 +2178,10 @@ mod tests {
         let inner: Vec<_> =
             row["children"].as_array().unwrap().iter().map(|c| c.get("id").unwrap_or(&c["text"]).clone()).collect();
         assert_eq!(inner, ["cell-1-0", "cell-1-1", "cell-1-2", "inner 0", "inner 1"]);
-        assert_eq!(row["children"][2]["present"], "$row.1.cells > 2", "the outer index filled in before the inner repeats");
+        assert_eq!(
+            row["children"][2]["present"], "$row.1.cells > 2",
+            "the outer index filled in before the inner repeats"
+        );
     }
 
     #[test]
@@ -1907,7 +2195,10 @@ mod tests {
         for (root, why) in [
             (r#"{"repeat": {"times": 2}}"#, "the root cannot repeat"),
             (r#"{"children": [{"repeat": {"times": 2}, "id": "pip"}]}"#, "ids in a repeat must name its index"),
-            (r#"{"children": [{"repeat": {"times": 2}, "children": [{"id": "dot"}]}]}"#, "`dot` is the same in every copy"),
+            (
+                r#"{"children": [{"repeat": {"times": 2}, "children": [{"id": "dot"}]}]}"#,
+                "`dot` is the same in every copy",
+            ),
             (r#"{"children": [{"repeat": {"times": 2, "count": "$n"}, "present": "$on"}]}"#, "a `present` of its own"),
             (r#"{"children": [{"repeat": {"times": 2, "count": "$n > 1"}}]}"#, "`count` names a value"),
             (r#"{"children": [{"repeat": {"times": 2, "of": 3}}]}"#, "unknown field `of`"),

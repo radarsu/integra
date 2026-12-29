@@ -4,18 +4,18 @@
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
-use crate::attention::{self, Facing, Now, Stance};
-use crate::doc::{self, Color, Document, Kind, Leave, NodeSpec, Radius, SoundOn};
-use crate::quads::{bounds, grown};
-use crate::text::Font;
-use crate::value::Lookup;
-use crate::{Atlas, Quad, Report, Sound, Value};
 use super::draw::{Pose, Rising};
 use super::kept::{Kept, Part, Piece, Quads, Reports};
 use super::labels::Labels;
 use super::layout::{Laid, Placed};
 use super::pictures::{Glyphs, Icon, Picture};
 use super::{bound, condition, number};
+use crate::attention::{self, Facing, Now, Stance};
+use crate::doc::{self, Color, Document, Kind, Leave, Node, NodeSpec, Radius, SoundOn};
+use crate::quads::{bounds, grown};
+use crate::text::Font;
+use crate::value::Lookup;
+use crate::{Atlas, Quad, Report, Sound, Value};
 
 /// Animation state of one node, kept between frames by key.
 #[derive(Clone, Default)]
@@ -50,6 +50,11 @@ pub(super) struct NodeState {
 }
 
 impl NodeState {
+    /// How opaque it is of its own.
+    pub fn opacity(&self) -> f32 {
+        self.opacity
+    }
+
     /// Whether a node with `present` is in the layout this frame: it is `present`, or it is leaving
     /// and has not gone yet. Asked once a frame while something leaves (it runs its leaving on).
     pub fn stays(
@@ -153,7 +158,7 @@ impl Above {
 }
 
 /// Less opaque than this is not shown.
-const SEEN: f32 = 0.002;
+pub(super) const SEEN: f32 = 0.002;
 
 pub(super) struct Painter<'a> {
     pub doc: &'a Document,
@@ -190,6 +195,7 @@ pub(super) struct Painter<'a> {
     pub clock: f32,
     /// This frame's number, from 1.
     pub frame: u64,
+    /// Pixels to a reference pixel, but for what a node's [`zoom`](Node::zoom) makes of it.
     pub scale: f32,
     pub viewport: [f32; 2],
     /// The document's keep-clear zones on this screen: `[left, top, right, bottom]`.
@@ -334,8 +340,8 @@ impl<'a> Painter<'a> {
         let laid = self.layout.placed[at];
         let read = self.read(spec);
         let placed = self.placement(at, above.shown * read.target > 0.0);
-        let mut rect = self.put(spec, &laid, above.origin, placed);
-        let mut landed = self.put(spec, &laid, above.landed, placed);
+        let mut rect = self.put(node, &laid, above.origin, placed);
+        let mut landed = self.put(node, &laid, above.landed, placed);
         // A label goes where it was placed this frame, from its parent's top left (or nowhere).
         let label = spec
             .label
@@ -413,17 +419,18 @@ impl<'a> Painter<'a> {
         }
         // Reports say where it lands (`landed`), not where an entrance has it on the way.
         let mut grow = 1.0;
+        let scale = self.scale * node.zoom;
         if let Some(enter) = &spec.enter {
-            rect[0] += enter.from[0] * (1.0 - entrance.moved) * self.scale;
-            rect[1] += enter.from[1] * (1.0 - entrance.moved) * self.scale;
+            rect[0] += enter.from[0] * (1.0 - entrance.moved) * scale;
+            rect[1] += enter.from[1] * (1.0 - entrance.moved) * scale;
             // How much it has it grown (1: as laid out).
             if enter.scale != 1.0 {
                 grow = 1.0 + (enter.scale - 1.0) * (1.0 - entrance.moved);
             }
         }
         if let Some(leave) = &spec.leave {
-            rect[0] += leave.to[0] * gone * gone * self.scale;
-            rect[1] += leave.to[1] * gone * gone * self.scale;
+            rect[0] += leave.to[0] * gone * gone * scale;
+            rect[1] += leave.to[1] * gone * gone * scale;
         }
 
         // Shrunk with everything under it, about the point of it that stays put.
@@ -543,9 +550,10 @@ impl<'a> Painter<'a> {
         if shown || !held.seen { placed } else { held.placed }
     }
 
-    /// A node of `spec` laid out as `laid` in what starts at `origin`, put where its `at` and
-    /// `translate` say, by `placed` ([`Painter::placement`]).
-    pub(super) fn put(&self, spec: &NodeSpec, laid: &Placed, origin: [f32; 2], placed: [f32; 4]) -> [f32; 4] {
+    /// `node` laid out as `laid` in what starts at `origin`, put where its `at` and `translate` say,
+    /// by `placed` ([`Painter::placement`]).
+    pub(super) fn put(&self, node: &Node, laid: &Placed, origin: [f32; 2], placed: [f32; 4]) -> [f32; 4] {
+        let spec = &node.spec;
         let [w, h] = laid.size;
         let mut rect = [origin[0] + laid.at[0], origin[1] + laid.at[1], w, h];
         if spec.at.is_some() {
@@ -556,8 +564,8 @@ impl<'a> Painter<'a> {
             rect[1] = y.clamp(0.0, (vh - h).max(0.0)).round();
         }
         if spec.translate.is_some() {
-            rect[0] += placed[2] * self.scale;
-            rect[1] += placed[3] * self.scale;
+            rect[0] += placed[2] * self.scale * node.zoom;
+            rect[1] += placed[3] * self.scale * node.zoom;
         }
         rect
     }
@@ -577,13 +585,14 @@ impl<'a> Painter<'a> {
             }
         }
     }
+}
 
-    pub(super) fn radius(&self, radius: Radius, w: f32, h: f32) -> f32 {
-        match radius {
-            Radius::None => 0.0,
-            Radius::Px(r) => (r * self.scale).min(w.min(h) / 2.0),
-            Radius::Full => w.min(h) / 2.0,
-        }
+/// The corners of a box `w` by `h` pixels, `scale` of them to a reference pixel.
+pub(super) fn radius(radius: Radius, w: f32, h: f32, scale: f32) -> f32 {
+    match radius {
+        Radius::None => 0.0,
+        Radius::Px(r) => (r * scale).min(w.min(h) / 2.0),
+        Radius::Full => w.min(h) / 2.0,
     }
 }
 

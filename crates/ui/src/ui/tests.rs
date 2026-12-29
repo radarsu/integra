@@ -7,8 +7,8 @@ use integra_math::random::Rng;
 
 use super::*;
 use crate::attention::Moment;
-use crate::{Quad, Sound, raster};
 use crate::quads::{FULL, bounds, grown, grown_about, rect_quad};
+use crate::{Quad, Sound, raster};
 
 /// A 12-unit picture in nine parts of 4: red corners, green edges, and a middle of a white and
 /// a blue column 2 units wide each, so a repeat and a stretch tell apart.
@@ -258,9 +258,8 @@ fn an_entrance_that_does_not_fade_is_there_whole_from_its_first_frame() {
         // Shown: how wide and how opaque it is drawn in each frame from the first (nothing: not
         // drawn).
         values.set("on", true);
-        let drawn = |ui: &mut Ui| {
-            ui.frame(500.0, 500.0, &values, 1.0 / 60.0).quads.first().map(|q| (q.rect[2], q.color[3]))
-        };
+        let drawn =
+            |ui: &mut Ui| ui.frame(500.0, 500.0, &values, 1.0 / 60.0).quads.first().map(|q| (q.rect[2], q.color[3]));
         (0..30).map(|_| drawn(&mut ui)).collect::<Vec<Option<(f32, f32)>>>()
     };
     let struck = seal(r#"{"scale": 1.5, "time": 0.12, "curve": "back", "fade": false}"#);
@@ -756,7 +755,11 @@ fn labels_keep_clear_of_those_placed_before_them_and_first_ones_go_first() {
     at(&mut values, "q", 70.0, 40.0);
     values.set("q.lit", false);
     ui.frame(500.0, 500.0, &values, 0.0);
-    assert_eq!((landed(&ui, "p-name").0[1], landed(&ui, "q-name").0[1]), (101.0, 79.0), "p under, q over: p went first");
+    assert_eq!(
+        (landed(&ui, "p-name").0[1], landed(&ui, "q-name").0[1]),
+        (101.0, 79.0),
+        "p under, q over: p went first"
+    );
     values.set("q.lit", true);
     ui.frame(500.0, 500.0, &values, 0.0);
     assert_eq!((landed(&ui, "p-name").0[1], landed(&ui, "q-name").0[1]), (79.0, 101.0), "q first now");
@@ -812,7 +815,10 @@ fn what_a_label_cannot_do_is_refused_and_a_document_without_one_places_none() {
         (format!(r#"{{"children": [{{{label}, "obstacle": "map"}}]}}"#), "a label is no obstacle"),
         (r#"{"children": [{"obstacle": "map"}]}"#.to_owned(), "no label is in it"),
         (format!(r#"{{"children": [{{{label}, "children": [{{"obstacle": "map"}}]}}]}}"#), "under label"),
-        (r#"{"children": [{"label": {"group": "map", "around": [0, 0]}}]}"#.to_owned(), "expected an array of length 3"),
+        (
+            r#"{"children": [{"label": {"group": "map", "around": [0, 0]}}]}"#.to_owned(),
+            "expected an array of length 3",
+        ),
     ] {
         let doc = format!(r#"{{"root": {root}}}"#);
         let err = Ui::load("doc.json", &move |_: &str| Some(doc.clone().into_bytes())).err().expect("refused").0;
@@ -824,7 +830,11 @@ fn what_a_label_cannot_do_is_refused_and_a_document_without_one_places_none() {
 /// A 400-wide bar of red over nothing at (50, 50), its trail green and, with `rise`, its promise
 /// blue and its light white; `$value` its value.
 fn bar_of(rise: bool) -> Ui {
-    let rise = if rise { r##", "rise": {"color": "#0000ff", "rate": 0.5, "glint": {"color": "#ffffff", "opacity": 1.0, "fade": 0.3}}"## } else { "" };
+    let rise = if rise {
+        r##", "rise": {"color": "#0000ff", "rate": 0.5, "glint": {"color": "#ffffff", "opacity": 1.0, "fade": 0.3}}"##
+    } else {
+        ""
+    };
     ui_of(&format!(
         r##"{{"kind": "bar", "style": {{"position": "absolute", "left": 50, "top": 50, "width": 400, "height": 12}},
             "color": "#ff0000", "value": "$value", "ease": 0.08,
@@ -1070,7 +1080,8 @@ fn what_is_kept_is_what_would_be_painted_afresh() {
             // The foe goes about, and the moment and its light change now and then.
             if stirs > 0 {
                 let from = [r.unit(), r.unit()];
-                clear[r.below(2) as usize] = [from[0], from[1], from[0] + r.range(0.0, 0.4), from[1] + r.range(0.0, 0.4)];
+                clear[r.below(2) as usize] =
+                    [from[0], from[1], from[0] + r.range(0.0, 0.4), from[1] + r.range(0.0, 0.4)];
                 if r.below(8) == 0 {
                     let tension = r.below(4) as f32 / 3.0;
                     moment = Moment { tension, light: r.unit(), about: ["", "Gate"][r.below(2) as usize], ..moment };
@@ -1096,7 +1107,10 @@ fn what_is_kept_is_what_would_be_painted_afresh() {
             let (got, want) = (kept.quads.all(), afresh.quads.all());
             assert_eq!(got.len(), want.len(), "seed {seed}, frame {frame}: as many quads");
             for (i, (got, want)) in got.iter().zip(want).enumerate() {
-                assert!(bytemuck::bytes_of(got) == bytemuck::bytes_of(want), "seed {seed}, frame {frame}: quad {i}: {got:?}, not {want:?}");
+                assert!(
+                    bytemuck::bytes_of(got) == bytemuck::bytes_of(want),
+                    "seed {seed}, frame {frame}: quad {i}: {got:?}, not {want:?}"
+                );
             }
             let told = |ui: &Ui| serde_json::to_value(ui.report()).unwrap();
             assert_eq!(told(&kept), told(&afresh), "seed {seed}, frame {frame}: the report");
@@ -1107,4 +1121,104 @@ fn what_is_kept_is_what_would_be_painted_afresh() {
         assert!(quads > 20_000, "seed {seed}: it shows something ({quads} quads)");
         assert!(stood > 500, "seed {seed}: and much of it stood ({stood} pieces)");
     }
+}
+
+/// A document with a form for a small screen: on it the bar is higher and the card has gone.
+fn formed() -> Ui {
+    let doc = br##"{
+        "reference_height": 400,
+        "fonts": [{"name": "test", "src": "test.ttf"}],
+        "screens": [{"name": "small", "scale": 0.5, "min_width": 100, "min_height": 200, "least_text": 24}],
+        "root": {"style": {"flex_direction": "column", "align_items": "start"}, "children": [
+            {"id": "card", "fill": "#fff", "style": {"width": 50, "height": 50}, "on": {"small": null}},
+            {"id": "bar", "kind": "bar", "value": "$hp", "ease": 0.5, "enter": {"from": [0, 40], "time": 1},
+             "style": {"width": 100, "height": 10}, "on": {"small": {"style": {"height": 30}}}},
+            {"id": "word", "kind": "text", "text": "word", "size": 12, "on": {"small": {"visible": "$said"}}}
+        ]}
+    }"##;
+    let files = |path: &str| match path {
+        "test.json" => Some(doc.to_vec()),
+        "test.ttf" => Some(include_bytes!("../../fixtures/SasameSerif-Medium.ttf").to_vec()),
+        _ => None,
+    };
+    Ui::load("test.json", &files).unwrap()
+}
+
+#[test]
+fn a_small_screen_shows_the_form_made_for_it_and_what_both_have_carries_on() {
+    let mut ui = formed();
+    let mut values = Values::new();
+    values.set("hp", 1.0);
+    values.set("said", true);
+    for _ in 0..8 {
+        ui.frame(600.0, 400.0, &values, 0.25);
+    }
+    let named = |ui: &Ui| ui.report().nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+    assert_eq!((ui.report().form.as_str(), ui.report().scale), ("full", 1.0));
+    assert_eq!(named(&ui), ["card", "bar", "word"]);
+    assert_eq!(landed(&ui, "bar").0, [0.0, 50.0, 100.0, 10.0]);
+    let full = |ui: &Ui| ui.quads.all().iter().map(|quad| quad.rect).collect::<Vec<_>>();
+
+    // Half as tall it is drawn at half the size, and then no smaller.
+    ui.frame(300.0, 200.0, &values, 0.0);
+    assert_eq!((ui.report().form.as_str(), ui.report().scale), ("full", 0.5));
+    ui.frame(300.0, 180.0, &values, 0.0);
+    assert_eq!((ui.report().form.as_str(), ui.report().scale), ("small", 0.5));
+    assert_eq!(named(&ui), ["bar", "word"]);
+    assert_eq!(landed(&ui, "bar").0, [0.0, 0.0, 50.0, 15.0]);
+    assert_eq!(full(&ui)[0], [0.0, 0.0, 50.0, 15.0], "its entrance is not played again, nor its bar filled");
+
+    // And back.
+    ui.frame(600.0, 400.0, &values, 0.0);
+    assert_eq!(named(&ui), ["card", "bar", "word"]);
+    assert!(full(&ui).contains(&[0.0, 50.0, 100.0, 10.0]));
+    assert!(ui.report().warnings.is_empty(), "{:?}", ui.report().warnings);
+}
+
+#[test]
+fn a_sharp_screen_shows_the_form_for_how_large_it_looks() {
+    let mut ui = formed();
+    let mut values = Values::new();
+    values.set("hp", 1.0);
+    values.set("said", true);
+    ui.frame(900.0, 540.0, &values, 0.0);
+    assert_eq!(ui.report().form, "full");
+    ui.set_density(3.0);
+    ui.frame(900.0, 540.0, &values, 0.0);
+    assert_eq!((ui.report().form.as_str(), ui.report().scale), ("small", 1.5));
+}
+
+#[test]
+fn the_texts_a_frame_shows_say_how_large_they_are() {
+    let mut ui = formed();
+    let mut values = Values::new();
+    values.set("hp", 1.0);
+    values.set("said", true);
+    ui.frame(600.0, 400.0, &values, 0.0);
+    let texts = |ui: &Ui| ui.texts().into_iter().map(|t| (t.node, t.text, t.size)).collect::<Vec<_>>();
+    assert_eq!(texts(&ui), [("word".into(), "word".into(), 12.0)]);
+    ui.frame(200.0, 180.0, &values, 0.0);
+    assert_eq!(texts(&ui), [("word".into(), "word".into(), 12.0)], "24 of the small form's, at half the size");
+    values.set("said", false);
+    ui.frame(200.0, 180.0, &values, 0.0);
+    assert!(texts(&ui).is_empty(), "hidden, it is not shown");
+}
+
+#[test]
+fn a_node_zoomed_is_drawn_so_much_larger_with_everything_in_it() {
+    let mut ui = ui_of(
+        r##"{"id": "map", "zoom": 0.5, "extent": ["$w", 100], "style": {"position": "absolute", "left": 40, "top": 20},
+            "children": [
+              {"id": "mark", "fill": "#fff", "radius": 4, "translate": ["$x", 10],
+               "style": {"position": "absolute", "width": 20, "height": 20}},
+              {"id": "twice", "zoom": 4, "style": {"position": "absolute", "right": 0, "bottom": 0, "width": 10, "height": 10}}]}"##,
+    );
+    let mut values = Values::new();
+    values.set("w", 200.0);
+    values.set("x", 60.0);
+    let mark = ui.frame(500.0, 500.0, &values, 0.0).quads[0];
+    assert_eq!(landed(&ui, "map").0, [20.0, 10.0, 100.0, 50.0], "its own lengths too");
+    assert_eq!(landed(&ui, "mark").0, [50.0, 15.0, 10.0, 10.0], "a place bound in reference pixels");
+    assert_eq!(mark.shape[0], 2.0, "its corners");
+    assert_eq!(landed(&ui, "twice").0, [100.0, 40.0, 20.0, 20.0], "one in another, both");
 }

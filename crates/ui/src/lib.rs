@@ -76,6 +76,11 @@
 //! Lengths are in reference pixels (a screen `reference_height` tall, 1080 by default) and scale
 //! with the real screen; colours are CSS-style sRGB hex.
 //!
+//! **Small screens.** Scaled down to a phone everything would be there and nothing readable, so a
+//! document may have other forms ([`screens`]): what it leaves out, sets larger and puts elsewhere
+//! there, drawn at a size of its own. [`Ui::frame`] shows the one the screen has room for, and
+//! [`Ui::texts`] says how large the words came out.
+//!
 //! **What is under the pointer.** [`Report::hit`] names the nodes with an `id` under a point of
 //! the screen, topmost first, against where the last frame laid them out, so a program holds up a
 //! tip or lights what is pointed at without measuring the layout itself.
@@ -98,12 +103,13 @@ pub mod notices;
 pub mod pin;
 mod quads;
 pub mod raster;
+pub mod screens;
 pub mod shape;
 pub mod text;
 mod ui;
 mod value;
 
 pub use atlas::Atlas;
-pub use frame::{AtlasReport, NodeReport, Paint, Quad, Report, Sound};
+pub use frame::{AtlasReport, NodeReport, Paint, Quad, Report, Sound, TextReport};
 pub use ui::{Ui, UiError};
 pub use value::{Figure, Leaf, Rows, Table, Value, Values};

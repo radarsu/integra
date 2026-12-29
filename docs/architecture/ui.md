@@ -106,7 +106,57 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
   were a frame ago stands as it was painted, in its row of the frame's quads. Only what changed is
   laid out and painted, and only the changed range of quads is written, so an eased value comes to
   rest exactly (within a ten-thousandth of where it is going it is there).
+- **A small screen gets its own form.** A document is written for one screen and drawn larger or
+  smaller with the real one; on one where that would make its words too small to read it shows a
+  form written for it instead: fewer things, at a size that reads ([Small screens](#small-screens)).
 - **Presentation only.** Like models, UI never enters the simulation.
+
+## Small screens
+
+Drawn whole at a phone's size, an interface written for a monitor is a picture of an interface: a
+third of the size, every word of it. A document may have other forms for such screens, its
+`screens`, and any node says what is different in one of them with `on`.
+
+```json
+{ "reference_height": 1080, "min_width": 1700,
+  "screens": [
+    { "name": "compact", "scale": 0.6, "min_width": 1100, "min_height": 560, "least_text": 20,
+      "tokens": { "size-text": 23 }, "keep_clear": [{ "name": "view", "bottom": "30%" }] },
+    { "name": "upright", "like": "compact", "scale": 0.6, "min_width": 600, "min_height": 1100 } ],
+  "root": { "children": [
+    { "id": "map", "style": { "width": 240 }, "on": { "compact": { "zoom": 0.7 }, "upright": { "style": { "top": 20 } } } },
+    { "id": "legend", "on": { "compact": null } },
+    { "id": "legend-key", "on": { "full": null } } ] } }
+```
+
+- **The form drawn largest is the one shown.** The document as it is written (`"full"`) is scaled
+  by the screen's height, and down whole where it has less than `min_width`. Each of its `screens`
+  is drawn at its own `scale` wherever there is room for its `min_width` by `min_height`, and
+  smaller, whole, where there is not. Each scale follows the screen's size smoothly, so the largest
+  does: however a window is resized, what is on it changes its arrangement at one size and never
+  jumps in size. Drawn alike, the document as it is written is shown.
+- **What a screen looks, not how many pixels it has.** A `scale` is in CSS pixels to a reference
+  pixel. The program says how many of the screen's own pixels are in one (`Ui::set_density`: a
+  browser's `devicePixelRatio`), so a phone's sharp screen is as small as it is, and a page zoomed
+  in is read in larger letters.
+- **`on` is laid over the node** in that form, object by object (`style`, `args`), before it repeats
+  or its template is used: a template's own `on` first, then what the node that uses it says. `null`
+  leaves the node, and all in it, out; `"full": null` is a node only small screens have. A form
+  `like` an earlier one has all that is said for that one (its `on`, its `tokens`, its
+  `keep_clear`), and its own over it.
+- **`least_text`** is the smallest any text of the form is set, reference pixels, whatever its
+  `size` and whatever `zoom` it is in: what a screen's words may shrink to is said once.
+- **`zoom`** draws a node and all in it so many times as large, what they bind in reference pixels
+  included: a map whose marks the program places on a canvas of its own keeps its places.
+- **One screen, one tree.** The forms are read once, when the document is; a form taking over from
+  another (a window resized, a phone turned) keeps what both have as it stood, by its `id`: no bar
+  fills again, no entrance plays again.
+- **A program placing things among a document's own** asks the same question the interface does:
+  `integra_ui::screens::Screens` gives a screen's form and its scale, `pin::Eye` carries the screen
+  (`Eye::on`).
+- **Checking.** `integra ui render --size 844x390` draws a phone's (`--density 3` as sharp as one, to
+  look at) and reports the smallest text on it; `Ui::texts` gives a test every text shown, and
+  `Report::form` which form it was.
 
 ## Attention
 

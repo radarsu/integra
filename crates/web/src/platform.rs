@@ -24,6 +24,12 @@ pub fn hidden() -> bool {
     web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden())
 }
 
+/// The screen's own pixels to a CSS pixel (`devicePixelRatio`: a phone's sharp screen, a zoomed
+/// page): how many times the size it looks a canvas is drawn at ([`crate::page::physical_size`]).
+pub fn pixel_ratio() -> f32 {
+    web_sys::window().map_or(1.0, |w| w.device_pixel_ratio() as f32)
+}
+
 pub fn info(text: &str) {
     web_sys::console::info_1(&text.into());
 }

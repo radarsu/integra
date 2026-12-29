@@ -14,6 +14,11 @@
 //! turns the head and neck to a point. Points are in leg lengths from the ground under the hips
 //! at rest, on the reference [`Body`].
 //!
+//! A key says what its fingers do by the shape of the hand ([`KeyPose::hands`]): `"hands": { "r":
+//! "seal", "l": "relaxed" }`, one of [`super::hands::SHAPES`] or of the file's own `shapes`
+//! ([`Shape`]: each finger's bends). A key that says nothing leaves them to how far its `fingers` are
+//! curled ([`super::hands`]).
+//!
 //! A file whose motion carries a weapon says how it sits in the fist once ([`Blade`]: `"blade":
 //! { "grip": [-0.076, -0.03, 0], "point": [-0.34, 0, 0.94], "edge": [-1, 0, 0] }`, the game's own
 //! seat for it), and a key then says where the blade is, not how two hands are turned
@@ -53,6 +58,7 @@ use super::{
     body::Body,
     dynamics::{self, Plant},
     flow::{self, Curve, Key, Overlap},
+    hands::Shape,
     humanoid::{self, BONE_COUNT, BONES, CHAIN, PARENTS, bone},
 };
 use crate::{Quat, V3};
@@ -112,6 +118,9 @@ pub struct KeyframeFile {
     /// The weapon its keys `hold`, as it sits in the right fist.
     #[serde(default)]
     pub blade: Option<Blade>,
+    /// Shapes of a hand of its own, by the names its keys call them (over the ones every file has).
+    #[serde(default)]
+    pub shapes: BTreeMap<String, Shape>,
     pub keys: Vec<KeyPose>,
 }
 fn fps() -> f32 {
@@ -195,6 +204,10 @@ pub struct KeyPose {
     /// Where the file's [`Blade`] is held ([`Hold`]): the arms that hold it are solved.
     #[serde(default)]
     pub hold: Option<Hold>,
+    /// What each hand's fingers and thumb do (`l`, `r`): a shape by name, in place of `rotations` of
+    /// its `thumb` and `fingers`.
+    #[serde(default)]
+    pub hands: BTreeMap<String, String>,
 }
 
 /// Where a hand or a foot goes: its wrist or ankle `at` a point in model space (leg lengths; the
@@ -297,7 +310,15 @@ impl KeyframeFile {
             return Err(fail("`motion` values must be 0..2"));
         }
         let body = Body::standard();
-        let poses = self.keys.iter().map(|k| k.sample(&body, self.blade.as_ref())).collect::<Result<Vec<_>, _>>()?;
+        if let Some((name, _)) = self.shapes.iter().find(|(_, shape)| !shape.valid()) {
+            return Err(fail(format!("shape `{name}`: non-finite number").as_str()));
+        }
+        let pose = |k: &KeyPose| {
+            let mut pose = k.sample(&body, self.blade.as_ref())?;
+            k.shape_hands(&self.shapes, &mut pose)?;
+            Ok(pose)
+        };
+        let poses = self.keys.iter().map(pose).collect::<Result<Vec<_>, String>>()?;
         if self.looping {
             let (a, b) = (&poses[0], poses.last().unwrap());
             if (a.root - b.root).length() > 1e-4
@@ -445,9 +466,7 @@ impl KeyPose {
             if angles.iter().any(|v| !v.is_finite()) {
                 return Err(format!("{name}: non-finite angle"));
             }
-            let [x, y, z] = angles.map(f32::to_radians);
-            s.rotations[i] =
-                Quat::from_axis_angle(V3::Z, z) * Quat::from_axis_angle(V3::Y, y) * Quat::from_axis_angle(V3::X, x);
+            s.rotations[i] = euler(*angles);
         }
         for name in self.directions.keys() {
             if humanoid::index(name).is_none() {
@@ -476,6 +495,27 @@ impl KeyPose {
         }
         self.intend(body, blade, &mut s)?;
         Ok(s)
+    }
+
+    /// The shapes its hands take ([`KeyPose::hands`]), of the file's `own` or every file's, onto `s`.
+    fn shape_hands(&self, own: &BTreeMap<String, Shape>, s: &mut Sample) -> Result<(), String> {
+        for (side, name) in &self.hands {
+            let (hand, [thumb, fingers], mirrored) = match side.as_str() {
+                "l" => (0, [bone::THUMB_L, bone::FINGERS_L], 1.0),
+                "r" => (1, [bone::THUMB_R, bone::FINGERS_R], -1.0),
+                _ => return Err(format!("hands: `{side}` is neither `l` nor `r`")),
+            };
+            let shape = own.get(name).or_else(|| Shape::named(name));
+            let shape = shape.ok_or_else(|| format!("hands: no shape `{name}`"))?;
+            s.hands[hand] = shape.hand();
+            if [thumb, fingers].iter().any(|b| self.rotations.contains_key(BONES[*b])) {
+                return Err(format!("hands: `{side}` both shaped (`{name}`) and turned by `rotations`"));
+            }
+            let turn = shape.thumb_turn();
+            s.rotations[thumb] = Quat { y: turn.y * mirrored, z: turn.z * mirrored, ..turn };
+            s.rotations[fingers] = Quat::from_axis_angle(V3::Z, -mirrored * shape.curl());
+        }
+        Ok(())
     }
 
     /// What the key says by intent (`reach`, `hold`, `weight`, `look`), solved onto `s`.
@@ -576,6 +616,12 @@ impl KeyPose {
     }
 }
 
+/// Local [pitch X, yaw Y, roll Z] in degrees, applied X then Y then Z.
+fn euler(degrees: [f32; 3]) -> Quat {
+    let [x, y, z] = degrees.map(f32::to_radians);
+    Quat::from_axis_angle(V3::Z, z) * Quat::from_axis_angle(V3::Y, y) * Quat::from_axis_angle(V3::X, x)
+}
+
 /// Solve a limb of `s` (its upper bone, lower bone and end) so its end's joint is `at`, its
 /// middle joint pointing along `bend`; the end keeps its model-space rotation.
 fn reach(body: &Body, s: &mut Sample, [upper, lower, end]: [usize; 3], at: V3, bend: V3) {
@@ -649,6 +695,7 @@ fn easiest(span: f32, near: f32, cost: impl Fn(f32) -> f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anim::hands::Hand;
 
     fn file(json: &str) -> KeyframeFile {
         KeyframeFile::parse(json).unwrap()
@@ -682,6 +729,43 @@ mod tests {
         assert!(refused(r#"{ "time": 0, "weight": 0.5 }"#).contains("both feet"));
         let both = r#"{ "time": 0, "reach": { "hand.l": { "at": [0.3, 1.3, 0.3] } }, "directions": { "forearm.l": { "toward": [0, 1, 0] } } }"#;
         assert!(refused(both).contains("both reached for and aimed"));
+    }
+
+    #[test]
+    fn a_key_shapes_its_hands_by_name_and_the_clip_keeps_their_fingers() {
+        let json = r#"{ "name": "seal", "events": { "key": 0.2 },
+            "shapes": { "pinch": { "knuckles": [40, 20, 20, 20], "curls": [50, 30, 30, 30], "thumb": [30, 5, -20, 10, 20] } },
+            "keys": [
+            { "time": 0 },
+            { "time": 0.2, "hands": { "r": "seal", "l": "pinch" } },
+            { "time": 0.4, "hands": { "r": "seal" } } ] }"#;
+        let compiled = file(json).compile().unwrap();
+        let read = Clip::parse(&compiled.to_json()).unwrap();
+        for clip in [Clip::from_file(&compiled).unwrap(), read] {
+            let at = |time: f32| {
+                let mut s = Sample::default();
+                clip.sample(time, &mut s);
+                s
+            };
+            assert_eq!(at(0.0).hands, [Hand::default(); 2], "a key that says nothing leaves them to the curl");
+            let (said, seal) = (at(0.2), Shape::named("seal").unwrap());
+            assert!((said.hands[1].curls[3] - seal.hand().curls[3]).abs() < 1e-3 && said.hands[1].said > 0.999);
+            let own = said.hands[0].knuckles[0];
+            assert!((own - 40f32.to_radians()).abs() < 1e-3, "its own shape: {own}");
+            // A body with one bone for a thumb has it turned as the shapes say, mirrored.
+            let z = |s: &Sample, thumb: usize| s.rotations[thumb].to_scaled_axis().z.signum();
+            assert_eq!((z(&said, bone::THUMB_L), z(&said, bone::THUMB_R)), (-1.0, 1.0));
+            // On the way there no finger passes the shape it closes to.
+            for frame in 0..=12 {
+                let hand = at(frame as f32 / 60.0).hands[1];
+                assert!((-1e-3..=seal.hand().curls[3] + 1e-3).contains(&hand.curls[3]), "{hand:?}");
+            }
+        }
+        let refused = |hands: &str| file(&json.replace(r#""r": "seal", "l": "pinch""#, hands)).track().unwrap_err();
+        assert!(refused(r#""r": "claw""#).contains("no shape `claw`"));
+        assert!(refused(r#""right": "seal""#).contains("neither `l` nor `r`"));
+        let twice = json.replace(r#""l": "pinch" }"#, r#""l": "pinch" }, "rotations": { "thumb.r": [10, 0, 0] }"#);
+        assert!(file(&twice).track().unwrap_err().contains("both shaped"));
     }
 
     #[test]

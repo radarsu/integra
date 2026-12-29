@@ -25,6 +25,7 @@
 //! one hilt move as one with the chest (`grip`), so the hold never tears.
 
 use super::clip::Sample;
+use super::hands::{Hand, NUMBERS};
 use super::humanoid::{BONE_COUNT, PARENTS, bone};
 use super::keyframe::Easing;
 use crate::math::{Quat, V3};
@@ -47,6 +48,9 @@ pub struct Curve {
     spin: Vec<[[V3; 2]; BONE_COUNT]>,
     /// Per key, the root's velocity arriving and leaving (leg lengths per second).
     drift: Vec<[V3; 2]>,
+    /// Per key, hand and number of what its fingers do ([`Hand::to_array`]), its rate arriving and
+    /// leaving (a second).
+    flex: Vec<[[[f32; 2]; NUMBERS]; 2]>,
 }
 
 /// A segment's tangent may be this many times its own length before the curve would overshoot.
@@ -64,6 +68,9 @@ impl Curve {
         let travel = |k: usize| (keys[k + 1].pose.root - keys[k].pose.root) * (1.0 / span(k));
         let mut spin = vec![[[V3::ZERO; 2]; BONE_COUNT]; keys.len()];
         let mut drift = vec![[V3::ZERO; 2]; keys.len()];
+        let mut flex = vec![[[[0.0; 2]; NUMBERS]; 2]; keys.len()];
+        let shaped = keys.iter().any(|k| k.pose.hands.iter().any(|h| h.said > 0.0));
+        let hands: Vec<[[f32; NUMBERS]; 2]> = keys.iter().map(|k| k.pose.hands.map(Hand::to_array)).collect();
         for k in 0..keys.len() {
             // The segments arriving at this key and leaving it (round a loop's seam).
             let into = if k > 0 { Some(k - 1) } else { looping.then_some(segments - 1) };
@@ -78,8 +85,17 @@ impl Curve {
                 *sides = join(&|s| turn(s, b));
             }
             drift[k] = join(&travel);
+            if shaped {
+                for (h, numbers) in flex[k].iter_mut().enumerate() {
+                    for (n, rates) in numbers.iter_mut().enumerate() {
+                        // Each number by itself, along a line.
+                        let rate = |s: usize| V3::new((hands[s + 1][h][n] - hands[s][h][n]) / span(s), 0.0, 0.0);
+                        *rates = join(&rate).map(|v| v.x);
+                    }
+                }
+            }
         }
-        Curve { keys, looping, spin, drift }
+        Curve { keys, looping, spin, drift, flex }
     }
 
     /// Seconds from the first key to the last.
@@ -135,6 +151,20 @@ impl Curve {
         let most = STEEPEST * whole.length();
         out.root =
             a.pose.root + capped(self.drift[k][1] * h, most) * leave + whole * far + capped(self.drift[k + 1][0] * h, most) * arrive;
+        for (side_of, hand) in out.hands.iter_mut().enumerate() {
+            let (from, to) = (a.pose.hands[side_of], b.pose.hands[side_of]);
+            *hand = if from == to {
+                from
+            } else {
+                let (from, to) = (from.to_array(), to.to_array());
+                Hand::from_array(std::array::from_fn(|n| {
+                    let whole = to[n] - from[n];
+                    let most = STEEPEST * whole.abs();
+                    let rate = |key: usize, side: usize| (self.flex[key][side_of][n][side] * h).clamp(-most, most);
+                    from[n] + rate(k, 1) * leave + whole * far + rate(k + 1, 0) * arrive
+                }))
+            };
+        }
         // Feet change over where the segment's easing is half way, as they always have.
         let u = b.easing.at(s);
         out.contact = std::array::from_fn(|f| a.pose.contact[f] + (b.pose.contact[f] - a.pose.contact[f]) * u);
@@ -354,6 +384,10 @@ impl Overlap<'_> {
         let on_time_globals = on_time.globals();
         let mut globals = on_time_globals;
         let mut out = on_time.clone();
+        // The fingers' own bends, as late as the bone they hang from.
+        for (h, fingers) in [bone::FINGERS_L, bone::FINGERS_R].into_iter().enumerate() {
+            out.hands[h] = self.curve.at(time + leads[fingers] * limbs).hands[h];
+        }
         for i in 0..BONE_COUNT {
             if leads[i] != 0.0 {
                 let slot = moments.iter().position(|(lead, g)| g.is_none() || *lead == leads[i]).unwrap_or(0);

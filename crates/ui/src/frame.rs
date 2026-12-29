@@ -41,6 +41,8 @@ pub struct Paint<'a> {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Report {
     pub viewport: [f32; 2],
+    /// Which form of the document it shows (`"full"` as it is written, else one of its `screens`).
+    pub form: String,
     /// Real pixels per reference pixel.
     pub scale: f32,
     pub warnings: Vec<String>,
@@ -79,6 +81,17 @@ pub struct AtlasReport {
 pub struct NodeReport {
     pub id: String,
     pub rect: [f32; 4],
+    pub opacity: f32,
+}
+
+/// A text a frame showed ([`Ui::texts`](crate::Ui::texts)).
+#[derive(Clone, Debug, Serialize)]
+pub struct TextReport {
+    /// The key of its node: its `id`, else its place in the tree.
+    pub node: String,
+    pub text: String,
+    /// How large its letters are set, pixels.
+    pub size: f32,
     pub opacity: f32,
 }
 

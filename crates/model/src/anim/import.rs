@@ -456,6 +456,7 @@ pub fn import(bvh: &Bvh, spec: &ClipSpec, joints: &[(String, String)], fps: f32)
         rotations: rotations.iter().flat_map(|f| f.iter().flat_map(|q| quantise(*q))).collect(),
         contacts: [0, 1].map(|foot| out_contacts.iter().map(|c| if c[foot] { '#' } else { '.' }).collect()),
         events: events.clone(),
+        hands: Vec::new(),
     };
     let report = Report {
         name: spec.name.clone(),

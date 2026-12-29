@@ -7,12 +7,12 @@ use std::collections::HashMap;
 use ab_glyph::GlyphId;
 use resvg::{tiny_skia, usvg};
 
-use crate::atlas::Slot;
-use crate::doc::{Node, Source};
-use crate::{Quad, Value, shape};
-use crate::quads::{fit_bands, repeats, squeeze};
 use super::bound;
 use super::paint::Painter;
+use crate::atlas::Slot;
+use crate::doc::{Node, Source};
+use crate::quads::{fit_bands, repeats, squeeze};
+use crate::{Quad, Value, shape};
 
 /// An icon of a document: its picture, once it is had, and where it is in the atlas at each size it
 /// was drawn.
@@ -24,7 +24,9 @@ pub(super) struct Icon {
 enum Had {
     Yes(usvg::Tree),
     /// Not when the document loaded, nor since; and whether a frame would have drawn it.
-    NotYet { wanted: bool },
+    NotYet {
+        wanted: bool,
+    },
     /// What was handed over for it was no picture.
     Refused,
 }
@@ -192,15 +194,15 @@ impl<'a> Painter<'a> {
         None
     }
 
-    /// Icon `icon` drawn at its own size times the screen's scale, laid over `rect` in nine
+    /// Icon `icon` drawn at its own size times `scale`, laid over `rect` in nine
     /// parts by its `bands` (`[top, right, bottom, left]` in its own units): corners as they are,
     /// edges and middle repeated, the last repeat cut short. Every part lands on whole pixels at
     /// one texel a pixel, so the bilinear sampler reads each texel as it is and no part bleeds
     /// into its neighbour. A node smaller than its corners squeezes them.
-    pub(super) fn sliced(&mut self, icon: usize, rect: [f32; 4], bands: [f32; 4], tint: [f32; 4]) {
+    pub(super) fn sliced(&mut self, icon: usize, rect: [f32; 4], bands: [f32; 4], tint: [f32; 4], scale: f32) {
         let Had::Yes(tree) = &self.icons[icon].picture else { return };
         let size = tree.size();
-        let (pw, ph) = ((size.width() * self.scale).round().max(1.0), (size.height() * self.scale).round().max(1.0));
+        let (pw, ph) = ((size.width() * scale).round().max(1.0), (size.height() * scale).round().max(1.0));
         let Some(slot) = self.drawn_icon(icon, pw as u32, ph as u32, false) else { return };
         // The bands in texels, kept inside the picture.
         let band = |b: f32, of: f32, whole: f32| (b / of * whole).round().clamp(0.0, whole);

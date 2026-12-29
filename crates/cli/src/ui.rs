@@ -19,8 +19,11 @@ use crate::model;
 pub struct RenderArgs {
     pub doc: PathBuf,
     pub out: Option<PathBuf>,
+    /// CSS pixels.
     pub width: u32,
     pub height: u32,
+    /// Pixels of the PNG to a CSS pixel.
+    pub density: f32,
     /// A JSON file or inline JSON object of values.
     pub values: Option<String>,
     /// The game's scripted preview at this many seconds.
@@ -88,7 +91,9 @@ pub fn render<P: Presenter>(args: RenderArgs) -> Result<Value, String> {
     for image in P::ui_images(partition.world(), ACTOR) {
         ui.set_image(&image.name, image.width, image.height, &image.rgba);
     }
-    let (w, h) = (args.width as f32, args.height as f32);
+    let [width, height] = [args.width, args.height].map(|side| (side as f32 * args.density).round() as u32);
+    let (w, h) = (width as f32, height as f32);
+    ui.set_density(args.density);
     let dt = 1.0 / 60.0;
     let frames = (args.settle / dt).round() as i32;
     for i in -frames..0 {
@@ -97,13 +102,19 @@ pub fn render<P: Presenter>(args: RenderArgs) -> Result<Value, String> {
     let values = values_at(0.0)?;
 
     let paint = ui.frame(w, h, &values, dt);
-    let pixels = raster::draw(&paint, args.width, args.height, background);
+    let pixels = raster::draw(&paint, width, height, background);
     let out = args.out.unwrap_or_else(|| args.doc.with_extension("png"));
-    model::write_png(&out, args.width, args.height, &pixels)?;
+    model::write_png(&out, width, height, &pixels)?;
     let report = ui.report();
+    let smallest = ui.texts().into_iter().min_by(|a, b| a.size.total_cmp(&b.size));
     Ok(json!({
         "ok": report.warnings.is_empty(),
         "out": out.display().to_string(),
+        "smallest_text": smallest.map(|text| json!({
+            "node": text.node,
+            "text": text.text,
+            "css_px": text.size / args.density,
+        })),
         "report": report,
     }))
 }

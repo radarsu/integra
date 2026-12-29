@@ -303,3 +303,20 @@ fn skinned_buffer(device: &wgpu::Device, vertices: u64) -> wgpu::Buffer {
         mapped_at_creation: false,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use integra_model::recipe::MAX_BONES;
+
+    /// The shaders hold every bone a model may have: one past what they hold is drawn by another
+    /// bone's turn, and nothing else says so.
+    #[test]
+    fn the_shaders_hold_as_many_bones_as_a_model_may_have() {
+        let draw = include_str!("shaders/draw.wgsl");
+        assert!(draw.contains(&format!("const MAX_BONES: u32 = {MAX_BONES}u;")));
+        assert!(draw.contains(&format!("bones: array<vec4<f32>, {}>,", MAX_BONES * 2)));
+        for shader in [include_str!("shaders/model.wgsl"), include_str!("shaders/skin_pass.wgsl")] {
+            assert!(shader.contains("min(j, MAX_BONES - 1u) * 2u"));
+        }
+    }
+}

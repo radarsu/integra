@@ -21,7 +21,7 @@ pub const MAX_MATERIALS: usize = 24;
 /// The most decals one model may use.
 pub const MAX_DECALS: usize = 8;
 /// The most bones one skeleton may have (the renderer's skinning palette size).
-pub const MAX_BONES: usize = 48;
+pub const MAX_BONES: usize = 64;
 /// Voxel size used when a recipe names none, in metres.
 pub const DEFAULT_RESOLUTION: f32 = 0.01;
 

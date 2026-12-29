@@ -18,7 +18,7 @@ const AT_CENTRE: u32 = 18u;
 const WORKGROUP: u32 = 64u;
 
 fn bone(j: u32) -> SkinBone {
-    let i = min(j, 47u) * 2u;
+    let i = min(j, MAX_BONES - 1u) * 2u;
     return SkinBone(draw.bones[i], draw.bones[i + 1u]);
 }
 

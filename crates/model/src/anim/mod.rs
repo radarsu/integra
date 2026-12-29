@@ -60,6 +60,8 @@
 //!   manifest listing source files, frame ranges and loop settings).
 //! - [`humanoid`]: the canonical rig and [`Rig`], a skeleton bound to it by bone directions (any
 //!   rest pose, any proportions, missing bones folded into their parents).
+//! - [`hands`]: a hand's fingers, on a skeleton that has them ([`Hand`], [`Shape`]): shaped by an
+//!   action, else read off how far the canonical `fingers` bone is curled.
 //! - [`clip`]: the clip format and sampling (the humanoid's tracks its [`BONES`](humanoid::BONES)).
 //! - [`locomotion`]: [`Gait`] (per character state), [`Motion`] (what it reads each frame),
 //!   [`GaitStyle`] (a game's tuning, JSON), [`Moveset`] (a style with its clips loaded) and
@@ -150,6 +152,7 @@ pub mod dynamics;
 pub mod figure;
 pub mod flow;
 pub mod graph;
+pub mod hands;
 pub mod humanoid;
 pub mod ik;
 pub mod import;
@@ -172,6 +175,7 @@ pub use body::Body;
 pub use bvh::Bvh;
 pub use clip::{Clip, ClipFile, Sample};
 pub use figure::{Figure, Going, StrafeStyle};
+pub use hands::{Hand, Shape};
 pub use humanoid::Rig;
 pub use keyframe::KeyframeFile;
 pub use locomotion::{CycleStyle, Gait, GaitStyle, Hands, Heading, Motion, Moveset, Posture, SETTLE_STEP};

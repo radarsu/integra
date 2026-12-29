@@ -80,6 +80,9 @@ impl Default for ActionSpec {
         }
     }
 }
+/// The bone whose weight each hand's fingers (left, right) are blended by.
+const FINGERS: [usize; 2] = [humanoid::bone::FINGERS_L, humanoid::bone::FINGERS_R];
+
 /// The clip event a one-shot's follow-through begins at: past it, an action of any priority
 /// may take over ([`ActionLayer::play`]).
 pub const FOLLOW: &str = "follow";
@@ -323,6 +326,9 @@ impl Weighted {
         for f in 0..2 {
             sample.contact[f] += (own.contact[f] - sample.contact[f]) * self.weights[humanoid::bone::THIGH_L + f * 4];
         }
+        for (h, fingers) in FINGERS.into_iter().enumerate() {
+            sample.hands[h] = sample.hands[h].blend(own.hands[h], self.weights[fingers]);
+        }
     }
 }
 /// A pose being faded out, and the velocity it left with.
@@ -465,6 +471,11 @@ impl Slot {
                 out.sample.contact = std::array::from_fn(|f| {
                     old.sample.contact[f] + (out.sample.contact[f] - old.sample.contact[f]) * new_w / total
                 });
+            }
+            if let Some(h) = FINGERS.iter().position(|f| *f == i)
+                && total > 0.0
+            {
+                out.sample.hands[h] = old.sample.hands[h].blend(out.sample.hands[h], new_w / total);
             }
             out.weights[i] = total.min(1.0);
         }

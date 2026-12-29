@@ -310,17 +310,22 @@ enum WebCommand {
 #[derive(Subcommand)]
 enum UiCommand {
     /// Draw a document into a PNG, on the CPU (no GPU is touched), and report every node with an
-    /// `id` (where it landed) and every warning (missing values, overflowing text, keep-clear zones
-    /// covered). Values are the game's (`Presenter::ui_values`) for a player who just joined, unless
-    /// given; so are the pictures the game draws itself (`Presenter::ui_images`: a minimap).
+    /// `id` (where it landed), every warning (missing values, overflowing text, keep-clear zones
+    /// covered) and the smallest text on it. Values are the game's (`Presenter::ui_values`) for a
+    /// player who just joined, unless given; so are the pictures the game draws itself
+    /// (`Presenter::ui_images`: a minimap).
     Render {
         doc: PathBuf,
         /// Where to write the PNG (default: next to the document, `<name>.png`).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Screen size, WIDTHxHEIGHT in pixels.
+        /// Screen size, WIDTHxHEIGHT in CSS pixels (what a document's `screens` go by).
         #[arg(long, default_value = "1920x1080")]
         size: String,
+        /// Pixels of the PNG to a CSS pixel (a browser's `devicePixelRatio`): a phone's sharp
+        /// screen, or a small one drawn large to be looked at.
+        #[arg(long, default_value_t = 1.0)]
+        density: f32,
         /// Values to bind: a JSON file, or an inline JSON object.
         #[arg(long)]
         values: Option<String>,
@@ -798,13 +803,16 @@ fn run<G: Observed + Hosting + Toolkit, P: Presenter<Game = G>>(cli: Cli) -> Exi
                 )
             })
         }
-        Command::Ui { command: UiCommand::Render { doc, out, size, values, preview, patch, background, settle } } => {
+        Command::Ui {
+            command: UiCommand::Render { doc, out, size, density, values, preview, patch, background, settle },
+        } => {
             parse_size(&size).and_then(|(width, height)| {
                 ui::render::<P>(ui::RenderArgs {
                     doc,
                     out,
                     width,
                     height,
+                    density: density.clamp(0.25, 8.0),
                     values,
                     preview,
                     patch,

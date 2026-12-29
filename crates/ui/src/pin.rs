@@ -27,6 +27,8 @@ use integra_math::ease::{ease_out, smoothstep};
 use integra_math::vec;
 use integra_math::view::View;
 
+use crate::screens::Screen;
+
 /// The camera as drawn this frame on a screen of its size, prepared once for every label over the
 /// world ([`View`]: its basis and lens). Prepare another when the camera or the screen changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -36,24 +38,33 @@ pub struct Eye {
     /// The world's up, as `up` was given (the camera's own is the view's).
     up: [f32; 3],
     fov_y: f32,
-    width: f32,
-    height: f32,
+    screen: Screen,
 }
 
 impl Eye {
     /// The camera at `eye` looking at `target`, rolled so `up` points up the picture, with a
-    /// vertical field of view of `fov_y` radians, on a screen `size` pixels wide and high.
+    /// vertical field of view of `fov_y` radians, on a screen `size` pixels wide and high, each a CSS
+    /// pixel ([`Eye::on`] for another).
     pub fn new(eye: [f32; 3], target: [f32; 3], up: [f32; 3], fov_y: f32, size: [f32; 2]) -> Eye {
-        let [width, height] = size;
-        let aspect = width / height.max(1.0);
+        let aspect = size[0] / size[1].max(1.0);
         Eye {
             view: View::looking(eye, target, up, fov_y, aspect),
             target,
             up: vec::normalize_or(up, [0.0, 1.0, 0.0]),
             fov_y,
-            width,
-            height,
+            screen: Screen::new(size),
         }
+    }
+
+    /// The same on a screen with `density` physical pixels to a CSS one ([`Screen::density`]).
+    pub fn on(mut self, density: f32) -> Eye {
+        self.screen.density = density;
+        self
+    }
+
+    /// The screen it draws on.
+    pub fn screen(&self) -> Screen {
+        self.screen
     }
 
     /// The view it projects through.
@@ -78,12 +89,12 @@ impl Eye {
 
     /// The screen's width in pixels.
     pub fn width(&self) -> f32 {
-        self.width
+        self.screen.size[0]
     }
 
     /// The screen's height in pixels.
     pub fn height(&self) -> f32 {
-        self.height
+        self.screen.size[1]
     }
 
     /// Where `p` is on screen (fractions of its width and height from the top left) and how far
@@ -123,8 +134,8 @@ impl Eye {
         // A joint as drawn: where, and how far its flesh reaches across and up.
         let seen = |joint: [f32; 3]| {
             let ([x, y], depth) = self.project(joint)?;
-            let high = round * self.focal() / depth.max(0.1) / self.height.max(1.0);
-            Some([x, y, high * self.height / self.width.max(1.0), high])
+            let high = round * self.focal() / depth.max(0.1) / self.height().max(1.0);
+            Some([x, y, high * self.height() / self.width().max(1.0), high])
         };
         // Each bone as drawn; one with an end behind the eye is its other end alone.
         let drawn = || {
@@ -136,7 +147,7 @@ impl Eye {
         let mut all = NONE;
         drawn().flatten().for_each(|[x, y, ..]| hold(&mut all, [x, y, x, y]));
         let on = [all[0].max(0.0), all[1].max(0.0), all[2].min(1.0), all[3].min(1.0)];
-        let across = (on[2] - on[0]) * self.width >= (on[3] - on[1]) * self.height;
+        let across = (on[2] - on[0]) * self.width() >= (on[3] - on[1]) * self.height();
         let axis = if across { 0 } else { 1 };
         let slices = into.len();
         let (from, long) = (on[axis], (on[axis + 2] - on[axis]).max(1e-6) / slices as f32);
@@ -176,13 +187,13 @@ impl Eye {
     /// How far the screen is from the eye, in pixels ([`View::focal`]): a point at an angle off
     /// the view's axis is the angle's tangent times this from the screen's middle.
     pub fn focal(&self) -> f32 {
-        self.view.focal(self.height.max(1.0))
+        self.view.focal(self.height().max(1.0))
     }
 
     /// How far screen point `at` (fractions of the screen) is from its middle, in screen heights:
     /// what a label near the crosshair dims by.
     pub fn from_middle(&self, at: [f32; 2]) -> f32 {
-        ((at[0] - 0.5) * self.width / self.height.max(1.0)).hypot(at[1] - 0.5)
+        ((at[0] - 0.5) * self.width() / self.height().max(1.0)).hypot(at[1] - 0.5)
     }
 }
 
@@ -661,7 +672,11 @@ mod tests {
             assert!(into.iter().any(|r| holds(r, on(along))), "{along:?} in {into:?}");
         }
         // A tail out of the picture past its edge: cut over what of it shows.
-        let tail = [[[-3.0, 0.0, 0.0], [0.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [60.0, 20.0, 0.0]], [[60.0, 20.0, 0.0], [60.0, -90.0, 0.0]]];
+        let tail = [
+            [[-3.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [[0.0, 0.0, 0.0], [60.0, 20.0, 0.0]],
+            [[60.0, 20.0, 0.0], [60.0, -90.0, 0.0]],
+        ];
         let held = eye.outline(&tail, 0.2, &mut into);
         assert!(into[..held].iter().any(|r| holds(r, on([6.0, 2.0, 0.0]))), "{into:?}");
         assert!(!into[..held].iter().any(|r| holds(r, on([6.0, -1.5, 0.0]))), "under it is free: {into:?}");

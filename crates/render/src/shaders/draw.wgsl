@@ -1,6 +1,9 @@
 // What a model's draw uniform holds (model.wgsl's group 1, the compute skinning's group 0:
 // skin_pass.wgsl), and the flags of its vertices' `material`.
 
+// As many as `integra_model::recipe::MAX_BONES`, two vec4 each in `Draw::bones`: skinning.rs tests both.
+const MAX_BONES: u32 = 64u;
+
 // One model instance. Materials take four vec4 each:
 //   [color.rgb, roughness], [outline.rgb, outline width], [metalness, subsurface, sheen, anisotropy],
 //   [emissive, rim, coat, coat roughness]
@@ -8,7 +11,7 @@
 struct Draw {
     model: mat4x4<f32>,
     // Per bone, rotation and translation: see `skin_centre` in common.wgsl.
-    bones: array<vec4<f32>, 96>,
+    bones: array<vec4<f32>, 128>,
     materials: array<vec4<f32>, 96>,
     decals: array<vec4<f32>, 8>,
     // x: 0 if the model has no textures, else 1 + the finest level of them it samples, counted from

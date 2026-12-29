@@ -20,10 +20,14 @@
 //! thumbs forward, so `fingers` curl towards the palm about −Z on the left (+Z on the right) and
 //! rotating them about Y only bends them sideways, towards the thumb or away.
 //!
+//! A skeleton may have the fingers themselves under `fingers` and `thumb`: they are no tracks of a
+//! clip, and are posed as [`super::hands`] says ([`Rig::pose_hands`]).
+//!
 //! Missing bones are fine: their motion folds into the nearest present ancestor (a skeleton
 //! without `shoulder.l` still gets the arm's full swing, because the clip's rotations are composed
 //! along the chain). Bones the rig does not name (a jaw, hair, a scarf) follow their parent.
 
+use super::hands::Digits;
 use crate::math::{Quat, Rigid, V3};
 use crate::recipe::Skeleton;
 
@@ -206,6 +210,8 @@ pub struct Rig {
     pub leg_length: f32,
     /// Rest height of each ankle (`foot.l`, `foot.r`) above the feet's ground (y = 0).
     pub ankle_height: [f32; 2],
+    /// Each hand's fingers (left, right), where the skeleton has them.
+    pub digits: [Option<Digits>; 2],
 }
 
 impl Rig {
@@ -253,6 +259,7 @@ impl Rig {
             rest: skeleton.bones.iter().map(|b| b.at).collect(),
             leg_length,
             ankle_height,
+            digits: ["l", "r"].map(|side| Digits::bind(skeleton, side)),
         }
     }
 

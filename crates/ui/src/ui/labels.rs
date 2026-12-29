@@ -1,10 +1,10 @@
 //! Labels placed round their anchors ([`Labels`]): after layout and before painting, each group's
 //! obstacles are gathered and its labels placed one by one where they cover least.
 
-use crate::doc::{Display, Document, Label};
 use super::kept::Kept;
 use super::paint::Painter;
 use super::{condition, number};
+use crate::doc::{Display, Document, Label};
 
 /// Where each label of a document goes this frame, and the buffers placing them reuses (so a
 /// frame allocates nothing once they have grown).
@@ -47,10 +47,10 @@ struct Wanted {
 const EDGE: f32 = 0.01;
 
 impl Labels {
-    /// For the labels of `doc`.
-    pub fn new(doc: &Document) -> Labels {
+    /// For the labels of `doc` (none: it has none).
+    pub fn of(doc: &Document) -> Option<Labels> {
         let nodes = (0..doc.nodes.len()).filter(|&at| doc.nodes[at].spec.label.is_some()).collect();
-        Labels { at: vec![Spot::default(); doc.labels], nodes, ..Labels::default() }
+        (doc.labels > 0).then(|| Labels { at: vec![Spot::default(); doc.labels], nodes, ..Labels::default() })
     }
 
     /// Place this frame's labels as surveyed, group by group, on a screen `scale` pixels to the
@@ -101,12 +101,7 @@ fn spots(w: &Wanted, gap: f32) -> [[f32; 4]; 4] {
     let ([px, py, pw, ph], [ax, ay, size], [lw, lh]) = (w.parent, w.anchor, w.size);
     let x = centred(ax + size / 2.0, lw, px, pw);
     let y = centred(ay + size / 2.0, lh, py, ph);
-    [
-        [x, ay + size + gap, lw, lh],
-        [x, ay - gap - lh, lw, lh],
-        [ax + size + gap, y, lw, lh],
-        [ax - gap - lw, y, lw, lh],
-    ]
+    [[x, ay + size + gap, lw, lh], [x, ay - gap - lh, lw, lh], [ax + size + gap, y, lw, lh], [ax - gap - lw, y, lw, lh]]
 }
 
 /// Where a label goes with no spot within its parent: under its anchor, kept within its parent.
@@ -177,13 +172,13 @@ impl<'a> Painter<'a> {
         let laid = self.layout.placed[at];
         let shown = parent_shown * self.target(spec);
         let placed = self.placement(at, shown > 0.0);
-        let rect = self.put(spec, &laid, origin, placed);
+        let rect = self.put(node, &laid, origin, placed);
         if let Some(label) = &spec.label {
             // Under a label is no label nor obstacle ([`doc::load`] refuses them).
             if present && shown > 0.0 {
                 let first = label.first.as_ref().is_some_and(|c| condition(c, self.values, &mut self.warnings));
-                let [x, y, size] =
-                    label.around.each_ref().map(|n| number(n, self.values, &mut self.warnings) * self.scale);
+                let scale = self.scale * node.zoom;
+                let [x, y, size] = label.around.each_ref().map(|n| number(n, self.values, &mut self.warnings) * scale);
                 self.labels.as_mut().expect("a document with labels").wanted.push(Wanted {
                     ordinal: label.ordinal,
                     group: label.group.slot,

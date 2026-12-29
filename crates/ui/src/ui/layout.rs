@@ -4,19 +4,21 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::doc::{Display, Document, Num};
-use crate::text::{Font, Shaped};
-use crate::value::Lookup;
 use super::draw::Letters;
 use super::kept::Kept;
 use super::paint::NodeState;
 use super::{condition, number};
+use crate::doc::{Display, Document, Num};
+use crate::text::{Font, Shaped};
+use crate::value::Lookup;
 
 /// The layout of the document on one viewport. Made again when the viewport changes; otherwise only
 /// the texts that measure differently and the nodes restyled are marked for layout again (taffy
 /// recomputes what depends on them and keeps the rest), and with none marked the last layout stands.
 pub(super) struct Laid {
     pub viewport: [f32; 2],
+    /// Pixels to a reference pixel, but for what a node's `zoom` makes of it.
+    pub scale: f32,
     /// Where each node was laid out (nowhere, for one under a text).
     pub placed: Vec<Placed>,
     /// By [`Node::text_ordinal`](crate::doc::Node::text_ordinal).
@@ -120,16 +122,11 @@ impl Shapes {
 
 impl Laid {
     /// The document's boxes on this screen, nothing in its texts yet.
-    pub fn new(
-        doc: &Document,
-        fonts: &[(String, Font)],
-        shapes: &mut Shapes,
-        viewport: [f32; 2],
-        scale: f32,
-    ) -> Laid {
+    pub fn new(doc: &Document, fonts: &[(String, Font)], shapes: &mut Shapes, viewport: [f32; 2], scale: f32) -> Laid {
         let count = doc.nodes.len();
         let mut laid = Laid {
             viewport,
+            scale,
             placed: vec![Placed::default(); count],
             texts: Vec::with_capacity(doc.texts),
             tree: taffy::TaffyTree::with_capacity(count),
@@ -141,21 +138,15 @@ impl Laid {
             dirty: true,
             failed: None,
         };
-        laid.add(doc, 0, fonts, shapes, scale);
+        laid.add(doc, 0, fonts, shapes);
         laid
     }
 
     /// Add node `at` and what is in it.
-    fn add(
-        &mut self,
-        doc: &Document,
-        at: usize,
-        fonts: &[(String, Font)],
-        shapes: &mut Shapes,
-        scale: f32,
-    ) -> taffy::NodeId {
+    fn add(&mut self, doc: &Document, at: usize, fonts: &[(String, Font)], shapes: &mut Shapes) -> taffy::NodeId {
         let node = &doc.nodes[at];
         let spec = &node.spec;
+        let scale = self.scale * node.zoom;
         let mut style = spec.style.to_taffy(scale);
         if at == 0 {
             let [w, h] = self.viewport;
@@ -164,7 +155,7 @@ impl Laid {
         let id = if node.text.is_some() {
             let id = self.tree.new_leaf_with_context(style, self.texts.len()).expect("taffy leaf");
             let font = spec.font.as_ref().map_or(Some(0), |name| fonts.iter().position(|(n, _)| n == name));
-            let px = (spec.size.unwrap_or(16.0) * scale).round().max(1.0);
+            let px = (spec.size.expect("a text's size") * scale).round().max(1.0);
             let wrap = spec.wraps_at().filter(|_| spec.wrap).map(|width| (width * scale).floor().max(1.0));
             self.texts.push(Text {
                 node: at,
@@ -186,7 +177,7 @@ impl Laid {
             let mut children = Vec::new();
             let mut child = at + 1;
             while child < node.end {
-                children.push(self.add(doc, child, fonts, shapes, scale));
+                children.push(self.add(doc, child, fonts, shapes));
                 child = doc.nodes[child].end;
             }
             self.tree.new_with_children(style, &children).expect("taffy node")
@@ -207,15 +198,7 @@ impl Laid {
     /// out of it and put back those whose `present` is true again, and size each node with an
     /// `extent` as its values say (only a change marks the tree for layout again). Nothing to do
     /// while none of those values change and nothing leaves.
-    pub fn restyle(
-        &mut self,
-        doc: &Document,
-        states: &mut [NodeState],
-        kept: &mut Kept,
-        values: Lookup<'_>,
-        scale: f32,
-        dt: f32,
-    ) {
+    pub fn restyle(&mut self, doc: &Document, states: &mut [NodeState], kept: &mut Kept, values: Lookup<'_>, dt: f32) {
         if !(std::mem::take(&mut kept.restyle) || self.leaving) {
             return;
         }
@@ -233,9 +216,9 @@ impl Laid {
                 self.leaving |= staying && !present;
                 if staying { node.spec.style.display.to_taffy() } else { taffy::Display::None }
             });
+            let scale = self.scale * node.zoom;
             let size = node.spec.extent.as_ref().map(|[w, h]| {
-                let mut length =
-                    |n: &Num| taffy::Dimension::length(number(n, values, warnings).max(0.0) * scale);
+                let mut length = |n: &Num| taffy::Dimension::length(number(n, values, warnings).max(0.0) * scale);
                 taffy::Size { width: length(w), height: length(h) }
             });
             if display.is_some_and(|d| d != style.display) || size.is_some_and(|s| s != style.size) {

@@ -95,6 +95,16 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   tilted the way the figure faces, into a jump clip that may be authored key poses timed in jump
   progress (a game's stylised leaps); leaning, the sprint, breathing, look-at and the shoulders going with the arms are layers. Which clips and how they are tuned is game data
   (`characters/gait.json`, `characters/motion/`).
+- **Hands have fingers where a skeleton does.** A clip knows a hand as three bones (`hand`, `thumb`,
+  `fingers`), which is what captures give. A skeleton that has the phalanges under them (`index`,
+  `middle`, `ring`, `little`, each with `.mid` and `.tip`, and `thumb.mid`, `thumb.tip`) has them
+  posed by `anim::hands`: measured at rest once, so a shape means the same on any sculpted hand. An
+  authored key names each hand's shape (`"hands": { "r": "seal" }`: `relaxed`, `reach`, `hold`,
+  `flat`, `pressed`, `palm`, `seal`, `fist`, or one of the file's own `shapes`); where nothing is said the
+  fingers are read off how far the `fingers` bone is curled: relaxed at none (bent a little, more
+  towards the little finger, never the sculpted splay), closed round a hilt at a right angle, a fist
+  past it, open bent back. Said and unsaid blend, as the bones do. Two `pressed` hands meet palm to
+  palm whatever the shoulders between them (both arms reach half the way).
 - **Any skeleton is animated from data.** A body's rig is JSON (`anim::rig`): the chains a posture
   turns (a trunk, a neck, a jaw, a tail), its limbs (two bones or three, a girdle that swings
   with where the limb reaches, which way the middle joint points, digits that follow) and

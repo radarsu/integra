@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::hands::{Hand, NUMBERS};
 use super::humanoid::{BONE_COUNT, BONES, PARENTS};
 use crate::math::{Quat, SoaQuat, V3};
 use crate::pose::Pose;
@@ -47,6 +48,10 @@ pub struct ClipFile {
     /// Named moments, in seconds from the start (`takeoff`, `touchdown`, ...).
     #[serde(default)]
     pub events: BTreeMap<String, f32>,
+    /// Per frame, what the left and the right hand's fingers do ([`Hand::to_array`]); empty: read off
+    /// how far its `fingers` are curled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hands: Vec<[[f32; NUMBERS]; 2]>,
 }
 
 impl ClipFile {
@@ -66,6 +71,9 @@ impl ClipFile {
         let frames = self.root.len().max(1);
         let rows = |values: Vec<String>| values.join(",\n    ");
         let _ = writeln!(out, "  \"root\": [\n    {}\n  ],", rows(self.root.iter().map(|r| s(r)).collect()));
+        if !self.hands.is_empty() {
+            let _ = writeln!(out, "  \"hands\": [\n    {}\n  ],", rows(self.hands.iter().map(|h| s(h)).collect()));
+        }
         let per = self.rotations.len() / frames;
         let lines = self.rotations.chunks(per.max(1)).map(|c| s(&c.to_vec()).trim_matches(['[', ']']).to_string());
         let _ = writeln!(out, "  \"rotations\": [\n    {}\n  ]", rows(lines.collect()));
@@ -104,6 +112,8 @@ pub struct Clip {
     /// Per frame, per foot: on the ground.
     pub contacts: Vec<[bool; 2]>,
     pub events: BTreeMap<String, f32>,
+    /// Per frame, what the left and the right hand's fingers do; empty: nothing said of them.
+    pub hands: Vec<[Hand; 2]>,
     /// For a looping cycle: where each foot strikes the ground, as fractions of the loop.
     pub strikes: [Option<f32>; 2],
 }
@@ -118,6 +128,8 @@ pub struct Sample {
     pub root: V3,
     /// 0..1 per foot.
     pub contact: [f32; 2],
+    /// What the left and the right hand's fingers do ([`Hand`]).
+    pub hands: [Hand; 2],
 }
 
 impl Default for Sample {
@@ -130,7 +142,12 @@ impl Default for Sample {
 impl Sample {
     /// `tracks` long, at rest.
     pub fn new(tracks: usize) -> Sample {
-        Sample { rotations: vec![Quat::IDENTITY; tracks], root: V3::ZERO, contact: [1.0, 1.0] }
+        Sample {
+            rotations: vec![Quat::IDENTITY; tracks],
+            root: V3::ZERO,
+            contact: [1.0, 1.0],
+            hands: [Hand::default(); 2],
+        }
     }
 
     /// Back to rest, `tracks` long (no allocation once it has been).
@@ -139,6 +156,7 @@ impl Sample {
         self.rotations.resize(tracks, Quat::IDENTITY);
         self.root = V3::ZERO;
         self.contact = [1.0, 1.0];
+        self.hands = [Hand::default(); 2];
     }
 
     /// As `pose` (of the skeleton its clip is over, [`Clip::from_file_on`]): its rotations, and its
@@ -165,6 +183,7 @@ impl Sample {
         for (a, b) in self.contact.iter_mut().zip(other.contact) {
             *a += (b - *a) * t;
         }
+        self.hands = [0, 1].map(|h| self.hands[h].blend(other.hands[h], t));
     }
 
     /// Model-space rotation of every canonical bone (the root's included): a humanoid's sample.
@@ -243,6 +262,9 @@ impl Clip {
                 }
             }
         }
+        if !file.hands.is_empty() && file.hands.len() != frames {
+            return Err(named("the hands are not the frame count"));
+        }
         let feet: Vec<Vec<bool>> = file.contacts.iter().map(|c| c.chars().map(|ch| ch == '#').collect()).collect();
         let contacts: Vec<[bool; 2]> = (0..frames).map(|f| [feet[0][f], feet[1][f]]).collect();
         let strikes = [0, 1].map(|foot| {
@@ -257,6 +279,7 @@ impl Clip {
         clip.root = file.root.iter().map(|r| V3::from(*r)).collect();
         clip.contacts = contacts;
         clip.events = file.events.clone();
+        clip.hands = file.hands.iter().map(|hands| hands.map(Hand::from_array)).collect();
         clip.strikes = strikes;
         Ok(clip)
     }
@@ -319,6 +342,10 @@ impl Clip {
             let cb = if self.contacts[b][foot] { 1.0 } else { 0.0 };
             out.contact[foot] = ca + (cb - ca) * t;
         }
+        out.hands = match (self.hands.get(a), self.hands.get(b)) {
+            (Some(from), Some(to)) => [0, 1].map(|h| from[h].blend(to[h], t)),
+            _ => [Hand::default(); 2],
+        };
     }
 
     /// Its tracks' count.
@@ -364,6 +391,7 @@ impl Clip {
             root: vec![V3::ZERO; frames],
             contacts: vec![[true, true]; frames],
             events: BTreeMap::new(),
+            hands: Vec::new(),
             strikes: [None, None],
         }
     }
@@ -456,6 +484,7 @@ mod tests {
             rotations,
             contacts: ["##".into(), "##".into()],
             events: BTreeMap::new(),
+            hands: Vec::new(),
         };
         let clip = Clip::from_file_on(&file, &skeleton).unwrap();
         assert_eq!(clip.track_count(), names.len());

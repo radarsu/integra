@@ -1,13 +1,13 @@
 //! Drawing one node's quads: its fill, border and ring, its text glyph by glyph, and its icon.
 
-use crate::doc::{Color, Fill, Kind, TextAlign};
-use crate::{Quad, shape};
-use crate::quads::{FULL, grown, grown_about, rect_quad, ring_quad};
-use crate::text::Shaped;
 use super::layout::Sides;
 use super::number;
-use super::paint::{Painter, with_alpha};
+use super::paint::{Painter, radius, with_alpha};
 use super::pictures::Found;
+use crate::doc::{Color, Fill, Kind, TextAlign};
+use crate::quads::{FULL, grown, grown_about, rect_quad, ring_quad};
+use crate::text::Shaped;
+use crate::{Quad, shape};
 
 /// How soft a climbing bar's light is at its edges, in the bar's heights, and how strong the wash
 /// under it is, of the light's own strength.
@@ -41,8 +41,8 @@ impl<'a> Painter<'a> {
         let rect = grown(laid, grow);
         let node = &self.doc.nodes[at];
         let spec = &node.spec;
-        let s = self.scale;
-        let radius = self.radius(spec.radius, rect[2], rect[3]);
+        let s = self.scale * node.zoom;
+        let radius = radius(spec.radius, rect[2], rect[3], s);
         let border = spec.border.as_ref().map(|b| (b.width * s, b.color));
         let shadow = spec.shadow.as_ref();
         match spec.kind {
@@ -216,7 +216,7 @@ impl<'a> Painter<'a> {
             Kind::Icon if spec.slice.is_some() => {
                 if let Some(icon) = self.icon_of(node) {
                     let tint = with_alpha(spec.tint.unwrap_or(Color::WHITE), opacity);
-                    self.sliced(icon, rect, spec.slice.unwrap_or_default(), tint);
+                    self.sliced(icon, rect, spec.slice.unwrap_or_default(), tint, s);
                 }
                 if flash > 0.0 {
                     let c = with_alpha(spec.flash_color.unwrap_or(Color::WHITE), opacity * flash);
@@ -271,8 +271,9 @@ impl<'a> Painter<'a> {
                 node.key, text.string, shaped.width, content_w
             ));
         }
+        let s = self.scale * node.zoom;
         // The outline's width on screen, in pixels (none: no outline).
-        let stroke = spec.outline.as_ref().map_or(0.0, |o| (o.width * self.scale).max(1.0));
+        let stroke = spec.outline.as_ref().map_or(0.0, |o| (o.width * s).max(1.0));
         let letters = self.letters(node.text_ordinal, &shaped, stroke);
         let x0 = rect[0] + padding.left;
         // Where each line's pen starts.
@@ -312,7 +313,7 @@ impl<'a> Painter<'a> {
         if let Some(sh) = &spec.shadow {
             let c = with_alpha(sh.color, opacity);
             let [dx, dy] = if sh.offset == [0.0, 0.0] { [0.0, 1.0] } else { sh.offset };
-            emit(&letters.glyphs, [(dx * self.scale).round(), (dy * self.scale).round().max(1.0)], c, c);
+            emit(&letters.glyphs, [(dx * s).round(), (dy * s).round().max(1.0)], c, c);
         }
         if let Some(outline) = &spec.outline {
             // The glyphs grown by its width, once, in its colour.

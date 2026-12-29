@@ -5,15 +5,20 @@
 //! what it binds with the last one's, and a piece none of whose values, places or animations moved
 //! is not looked at, its quads, reports and warnings standing as they were. So an interface where
 //! nothing moves costs the comparison, however much it shows.
+//!
+//! **One form at a time.** A document's other forms ([`crate::screens`]) are loaded with it; the frame
+//! lays out the one its screen shows, and where another takes over, the nodes both have carry on as
+//! they were (a bar at its value, an entrance played).
 
 use std::collections::HashMap;
 use std::fmt;
 
 use crate::attention::{self, Moment, Mood};
-use crate::doc::{Cond, Document, Num};
+use crate::doc::{Cond, Document, Loaded, Node, Num};
+use crate::screens::{Screen, Screens, Shown};
 use crate::text::Font;
 use crate::value::{Lookup, Resolved};
-use crate::{Atlas, AtlasReport, Paint, Report, Value, Values, doc};
+use crate::{Atlas, AtlasReport, Paint, Report, TextReport, Value, Values, doc};
 
 mod draw;
 mod kept;
@@ -41,9 +46,15 @@ impl std::error::Error for UiError {}
 
 /// A loaded document and everything it keeps between frames.
 pub struct Ui {
-    doc: Document,
+    /// The document's forms, which of them a screen shows, and the one it shows now.
+    forms: Vec<Document>,
+    screens: Screens,
+    form: usize,
+    /// Physical pixels to a CSS pixel of the screen it is drawn on.
+    density: f32,
     fonts: Vec<(String, Font)>,
-    /// The document's icons, in its order, and the place of each by its path.
+    /// The document's icons, by their paths, in its order, and the place of each by its path.
+    icon_names: Vec<String>,
     icons: Vec<Icon>,
     icon_at: HashMap<String, usize>,
     atlas: Atlas,
@@ -84,35 +95,40 @@ impl Ui {
     /// document), all through `files`.
     pub fn load(path: &str, files: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<Ui, UiError> {
         let fail = |what: String| UiError(format!("{path}: {what}"));
-        let doc = doc::load(path, files).map_err(fail)?;
+        let Loaded { fonts: named, icons: icon_names, screens, forms } = doc::load(path, files).map_err(fail)?;
         let dir = path.rfind('/').map_or("", |i| &path[..=i]);
         let resolve = |src: &str| format!("{dir}{src}");
 
         let mut fonts = Vec::new();
-        for spec in &doc.fonts {
+        for spec in &named {
             let bytes = files(&resolve(&spec.src)).ok_or_else(|| fail(format!("font {} not found", spec.src)))?;
             let font = Font::load(bytes).map_err(|e| fail(format!("font {}: {e}", spec.src)))?;
             fonts.push((spec.name.clone(), font));
         }
-        if fonts.is_empty() && doc.nodes[0].has_text {
+        if fonts.is_empty() && forms.iter().any(|doc| doc.nodes[0].has_text) {
             return Err(fail("text needs a font: name one in `fonts`".into()));
         }
-        let mut icons = Vec::with_capacity(doc.icons.len());
-        for src in &doc.icons {
+        let mut icons = Vec::with_capacity(icon_names.len());
+        for src in &icon_names {
             icons.push(match files(&resolve(src)) {
                 Some(bytes) => Icon::had(icon(src, &bytes).map_err(fail)?),
                 None => Icon::missing(),
             });
         }
+        let doc = &forms[0];
         Ok(Ui {
-            icon_at: doc.icons.iter().enumerate().map(|(i, src)| (src.clone(), i)).collect(),
+            icon_at: icon_names.iter().enumerate().map(|(i, src)| (src.clone(), i)).collect(),
+            icon_names,
             icons,
             state: vec![NodeState::default(); doc.states],
-            labels: (doc.labels > 0).then(|| Labels::new(&doc)),
+            labels: Labels::of(doc),
             mood: Mood::default(),
             stances: vec![attention::State::default(); doc.tagged],
-            kept: Kept::new(&doc),
-            doc,
+            kept: Kept::new(doc),
+            forms,
+            screens,
+            form: 0,
+            density: 1.0,
             fonts,
             resolved: Resolved::default(),
             atlas: Atlas::new(ATLAS_SIZE),
@@ -132,10 +148,35 @@ impl Ui {
     /// Say how the moment stands, `dt` seconds after the last time, before the frame's notices are
     /// told and its document is drawn: into `values`, where both read it ([`attention`]).
     pub fn attend(&mut self, moment: &Moment<'_>, dt: f32, values: &mut Values) {
-        self.mood.tell(&self.doc.attention, moment, dt, values);
+        self.mood.tell(&self.forms[self.form].attention, moment, dt, values);
     }
 
-    /// Lay out, animate and paint one frame on a `width` × `height` pixel screen, `dt` seconds
+    /// Say how many physical pixels of the screen are in a CSS one from the next frame on (a browser's
+    /// `devicePixelRatio`; 1 until then): how large it looks, which its form is chosen by
+    /// ([`crate::screens`]).
+    pub fn set_density(&mut self, density: f32) {
+        self.density = density;
+    }
+
+    /// Show form `form` from now on: what both have carries on as it was.
+    fn take_form(&mut self, form: usize) {
+        let (was, now) = (&self.forms[self.form], &self.forms[form]);
+        let before: HashMap<&str, &Node> = was.nodes.iter().map(|node| (node.key.as_str(), node)).collect();
+        let mut state = vec![NodeState::default(); now.states];
+        let mut stances = vec![attention::State::default(); now.tagged];
+        for node in &now.nodes {
+            let Some(before) = before.get(node.key.as_str()) else { continue };
+            state[node.state] = self.state[before.state].clone();
+            if let (Some(tag), Some(before)) = (&node.spec.attention, &before.spec.attention) {
+                stances[tag.ordinal] = self.stances[before.ordinal];
+            }
+        }
+        (self.state, self.stances) = (state, stances);
+        (self.labels, self.kept, self.resolved) = (Labels::of(now), Kept::new(now), Resolved::default());
+        (self.layout, self.form) = (None, form);
+    }
+
+    /// Lay out, animate and paint one frame on a `width` × `height` physical pixel screen, `dt` seconds
     /// after the last one.
     pub fn frame(&mut self, width: f32, height: f32, values: &Values, dt: f32) -> Paint<'_> {
         let dt = dt.clamp(0.0, 0.25);
@@ -143,12 +184,12 @@ impl Ui {
         self.frames += 1;
         self.atlas.begin_frame(self.frames);
         let viewport = [width.max(1.0), height.max(1.0)];
-        let mut scale = viewport[1] / self.doc.reference_height;
-        if self.doc.min_width > 0.0 {
-            scale = scale.min(viewport[0] / self.doc.min_width);
+        let Shown { form, scale } = self.screens.shown(Screen { size: viewport, density: self.density });
+        if form != self.form {
+            self.take_form(form);
         }
 
-        let doc = &self.doc;
+        let doc = &self.forms[self.form];
         let values = self.resolved.lookup(&doc.bindings, values);
         self.reports.begin(std::mem::take(&mut self.report.nodes));
         self.report.sounds.clear();
@@ -156,13 +197,13 @@ impl Ui {
         self.quads.begin();
 
         let kept = &mut self.kept;
-        if self.layout.as_ref().is_none_or(|l| l.viewport != viewport) {
+        if self.layout.as_ref().is_none_or(|l| (l.viewport, l.scale) != (viewport, scale)) {
             self.layout = Some(Laid::new(doc, &self.fonts, &mut self.shapes, viewport, scale));
             kept.forget();
         }
         let layout = self.layout.as_mut().expect("laid out");
         kept.compare(doc, values, layout);
-        layout.restyle(doc, &mut self.state, kept, values, scale, dt);
+        layout.restyle(doc, &mut self.state, kept, values, dt);
         layout.update_texts(doc, &self.fonts, &mut self.shapes, &self.state, kept, values);
         layout.lay_out(kept);
 
@@ -216,6 +257,9 @@ impl Ui {
         self.report.nodes = self.reports.finish();
         self.report.viewport = viewport;
         self.report.scale = scale;
+        if self.report.form != self.screens.name(self.form) {
+            self.report.form = self.screens.name(self.form).to_owned();
+        }
         kept.tell(self.frames, layout, &mut self.report.warnings);
         Paint { quads: self.quads.all(), atlas: &self.atlas, sounds: &self.report.sounds }
     }
@@ -284,7 +328,7 @@ impl Ui {
     }
 
     fn named(&self, which: impl Fn(&Icon) -> bool) -> impl Iterator<Item = &str> {
-        self.doc.icons.iter().zip(&self.icons).filter(move |(_, icon)| which(icon)).map(|(src, _)| src.as_str())
+        self.icon_names.iter().zip(&self.icons).filter(move |(_, icon)| which(icon)).map(|(src, _)| src.as_str())
     }
 
     /// Hand over icon `src` (as the document names it, one of [`Ui::missing_icons`]) now that it
@@ -308,6 +352,37 @@ impl Ui {
     /// The last frame's layout and warnings.
     pub fn report(&self) -> &Report {
         &self.report
+    }
+
+    /// The texts the last frame showed, in the order they were painted: what each says, how large its
+    /// letters are and how opaque (an entrance under way and what the moment dims apart).
+    pub fn texts(&self) -> Vec<TextReport> {
+        let mut texts = Vec::new();
+        if let Some(layout) = &self.layout {
+            self.texts_in(layout, 0, 1.0, &mut texts);
+        }
+        texts
+    }
+
+    /// Add to `texts` those of node `at` and of what is under it, in what is `opacity` opaque.
+    fn texts_in(&self, layout: &Laid, at: usize, opacity: f32, texts: &mut Vec<TextReport>) {
+        let node = &self.forms[self.form].nodes[at];
+        let state = &self.state[node.state];
+        let opacity = opacity * state.opacity();
+        let out = node.spec.style.display == doc::Display::None || node.spec.present.is_some() && !state.staying;
+        if !node.has_text || out || opacity <= paint::SEEN {
+            return;
+        }
+        if node.text.is_some() {
+            let text = &layout.texts[node.text_ordinal];
+            texts.push(TextReport { node: node.key.clone(), text: text.string.clone(), size: text.px, opacity });
+            return;
+        }
+        let mut child = at + 1;
+        while child < node.end {
+            self.texts_in(layout, child, opacity, texts);
+            child = self.forms[self.form].nodes[child].end;
+        }
     }
 
     pub fn atlas(&self) -> &Atlas {
