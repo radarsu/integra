@@ -135,8 +135,11 @@ because that changes while the client plays.
    or `2`. Results are in task order whatever ran them, and a task's panic is the simulation
    thread's once the batch is over. No thread is made, and
    nothing is asked of the machine (`available_parallelism`), after the start. What those
-   threads allocate comes from jemalloc, the server binary's allocator (a game's server binary
-   names it: no library does, and the browser client keeps its own); glibc's malloc cost the same play about an eighth more CPU.
+   threads allocate comes from Blood's runtime: blocks of up to 64 bytes from 16 KiB slabs of the
+   thread that asks, larger ones from glibc. A small block that another thread frees is not handed out
+   again until its whole slab is free, so nothing a partition holds may be copied because it changed
+   threads: the tables each thread's rules are made of are one reading of the files on all of them
+   (`ig.server.Title`, `ss.server.READING`).
    Views are not pipelined behind the next tick: a state still leaves at the end of its own tick,
    so its age, the `Moved`-before-new-state order and the writer's coalescing are as they were.
    Halving the states halves that per-client encode, and the client's restore and comparison of
