@@ -396,9 +396,7 @@ the hash) of the full path it replaces:
   sections the tick changed; the header (tick, partition, next sequence) is hashed every time.
   One definition, two routes: `Snapshot.hash` reads the same sections out of bytes, so a
   snapshot, the world it was taken from and a world restored from it have one hash, and nothing
-  else in the workspace hashes a state. The kernel's `hash_tests.blood` holds that under random
-  histories (out-of-order inserts, removes, every `_mut`, restores, rewinds, adopts, clones,
-  documents) and under threads sharing one world. Recordings (`hashes.log`) and the journal
+  else in the workspace hashes a state. Recordings (`hashes.log`) and the journal
   write this hash, so their formats name the definition and data of another is refused.
 
 - **The server's views** (`World.cached_snapshot`, a `ViewCache` per session). What a client may

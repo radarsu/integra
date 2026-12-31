@@ -205,7 +205,7 @@ Pose + placement ─► ClothState.step (XPBD, 120 Hz substeps, world space) ─
   lashes lie in one image, and the opaque one would otherwise make the other's cards solid.
 - **A scan carries no tangents**: its frame comes from the pixel's derivatives (`scan_normal_world`),
   by the sign of their determinant, since a screen's y runs down in WebGPU and up in the formula's OpenGL.
-  `blood/render/whole/relief_tests.blood` holds a model and a scan of one file to the same light, however its image lies.
+  `blood/render/whole/relief_tests.blood` holds relief to be lit from the side it leans to.
 - **Every heavy model has levels of detail, unasked** (`blood/model/far.blood`): baking simplifies a
   surface of over 2,000 triangles for 6, 14 and 32 m on a 1080-line screen, each level from the one
   before it over the same vertices, and measures how far each strays from the full mesh, both ways. The

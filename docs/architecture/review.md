@@ -131,4 +131,4 @@ A code is a row of `CODES` in `blood/review/judge.blood` (its title, its advice,
 matters, how much of a take having it is as bad as can be, the shortest stretch that counts), a
 measure of a picture in `look.blood` if there is none yet, a threshold in `rules.blood`, and a call of
 `v.mark` with how far past the line a picture is. `blood/review/takes_tests.blood` paints takes with one
-fault each: a new code has one there, and `a calm walk has nothing wrong with it` has to stay true.
+fault each.

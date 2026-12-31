@@ -61,8 +61,7 @@ The simulation's own time is told the same way, rule by rule, always on
   the schedule's order) adds up to the step. The clock is a `FnMut() -> u64` in the caller's
   unit: the kernel has none of its own (a browser's is the page's)
   and nothing it computes reads what the clock said, so a metered step leaves exactly the world
-  the plain one does (`blood/kernel/schedule_tests.blood`; a battle of Shinobi Society's, tick by tick, in its
-  rule-costs test). The plain step is its own loop: not metering costs nothing.
+  the plain one does (a battle of Shinobi Society's holds it to that tick by tick, in its rule-costs test). The plain step is its own loop: not metering costs nothing.
 - **The server meters every partition's tick, whole.** `Hosted.tick` reads one `Instant` the
   same way around the step (`Authority.step_metered`), on the partition's thread: deciding the
   input (`input`: the queues, and the bots think here), the step's ops and systems, the world's

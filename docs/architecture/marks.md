@@ -87,15 +87,9 @@ data.
 
 The work is on the CPU, a few hundred short sections a ring, and nothing is allocated a frame: a mesh
 takes up the buffers of the one before it. The pixels are fewer than a filled disc's by far, as only the
-line is drawn. `a battlefield's frame of guides allocates nothing once warm` holds a crowded battlefield's.
+line is drawn.
 
 ## Checks
 
-- `blood test blood/render/effects/strokes_tests.blood` and `marks_tests.blood` beside it: the strokes (under a plinth, over a step, broken at a
-  wall; where the fuse closes) and the sharing (merging, kinds, the share held, the weight near and far).
-- `a stark guide reads light on dark on pale ground and on dark`: a disc and a sector on sand,
-  terracotta and moss, at noon, at night and in a studio, burning and still smouldering.
-  `INTEGRA_FEEDBACK_IMAGES=<dir>` writes the pictures.
-- `a ring on the ground passes behind what stands on it`: nothing of a ring on a stone's top or
-  face.
+- `blood test blood/render/effects/strokes_tests.blood`: a stroke's outer side is outside what it goes round.
 - [What covers the picture](tags.md) counts a frame's marks by the feature that drew them.

@@ -88,10 +88,8 @@ Land + Props + hero sun ─► Details ─► pieces of any square, on demand (s
   (`Memo.of`), with nothing hashed and no lock but the world's own: 22 ns and 31 ns a question
   (2026-11-22; 13 and 25 ns when they were kept per thread, which a server stepping
   many partitions on a thread lost to every other world). A copy of a world (a fork, a client's
-  prediction) finds them in the memo the first time it asks. Every answer is the old one to the bit:
-  `the floor from what tops a column is the floor read voxel by voxel` and
-  `walls over a limit are the runs of every column read` compare them with the voxels read one
-  by one over dug, filled and stamped ground.
+  prediction) finds them in the memo the first time it asks. Every answer is, to the bit, what
+  the voxels read one by one would give.
 - **Matter is drawn where it differs, and only there.** Untouched ground stays the heightfield's
   chunks. A brick column with an edited or stamped brick (a *slow* one) is drawn instead from its
   voxels (`blood/matter/column.blood`): surface nets over a window of voxels read through the

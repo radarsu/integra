@@ -15,10 +15,8 @@ Every dressing is held to one standard (the package docs of `blood/surface` and 
 `dress.wgsl` spell it out): macro tone over metres, the pieces at the module, joints as lines of
 a width in metres filtered over the pixel, micro detail (grain, crystals) in absolute metres
 down to millimetres, never scaled with the module, and weather by orientation and wear. The
-GPU test `materials hold the standard` (`blood/render/whole/scenes_tests.blood`) renders every
-dressed pattern on a box and on a building's face, and the ground's layers, from arm's length,
-and fails a surface whose detail drops under its floor or a pattern whose bigger module is a
-blur of its smaller one; a new pattern cannot be added without floors there.
+GPU tests of `blood/render/whole/scenes_tests.blood` hold a mesh in its maps to its picture. No test looks at a
+new pattern: look at it yourself, on a box and on a building's face, from arm's length.
 
 The noise all of it is drawn from is read, not hashed (`blood/render/base/baked.blood`): the lattice of
 random values under every octave and every cell pattern is two layers of a 256² texture, written

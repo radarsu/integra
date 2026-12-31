@@ -54,4 +54,3 @@ a picture, frames timed), `numbers.blood` (`2.5,0.8` read, lengths and enums tol
 
 **Building.** `blood build ig.cli.main -o integra`, then `sh host/stamp.sh integra` writes the commit it was built from
 at the program's end, where `ig.host.built_from` reads it: recordings name it and replays are checked against it.
-`golden_tests.blood` plays the commands in `fixtures/golden.cases` and holds what they print to its hashes.

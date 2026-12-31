@@ -106,7 +106,7 @@ the plan of passes: `FramePlan`) and uploads, `encode` writes the passes down in
 
 - One package, one namespace: test names and `priv fn` helpers, those in tests too, are unique across it: put your
   part in the name. `test_core(options)`, `close_core(core)`, `plain_settings()` (`base/triangle_tests.blood`) open
-  and close the software renderer; `gpu-run --cpu -- blood test render/light/x_tests.blood`.
+  and close the software renderer; `gpu-run --cpu -- blood test render/light/<file>_tests.blood`.
 - Shaders are WGSL in `shaders/wgsl`, which `shaders/shaders.c` embeds. A new pipeline is a `Pipe` with its recipe
   (`pipelines/recipes.blood`) and its groups (`groups.blood`); `library_tests` holds every bind group to the WGSL.
 - Golden values are drawn from the inputs of `lcg.blood`. `blood run render --release -- bench` times the parts;

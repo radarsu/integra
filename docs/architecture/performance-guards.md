@@ -139,7 +139,7 @@ monster's step is given what lies within its reach, and taken again among every 
 `Moved.looked` says it looked further (119 of 133,089 steps). Measured 2026-11-11, before and
 after run in pairs at once: the wrecked village's `monsters` 135 → 86 µs (predicted 84 → 49), the
 battle's `pvp_minions` 17.3 → 11.6 µs and `hazards` 0.8 → 0.3 µs, the wrecked village's tick
-0.67 → 0.62 ms. `rules/tests/spatial_hashes_tests.blood` (ignored; run before and after) gives the world's
+0.67 → 0.62 ms. `rules/tests/spatial_hashes_tests.blood` (a tool: run it before and after) gives the world's
 hash, two views, a client's prediction and the camera at 814 checkpoints of 20 plays; they were
 the same file.
 
@@ -164,8 +164,8 @@ line walked is no search at all, and a monster plans again only every half secon
 preset from an eye on a run round its plaza. Moving the town's meshes and boxes onto retained
 sets took the game side from 845 to 400 µs a frame (about 72 µs without the environment's
 stall), the renderer's CPU from 2.74 to 1.77 ms, draws from 689 to 430 and uploads from 1.28 MB
-to 0.10 MB a frame; `town draws as it was handed over` holds the picture pixel-identical.
-`effect layers cost per frame` (a busy elements field on twin-islands): the elements layer
+to 0.10 MB a frame, the picture pixel-identical.
+A busy elements field on twin-islands: the elements layer
 1.31 ms → 0.33 ms a frame. A crowd: 30 monsters 44.6 → 17.4 µs, 12 minions 15.6 → 5.8 µs a
 frame with the cadence. `integra-bench hud_labels`: the HUD's
 labels 148 → 10 µs a frame; `integra-bench hud_values` measures the values it shows.

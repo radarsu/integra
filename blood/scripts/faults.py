@@ -72,8 +72,9 @@ class Package:
                             for f in files if f.endswith(".blood") and f != "package.blood")
         self.tests = {}  # a test's full name (namespace and title), and the file it is in
         for path in self.files:
-            namespace = ""
-            for line in read(ROOT, path).splitlines():
+            namespace, text = "", read(ROOT, path)
+            self.names |= set(re.findall(r"\big\.\w+", text)) - {self.name}  # what it uses, named in its manifest or not
+            for line in text.splitlines():
                 if line.startswith("namespace "):
                     namespace = line.split()[1] + "."
                 elif m := TEST.match(line):
@@ -103,8 +104,6 @@ class Bench:
                 return self
             first = os.path.join(TEMP, self.package.dir.replace("/", "-"), "first")
             os.makedirs(first)
-            pkgs = os.path.join(ROOT, ".blood", "pkgs")  # the packages of others, as `blood pkg` fetched them
-            shutil.copytree(pkgs, os.path.join(first, ".blood", "pkgs"))
             needed = sorted(closure(self.package), key=lambda p: p.dir)
             for p in needed:
                 shutil.copytree(os.path.join(SOURCE, p.dir), os.path.join(first, p.dir), dirs_exist_ok=True)
@@ -282,6 +281,7 @@ if unknown:
     usage(f"no planted fault and no package: {', '.join(unknown)}")
 
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+subprocess.run(["blood", "pkg", "fetch"], cwd=ROOT, check=True, capture_output=True)
 started = time.monotonic()
 with tempfile.TemporaryDirectory(prefix="blood-faults-") as TEMP:
     # One copy of the sources as they are now, whatever is written in the checkout while this runs.

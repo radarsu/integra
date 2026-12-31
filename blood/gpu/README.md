@@ -87,10 +87,8 @@ A package whose `main`, test or export provides the driver has `Dep { name: "ig.
 It is loaded when `start` is called, from the first of: the file `$WGPU_NATIVE` names, beside the program, where
 the system looks, `~/.cache/integra/wgpu-native-<version>/` (where the script puts it). Nothing is linked.
 `software: true` opens only Mesa's software renderers and none of the GPU's libraries.
-Tests: `gpu-run --cpu -- blood test gpu`; `gpu-run --cpu -- blood run gpu` lists the adapters. What a window says each
-frame is tested on a driver of a few functions (`surface_tests.blood`), and on a real window where `DISPLAY` names an X
-server (`window_tests.blood`; `Xvfb :77 -ac` is one). `web_check.mjs`, which the tests run under Node, does the same for
-`web.js`.
+Tests: `gpu-run --cpu -- blood test gpu`; `gpu-run --cpu -- blood run gpu` lists the adapters. A real window
+is tested where `DISPLAY` names an X server (`window_tests.blood`; `Xvfb :77 -ac` is one).
 
 **In a browser** the wasm package's manifest has `ffi: Ffi { common: Link { ld_flags: ["--allow-undefined"] } }`,
 and the page opens the device before it starts the module; `web.js` begins with how. `scripts/gpu-web/build.sh`

@@ -82,8 +82,9 @@ GOLDEN=write blood test settlement --release --show-output    # says each line t
 A test hands its lines to `ig.seq.hold` (`seq/golden_tests.blood`) under the word they begin with, so tests that share a
 file write their own lines only.
 
-**Tests** check behaviour, one `test` each, in `<file>_tests.blood`. A planted fault is `ig.math.fault("package.name")`,
-and some test must fail when it is planted.
+**Tests** are few, each for a bug seen or a rule a likely change would break unnoticed, in `<file>_tests.blood`: one that
+catches no real bug within 21 days is deleted. What must hold though it never broke (a password, a store's erasure) is a
+planted fault, `ig.math.fault("package.name")`, and some test must fail when it is planted.
 
 **What stays out**: twins of a kernel for one target (one portable version; `std.simd` where measuring says so),
 re-export layers, builders and newtypes nothing asked for, and comments that explain LLVM or V8.
