@@ -28,7 +28,7 @@ context away `gpu.lost` is set, and `ig.gpu.start` finds an adapter again once i
 `openWebGl({ check: true })` asks WebGL for an error after every command and reports it as a fault that names the
 command. It is slow: use it to find a mistake.
 
-`blood run webgl <file.wgsl> <vertex|fragment> <entry point>` prints the GLSL of an entry point.
+`blood run webgl/tool <file.wgsl> <vertex|fragment> <entry point>` prints the GLSL of an entry point.
 
 ## How it works
 

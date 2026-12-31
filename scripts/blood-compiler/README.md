@@ -1,7 +1,7 @@
 # The compiler
 
-What compiles this repository: Blood 0.0.25 with the two patches in this folder. The published 0.0.25 compiles every
-package here too, but for the game's browser client, and needs 17 to 19 GB for one build of a whole game where the
+What compiles this repository: Blood 0.0.28 with the two patches in this folder. The published compiler compiles every
+package here too (measured on 0.0.25), but for the game's browser client, and needs 17 to 19 GB for one build of a whole game where the
 patched one needs 7 to 8.
 
 | Patch | What it changes |

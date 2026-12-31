@@ -12,5 +12,5 @@ printf '#!/bin/sh\nexec wasm-ld "$@" --allow-undefined\n' > "$linker"
 chmod +x "$linker"
 
 cd "$here/.."
-BLOOD_WASM_LD="$linker" blood build webgl --release --target wasm32-unknown-unknown --emit cdylib -o "$out/webgl.wasm"
+BLOOD_WASM_LD="$linker" blood build webgl/module --release --target wasm32-unknown-unknown --emit cdylib -o "$out/webgl.wasm"
 cp "$here/web.js" "$out/"

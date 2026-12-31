@@ -22,14 +22,19 @@ const page = new Page({
 });
 const browser = new Browser({ wake: page.wake });
 const imports = { env: { ...page.env, ...browser.env, ...gpu.env } };
-const { instance } = await WebAssembly.instantiateStreaming(fetch("client.wasm"), imports);
-gpu.attach(instance.exports.memory);
-browser.attach(instance.exports.memory);
-page.start(instance.exports, (client) => client.client_start());
+const module = await WebAssembly.compileStreaming(fetch("client.wasm"));
+const made = async () => {
+  const { exports } = await WebAssembly.instantiate(module, imports);
+  browser.attach(exports.memory);
+  return exports;
+};
+const client = await made();
+gpu.attach(client.memory);
+page.start(client, () => client.client_start(), made);
 
 /// How the page fares and what it shows (`told.blood`), for whoever tests it.
 globalThis.told = () => {
   page.enter(() => page.client.client_told(page.app));
   const { fares, ...shown } = JSON.parse(globalThis.telling);
-  return { ...fares, ...shown, gpu: webgpu ? "WebGPU" : "WebGL2", memory: instance.exports.memory.buffer.byteLength };
+  return { ...fares, ...shown, gpu: webgpu ? "WebGPU" : "WebGL2", memory: client.memory.buffer.byteLength };
 };

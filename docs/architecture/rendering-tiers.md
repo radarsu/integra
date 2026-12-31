@@ -160,7 +160,7 @@ and everything written for a tier may use what it promises without checking agai
   leaves its WGSL file out or puts in its stand-in (`shadows_off.wgsl`, `clouds_off.wgsl`, ...: a
   few lines that bind nothing), and the scene's bind group layout leaves out what it would bind.
   Then only the declarations the entry points reach are kept, without comments, so no
-  driver or browser parses what the variant cannot run (`blood run render -- <directory>` dumps every variant).
+  driver or browser parses what the variant cannot run (`blood run render/tool -- <directory>` dumps every variant).
 - **Indirect light is baked by the caller, lit by the renderer.** Surfaces carry their own baked
   occlusion and sky visibility (`BuiltVertex.with_light`, `Instance.with_light`), which every
   tier draws. At `High` a caller may also hand the renderer irradiance probes

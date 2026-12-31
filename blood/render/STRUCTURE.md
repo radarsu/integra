@@ -98,7 +98,7 @@ the plan of passes: `FramePlan`) and uploads, `encode` writes the passes down in
 `golden/scenes/<name>.scene` is a recorded scene: every call that gave a renderer something, and every frame.
 `<name>.bin` is what its last picture is at High, Fallback and Flat. `whole/scenes_tests` plays them.
 
-- `blood run render -- whole <scene> high|fallback|flat <out>` draws one; `whole-cost` times prepare, encode and submit:
+- `blood run render/tool -- whole <scene> high|fallback|flat <out>` draws one; `whole-cost` times prepare, encode and submit:
   `crowd` is there for that (`crowd.blood`).
 - `scripts/gpu-web/build.sh` makes `scene.html`, which plays one in a browser beside its golden picture.
 
@@ -109,7 +109,7 @@ the plan of passes: `FramePlan`) and uploads, `encode` writes the passes down in
   and close the software renderer; `gpu-run --cpu -- blood test render/light/<file>_tests.blood`.
 - Shaders are WGSL in `shaders/wgsl`, which `shaders/shaders.c` embeds. A new pipeline is a `Pipe` with its recipe
   (`pipelines/recipes.blood`) and its groups (`groups.blood`); `library_tests` holds every bind group to the WGSL.
-- Golden values are drawn from the inputs of `lcg.blood`. `blood run render --release -- bench` times the parts;
+- Golden values are drawn from the inputs of `lcg.blood`. `blood run render/tool --release -- bench` times the parts;
   `mesh-bench`, `upload-bench` and `mesh-gpu-bench` (what only a real GPU tells) are the others.
 - An upload ring is not needed: `ig.gpu` stages writes itself, in the order they are made.
 - Build releases with `--lto thin`: it takes 5 to 15 % off packing, lights and emitters and a quarter off fitting

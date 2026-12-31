@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img alt="Blood 0.0.25" src="https://img.shields.io/badge/Blood-0.0.25-e6edf3?labelColor=0d1117">
+  <img alt="Blood 0.0.28" src="https://img.shields.io/badge/Blood-0.0.28-e6edf3?labelColor=0d1117">
   <img alt="Targets" src="https://img.shields.io/badge/targets-x86--64_%7C_wasm32-e6edf3?labelColor=0d1117">
   <img alt="Renderer" src="https://img.shields.io/badge/renderer-WebGPU_%7C_WebGL2-0ea5e9?labelColor=0d1117">
   <img alt="Netcode" src="https://img.shields.io/badge/netcode-server--authoritative-8b5cf6?labelColor=0d1117">

@@ -13,7 +13,7 @@ blood check                       # types and ownership, the whole workspace: ab
 blood test math/ray.blood         # a file's tests; `blood test kernel` a package's; add --release for the golden sweeps
                                   # (not for net, protocol, data, host and web: their fuzz tests run in the interpreter)
 blood lint                        # nothing but advice, and what only a game would use (`unwired_export`)
-blood build ig.cli.main --release --lto thin -o integra      # the tools, for the toy game
+blood build ig.cli.tool.main --release --lto thin -o integra      # the tools, for the toy game
 scripts/wgpu-native.sh            # once a computer: the library `ig.gpu` draws with outside a browser
 scripts/faults.py math            # which planted faults no test catches (../docs/architecture/faults.md)
 uv run scripts/bench.py --quick   # this checkout against another revision, the same work on the same inputs (bench/)

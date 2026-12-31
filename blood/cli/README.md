@@ -44,7 +44,7 @@ priv fn CropArgs.crop(a: CropArgs) -> std.json.Value needs { std.sys.Fs } fails 
 - `--help` does not show the default of a list or of an enum: say it in the field's comment (`(default: high,max)`).
 - `--help` shows the first line of a field's doc comment alone: make it a sentence.
 - What it needs (`std.sys.Fs`, `ig.gpu.Gpu`…) goes in its `needs`; the program provides it.
-- Then add its line to `main.blood` (the toy's program, with every command there is) and its tests beside it.
+- Then add its line to `toy_program.blood` (the toy's program, with every command there is) and its tests beside it.
 
 Shared: `files.blood` (`read_text`, `write_text`, `absolute`, `file_bytes` for `ig.model.bake_file`), `picture.blood`
 (`parse_size`), `regions.blood` (where a body's parts are in a rendered sheet, and framing them), `driven.blood`
@@ -52,5 +52,5 @@ Shared: `files.blood` (`read_text`, `write_text`, `absolute`, `file_bytes` for `
 a picture, frames timed), `numbers.blood` (`2.5,0.8` read, lengths and enums told), `image/raster.blood` and
 `image/font.blood` (lines, boxes and words drawn on a picture).
 
-**Building.** `blood build ig.cli.main -o integra`, then `sh host/stamp.sh integra` writes the commit it was built from
+**Building.** `blood build ig.cli.tool.main -o integra`, then `sh host/stamp.sh integra` writes the commit it was built from
 at the program's end, where `ig.host.built_from` reads it: recordings name it and replays are checked against it.

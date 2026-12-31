@@ -316,9 +316,9 @@ const CHECKS = {
     for (let left = 50; flights.length === 0 && left > 0; left--) await wait(100);
     const [log] = flights;
     const lines = log?.text.trim().split("\n").map((line) => JSON.parse(line)) ?? [];
-    expect(log?.token === "Bearer token" && lines.length > 100 && lines.at(-2).frame === lines.length - 3 && lines.at(-1).stopped.startsWith("RuntimeError"), `the last of it sends its flight log, every frame up to there and why: ${lines.length} lines, ${lines.at(-1)?.stopped.split("\n").slice(0, 2).join("")}`);
+    expect(log?.token === "Bearer token" && lines.length > 100 && lines[0].flight === 1 && lines.at(-2).frames === frames && lines.slice(2, -1).every((line, i) => line.frame === lines[i + 1].frame + 1) && lines.at(-1).stopped.includes("RuntimeError"), `the last of it sends its flight log, the newest frames up to there and why: ${lines.length} lines, ${lines.at(-1)?.stopped.split("\n").slice(0, 2).join("")}`);
     const [kind, said] = (await evaluate("tracked"))[0] ?? [];
-    expect(kind === "error" && said.what === "panic" && said.message.startsWith("RuntimeError"), "and is counted, by the page's analytics");
+    expect(kind === "error" && said.what === "panic" && said.message.includes("RuntimeError"), "and is counted, by the page's analytics");
   },
 };
 

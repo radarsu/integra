@@ -3,13 +3,16 @@
 //
 //     import { Page } from "./web/page.js";
 //     const page = new Page({ given: { back: (id) => ... }, onstop: (error) => ... });
-//     const { instance } = await WebAssembly.instantiateStreaming(fetch(url), { env: { ...page.env, ... } });
-//     page.start(instance.exports, (client) => client.client_start());
+//     const module = await WebAssembly.compileStreaming(fetch(url));
+//     const made = async () => (await WebAssembly.instantiate(module, { env: { ...page.env, ... } })).exports;
+//     page.start(await made(), (client) => client.client_start(), made);
 //
 // `start` returns once the client did, `client_start` answering the handle `page_hear` is called with. Whatever else of
 // the client's is called goes through `page.enter`. The client is never entered while it runs: what comes meanwhile
-// waits. Once it traps nothing of it runs again but its export `page_stopped`, if it has one, told why once: then
-// `onstop` hears it.
+// waits. Once it traps nothing of it runs again, nor could: its instance answers no call any more. So another one,
+// `made` anew of the same module and knowing nothing of the first, says the last of it: its export `page_stopped`, if
+// it has one, is told why, and the newest lines of the flight log, which are kept here (`given.logged`) as the client
+// writes them. Then `onstop` hears it. Where that one fails as well, the page's `error` event has what the first trapped of.
 
 const [WINDOW, DOCUMENT, GIVEN, FIRST] = [1, 2, 3, 4];
 const KEPT = 0x80000000; // numbers of things kept, the rest being let go of as the client returns
@@ -21,6 +24,7 @@ const [DUE, DONE, FAILED, MESSAGE] = [0, 1, 2, 3]; // the first kinds of page.bl
 const WOKEN = 0x70000000; // page.blood's
 const NUMBERS = 11; // of an event
 const ROOM = 256; // bytes of words an event brings without asking for memory
+const LAST = 240; // of the flight log's frames kept here: the moments before a client stopped
 
 // What a client can trap of, by its runtime's number, 1 first.
 const TRAPS = [
@@ -65,12 +69,19 @@ export class Page {
   #view = null;
   #at = 0; // where what it gave is read
   #buffers = []; // of the bytes it gave in the call being made
+  #header = ""; // the flight log's, and its newest frames, each with its line's end
+  #frames = [];
 
   constructor({ given = {}, onstop = (error) => console.error(error) } = {}) {
     this.given = {
       base: new URL(".", import.meta.url).href,
       // A click dispatched while the client is inside would be heard too late to prevent anything of: once it returned.
       press: (control) => queueMicrotask(() => control.click()),
+      logged: (header, frames) => {
+        this.#header = header;
+        this.#frames.push(frames);
+        if (this.#frames.length > LAST) this.#frames.shift();
+      },
       ...given,
     };
     this.onstop = onstop;
@@ -91,8 +102,9 @@ export class Page {
     };
   }
 
-  start(client, begin) {
+  start(client, begin, made) {
     this.client = client;
+    this.made = made;
     this.given.memory = client.memory;
     client.__wasm_call_ctors?.();
     this.scratch = client.blood_alloc(NUMBERS * 8 + ROOM, 16) >>> 0;
@@ -110,8 +122,7 @@ export class Page {
       return answer;
     } catch (error) {
       this.#stopped = true;
-      this.#sayWhy(error);
-      this.onstop(error);
+      this.#stop(error);
       return undefined;
     } finally {
       this.#inside = false;
@@ -121,17 +132,25 @@ export class Page {
     }
   }
 
-  // Tells a client that trapped why, the last that runs of it.
-  #sayWhy(error) {
-    if (!this.client.page_stopped || this.app === undefined) return;
+  async #stop(error) {
     try {
-      const why = encoder.encode(this.#trap() + String(error?.stack ?? error));
-      const at = this.client.blood_alloc(why.length, 16) >>> 0;
-      this.#bytes().set(why, at);
-      this.client.page_stopped(this.app, at, why.length);
+      if (this.client.page_stopped) await this.#sayWhy(this.#trap() + String(error?.stack ?? error));
     } catch (again) {
       console.error(again);
+      reportError(error);
     }
+    this.onstop(error);
+  }
+
+  // Has the client made anew say why the one before it trapped, all that ever runs of it.
+  async #sayWhy(said) {
+    const [why, log] = [said, this.#frames.length > 0 ? `${this.#header}\n${this.#frames.join("")}` : ""].map((s) => encoder.encode(s));
+    this.client = await this.made();
+    this.client.__wasm_call_ctors?.();
+    const at = this.client.blood_alloc(why.length + log.length, 16) >>> 0;
+    this.#bytes().set(why, at);
+    this.#bytes().set(log, at + why.length);
+    this.client.page_stopped(at, why.length, at + why.length, log.length);
   }
 
   // What it trapped of and in which function, by its name in a build with symbols and by its number in one without.
