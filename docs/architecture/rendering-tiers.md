@@ -426,9 +426,11 @@ and everything written for a tier may use what it promises without checking agai
   model fading in (`ModelInstance.dissolve`): its share left out pixel by pixel through the
   ordered dither static meshes dissolve through, in every pass it is drawn in (its shadow, depth
   and hair too).
-- **Losing the GPU.** WebGL2 reports it as a lost context (the page waits for the browser to give
-  it back), WebGPU as a lost device (`RenderFault.DeviceLost`: the shell builds a new renderer on
-  the same canvas at once). Either way the new renderer takes over from the lost one
+- **Losing the GPU.** WebGL2 has it as a lost context, WebGPU as a lost device; a renderer reports
+  either as `RenderFault.DeviceLost`, whatever reason the browser gives for it (one that gives a device
+  up by itself says "destroyed" too, of a device the page never destroyed). The shell then asks for another every frame
+  until the browser has one, and builds a new renderer on the same canvas; after some seconds with
+  none it says so and offers to load the page again. The new renderer takes over from the lost one
   (`Renderer.take_over`, `keep.blood`): it keeps what it was given (models uploaded whole, meshes and
   buildings as they went to the GPU, placement and box sets, blades, decals, probes, weatherings,
   the VFX library's books) and makes each again on the new device under the same id, impostors

@@ -166,10 +166,13 @@ class WebGpu {
     const requiredLimits = Object.fromEntries(limits.map((name) => [name, adapter.limits[name]]));
     const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
     this.offer = { info: adapter.info, device };
-    device.lost.then(({ reason, message }) => {
+    // Whatever reason it gives: a browser that gives a device up by itself (it could make a canvas no texture,
+    // say) calls it "destroyed" as well, and a page that ignored that word stayed white for good. The session
+    // that destroys its own is gone by the time this is heard (`ig_gpu_stop`).
+    device.lost.then(({ message }) => {
       if (this.offer?.device === device) this.offer = null;
       for (const session of this.sessions.values()) {
-        if (session.device === device && reason !== "destroyed") session.answer(EVENT.lost, 0, 0, encode(message));
+        if (session.device === device) session.answer(EVENT.lost, 0, 0, encode(message));
       }
       this.askAgain();
     });

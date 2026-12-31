@@ -88,7 +88,8 @@ It is loaded when `start` is called, from the first of: the file `$WGPU_NATIVE` 
 the system looks, `~/.cache/integra/wgpu-native-<version>/` (where the script puts it). Nothing is linked.
 `software: true` opens only Mesa's software renderers and none of the GPU's libraries.
 Tests: `gpu-run --cpu -- blood test gpu`; `gpu-run --cpu -- blood run gpu` lists the adapters. A real window
-is tested where `DISPLAY` names an X server (`window_tests.blood`; `Xvfb :77 -ac` is one).
+is tested where `DISPLAY` names an X server (`window_tests.blood`; `Xvfb :77 -ac` is one). `web_check.mjs`, which the
+tests run under Node, loses `web.js` its device on a stand-in for the browser.
 
 **In a browser** the wasm package's manifest has `ffi: Ffi { common: Link { ld_flags: ["--allow-undefined"] } }`,
 and the page opens the device before it starts the module; `web.js` begins with how. `scripts/gpu-web/build.sh`
